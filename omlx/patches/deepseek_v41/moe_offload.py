@@ -25,6 +25,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ...formats import FormatRefusedError
 from .convert import repack_weight, source_quantization_spec
 from .quantization import QuantizedProjection
 from .residency import (
@@ -151,6 +152,13 @@ class ExpertOffloadPlan:
         if self.converted is not None:
             name = f"{prefix}.{proj}"
             spec = self.converted.get("quantized_modules", {}).get(name)
+            if spec and spec.get("mode") not in ("affine", "mxfp8", "mxfp4"):
+                raise FormatRefusedError(
+                    f"MoE expert offload does not support quant format "
+                    f"{spec.get('mode')!r}: {name}",
+                    mode=spec.get("mode"),
+                    path=self.path,
+                )
             entries = {f: self._entry(f"{name}.{f}") for f in _fields(spec)}
             for field, entry in entries.items():
                 shape = (self.count, *logical)
@@ -215,12 +223,12 @@ class ExpertOffloadPlan:
                         )
                     bits, group = current["bits"], current["group_size"]
                     expected = (logical[0], logical[1] * bits // 32)
-                    entries = {
+                    values = {
                         "weight": entry,
                         "scales": self._entry(name + ".scales"),
                         "biases": self._entry(name + ".biases"),
                     }
-                    for field, item in entries.items():
+                    for field, item in values.items():
                         want = (
                             expected
                             if field == "weight"
@@ -229,12 +237,12 @@ class ExpertOffloadPlan:
                         allowed = {"U32"} if field == "weight" else set(_FLOAT_BYTES)
                         if item["dtype"] not in allowed or tuple(item["shape"]) != want:
                             raise ValueError(f"Invalid expert tensor: {name}.{field}")
-                    if entries["scales"]["dtype"] != entries["biases"]["dtype"]:
+                    if values["scales"]["dtype"] != values["biases"]["dtype"]:
                         raise ValueError(f"Affine metadata dtypes differ: {name}")
                     # Count every field: expert_bytes sizes the INFLIGHT window.
                     size += sum(
                         item["data_offsets"][1] - item["data_offsets"][0]
-                        for item in entries.values()
+                        for item in values.values()
                     )
                 elif dtype in _FLOAT_BYTES:
                     expected, current = logical, None
@@ -1016,8 +1024,15 @@ def admission_bytes(path, fraction, *, engram_ssd_offload=True, mtp_resident=Fal
 
 @lru_cache(maxsize=32)
 def _admission_bytes(path, fraction, engram_ssd_offload, signature, mtp_resident):
-    plan = _plan(path, fraction, mtp_resident)
+    from ..moe_offload_compat import in_quant_format
+
+    config = json.loads((Path(path) / "config.json").read_text())
     estimate = deepseek_v41_residency_estimate(path)
+    if in_quant_format(config):
+        if estimate.supported:
+            return estimate.mmap_bytes if engram_ssd_offload else estimate.resident_bytes
+        return _file_bytes(path)()
+    plan = _plan(path, fraction, mtp_resident, config=config)
     return _admission(
         plan, plan.capacity, estimate, engram_ssd_offload, _file_bytes(path)
     )
@@ -1045,9 +1060,19 @@ def fit_resident_fraction(
 def _fit_resident_fraction(
     path, budget_bytes, engram_ssd_offload, signature, mtp_resident
 ):
-    plan = _plan(path, 1.0, mtp_resident)
+    from ..moe_offload_compat import in_quant_format
+
+    config = json.loads((Path(path) / "config.json").read_text())
     estimate = deepseek_v41_residency_estimate(path)
     file_bytes = _file_bytes(path)
+    if in_quant_format(config):
+        full = (
+            (estimate.mmap_bytes if engram_ssd_offload else estimate.resident_bytes)
+            if estimate.supported
+            else file_bytes()
+        )
+        return 1.0 if full <= budget_bytes else None
+    plan = _plan(path, 1.0, mtp_resident, config=config)
     for capacity in range(plan.count, plan.floor - 1, -1):
         if (
             _admission(plan, capacity, estimate, engram_ssd_offload, file_bytes)

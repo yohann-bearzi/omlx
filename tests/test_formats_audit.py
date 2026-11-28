@@ -2222,3 +2222,17 @@ def test_plugin_overview_docs_cover_audit_cli_and_pragmas():
         "AllowEntry",
     ):
         assert token in page, f"missing {token!r} in docs/quant-format-plugins.md"
+
+
+def test_deepseek_v41_files_have_zero_audit_findings():
+    targets = [
+        REPO_ROOT / "omlx/patches/deepseek_v41",
+        REPO_ROOT / "omlx/patches/deepseek_v41_mlx_lm",
+        REPO_ROOT / "omlx/cache/deepseek_v41_delta.py",
+    ]
+    report = assert_no_unguarded_readers(targets, check_unused_pragmas=True)
+    assert report.ok
+    assert report.findings == ()
+    assert report.suppressed == 0
+    assert report.unused_pragmas == ()
+    assert len(report.files_scanned) >= 42

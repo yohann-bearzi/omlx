@@ -13,6 +13,7 @@ import mlx.nn as nn
 
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
+from ...formats.linear import _FormatLayer
 from ..deepseek_v4.switch_layers import _AFFINE_NATIVE_MIN_ROUTES, QuantizedSwitchLinear
 from .a8 import dense_a8
 from .activation import pack_fp8_activation, quantize_fp8_activation
@@ -221,7 +222,15 @@ class QuantizedProjection(QuantizedSwitchLinear):
 
     @property
     def input_dims(self):
+        if isinstance(self, _FormatLayer):
+            raise TypeError("QuantizedProjection.input_dims requires stock layer")
         return self.weight.shape[-1] * 32 // self.bits
+
+    @property
+    def output_dims(self):
+        if isinstance(self, _FormatLayer):
+            raise TypeError("QuantizedProjection.output_dims requires stock layer")
+        return self.weight.shape[-2]
 
     def _can_use_affine_blocks(self, x, sorted_indices, dtype=None):
         dtype = dtype or x.dtype
@@ -254,6 +263,10 @@ class QuantizedProjection(QuantizedSwitchLinear):
 
     def project_quantized(self, x, indices=None, sorted_indices=False, block_plan=None):
         """Project an input whose activation quantization is already complete."""
+        if isinstance(self, _FormatLayer):
+            raise TypeError(
+                "QuantizedProjection.project_quantized requires stock layer"
+            )
         if indices is None:
             if self.mode == "mxfp8":
                 y = mxfp8_gemv(x, self.weight, self.scales)

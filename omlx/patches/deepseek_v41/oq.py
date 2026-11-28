@@ -23,6 +23,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from ... import formats
 from ...model_discovery import SOURCE_RECORDS
 from ...oq import (
     _OQE_REFINE_SAMPLES,
@@ -64,6 +65,15 @@ def requantize_projection(
     width = weight.shape[-1]
     if source_spec is not None:
         width = width * 32 // source_spec["bits"]
+        src_mode = source_spec["mode"]
+        src_fmt = formats.get(src_mode)
+        if src_fmt is None:
+            raise formats.FormatRefusedError(
+                f"source projection {name} uses unregistered mode {src_mode!r}",
+                mode=src_mode,
+            )
+    else:
+        src_fmt = None
     if width % 64:
         raise ValueError("V4.1 affine projection width must divide into 64 channels")
     # Slice before dequantization. In particular, do not expand a complete
@@ -89,13 +99,14 @@ def requantize_projection(
                     value = value[expert] if weight.ndim == 3 else value
                     return value[start:stop]
 
-                chunk = mx.dequantize(
-                    chunk,
-                    part(".scales"),
-                    part(".biases"),
-                    group_size=source_spec.get("group_size", 32),
-                    bits=source_spec["bits"],
-                    mode=source_spec["mode"],
+                chunk_tensors = {"weight": chunk, "scales": part(".scales")}
+                biases_part = part(".biases")
+                if biases_part is not None:
+                    chunk_tensors["biases"] = biases_part
+                chunk = src_fmt.decode(
+                    chunk_tensors,
+                    source_spec["bits"],
+                    source_spec.get("group_size", 32),
                 )
             q, s, b = _quantize_chunked(
                 chunk.astype(mx.bfloat16), 64, bits, "affine", importance=imp
@@ -240,10 +251,10 @@ def quantize_engram(
             "data_offsets": [offset, offset + length],
         }
         offset += length
-    names = {key: f"{module_name}.{key}" if module_name else key for key in shapes}
+    record = {key: f"{module_name}.{key}" if module_name else key for key in shapes}
     encoded = json.dumps(
         {
-            **{names[key]: value for key, value in header.items()},
+            **{record[key]: value for key, value in header.items()},
             "__metadata__": {"format": "mlx"},
         },
         separators=(",", ":"),
@@ -296,10 +307,10 @@ def quantize_engram(
     partial.rename(destination)
     return {
         "weight_file": str(destination.name),
-        "weight_key": names["weight"],
+        "weight_key": record["weight"],
         "scale_file": str(destination.name),
-        "scale_key": names["scales"],
-        "bias_key": names["biases"],
+        "scale_key": record["scales"],
+        "bias_key": record["biases"],
         "bits": bits,
         "group_size": 32,
         "mode": "affine",

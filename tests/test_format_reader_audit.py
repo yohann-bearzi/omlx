@@ -471,19 +471,34 @@ PATH_DECISIONS = {
     "omlx/patches/deepseek_v4/switch_layers.py": (GATED, "DeepSeek family not ported"),
     "omlx/patches/deepseek_v4/utils_patch.py": (UNSERVED, "family not ported"),
     "omlx/patches/deepseek_v4/verify_qmv.py": (UNSERVED, "family not ported"),
-    "omlx/patches/deepseek_v41/a8.py": (GATED, "DeepSeek V4.1 family not ported"),
+    "omlx/patches/deepseek_v41/a8.py": (
+        "declines (guarded against _FormatLayer; format checkpoints keep A16)",
+        "tests/test_deepseek_v41_format_decline.py::test_a8_readers_decline_format_layers",
+    ),
     "omlx/patches/deepseek_v41/decode_fused.py": (
-        GATED,
-        "DeepSeek V4.1 family not ported",
+        "declines (guarded against _FormatLayer)",
+        "tests/test_deepseek_v41_format_decline.py::test_decode_and_engram_readers_decline_format_layers",
     ),
-    "omlx/patches/deepseek_v41/language.py": (GATED, "DeepSeek V4.1 family not ported"),
-    "omlx/patches/deepseek_v41/oq.py": (UNSERVED, "family not ported"),
-    "omlx/patches/deepseek_v41/oqh.py": (UNSERVED, "family not ported"),
+    "omlx/patches/deepseek_v41/language.py": (
+        "declines (native grouped_expert and block-list paths require stock QuantizedProjection)",
+        "tests/test_deepseek_v41_format_decline.py::test_expert_native_paths_decline_format_switch_linear",
+    ),
+    "omlx/patches/deepseek_v41/oq.py": (
+        WRITER,
+        "V4.1 oQ writer (dequantizes via registered QuantFormat.decode; Engram affine table)",
+    ),
+    "omlx/patches/deepseek_v41/oqh.py": (
+        WRITER,
+        "V4.1 oQh writer (dispatches FormatSwitchLinear, QuantizedProjection, and dense modules)",
+    ),
     "omlx/patches/deepseek_v41/quantization.py": (
-        GATED,
-        "DeepSeek V4.1 family not ported",
+        OWN,
+        "V4.1 stock QuantizedProjection (guarded against _FormatLayer)",
     ),
-    "omlx/patches/deepseek_v41/sensitivity.py": (UNSERVED, "family not ported"),
+    "omlx/patches/deepseek_v41/sensitivity.py": (
+        WRITER,
+        "V4.1 oQ sensitivity measurement (guards QuantizedProjection and nn.Linear)",
+    ),
     "omlx/patches/glm_moe_dsa/deepseek_v32.py": (UNSERVED, "family not ported"),
     "omlx/patches/glm_moe_dsa/sparse_mla.py": (UNSERVED, "family not ported"),
     "omlx/patches/glm_moe_dsa/switch_layers.py": (UNSERVED, "family not ported"),

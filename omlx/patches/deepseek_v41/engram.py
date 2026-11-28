@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ...formats.linear import _FormatLayer
 from .gemv import mxfp8_gemv_each
 from .quantization import QuantizedProjection, quantize_activation
 from .storage import DECODE_ROWS, dedupe_tuple_ids
@@ -138,7 +139,9 @@ class NgramHash:
 def _project_each(p, flat):
     """p applied to each row of flat ([count, k]) on its own, with one weight read for all
     rows (mxfp8_gemv_each), or None if p is not an MXFP8 projection."""
-    if not (isinstance(p, QuantizedProjection) and p.mode == "mxfp8" and p.group_size == 32):
+    if isinstance(p, _FormatLayer) or not (
+        isinstance(p, QuantizedProjection) and p.mode == "mxfp8" and p.group_size == 32
+    ):
         return None
     x = quantize_activation(flat) if p.quantize_input else flat
     parts = [mxfp8_gemv_each(x[i : i + 8], p.weight, p.scales) for i in range(0, x.shape[0], 8)]

@@ -10,8 +10,11 @@ adds them to the export, one module per writer call so each stays in one shard.
 import logging
 
 import mlx.core as mx
+import mlx.nn as nn
+from mlx_lm.models.switch_layers import SwitchLinear
 
 from ... import oq
+from ...formats.linear import FormatSwitchLinear, _FormatLayer
 from ...oqh import format as fmt
 from ...oqh import quantize, targets
 from .loading import load
@@ -45,7 +48,19 @@ def planned_bytes(inventory, allocation, names) -> int:
 
 
 def float_experts(module, first: int, stop: int) -> mx.array:
-    if isinstance(module, QuantizedProjection):
+    if isinstance(module, FormatSwitchLinear):
+        sliced = {
+            name: (
+                module[name]
+                if name in module.fmt.shared_tensors
+                else module[name][first:stop]
+            )
+            for name in (module.fmt.codes_name, *module.fmt.tensors)
+        }
+        return module.fmt.decode(sliced, module.bits, module.group_size).astype(
+            mx.float32
+        )
+    if isinstance(module, QuantizedProjection) and not isinstance(module, _FormatLayer):
         return mx.dequantize(
             module.weight[first:stop],
             module.scales[first:stop],
@@ -54,17 +69,27 @@ def float_experts(module, first: int, stop: int) -> mx.array:
             bits=module.bits,
             mode=module.mode,
         ).astype(mx.float32)
-    return module.weight[first:stop].astype(mx.float32)
+    if isinstance(module, (nn.Linear, SwitchLinear)):
+        return module.weight[first:stop].astype(mx.float32)
+    raise TypeError(f"Unsupported expert module for oQh: {type(module).__name__}")
 
 
 def _quantize_module(collector, owner, name, module, bits):
-    n_exp = int(module.weight.shape[0])
+    if isinstance(module, FormatSwitchLinear):
+        n_exp = int(module.num_experts)
+        out_dim = int(module.output_dims)
+    elif isinstance(
+        module, (QuantizedProjection, nn.Linear, SwitchLinear)
+    ) and not isinstance(module, _FormatLayer):
+        n_exp = int(module.weight.shape[0])
+        out_dim = int(module.weight.shape[-2])
+    else:
+        raise TypeError(f"Unsupported expert module for oQh: {type(module).__name__}")
     in_dim = oq.OQImatrixCollector._module_in_dim(module)
     key, block = targets.DEEPSEEK_V41.rotation(name, in_dim)
     signs = mx.array(fmt.make_signs(key, in_dim)).astype(mx.float32)
     packed, rscale = [], []
     before = after = 0.0
-    out_dim = int(module.weight.shape[-2])
     for first, stop in collector.expert_ranges(owner, n_exp, in_dim, out_dim):
         gram = oq._shrunk_gram(collector.switch_gram(owner, first, stop))
         weight = float_experts(module, first, stop)

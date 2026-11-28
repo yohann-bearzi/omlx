@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+from ...formats.linear import _FormatLayer
 from .loading import set_module
 from .oq import requantize_projection
 from .quantization import QuantizedProjection
@@ -46,24 +47,32 @@ def _quantized_block(block, bits, eligible=None, progress=None):
                 # Engram runs outside Block.__call__; wo_a is consumed directly
                 # as a dense weight by the attention output contraction.
                 continue
-            source_spec = None
-            if isinstance(module, QuantizedProjection):
+            if isinstance(module, QuantizedProjection) and not isinstance(
+                module, _FormatLayer
+            ):
                 source_spec = dict(
                     bits=module.bits,
                     mode=module.mode,
                     group_size=module.group_size,
                     quantize_input=module.quantize_input,
                 )
-            elif not isinstance(module, nn.Linear) or "bias" in module:
-                continue
-            width = module.input_dims if source_spec else module.weight.shape[-1]
-            if width % 64:
-                continue
-            values = {path + ".weight": module.weight}
-            if source_spec:
-                values[path + ".scales"] = module.scales
+                width = module.input_dims
+                if width % 64:
+                    continue
+                values = {
+                    path + ".weight": module.weight,
+                    path + ".scales": module.scales,
+                }
                 if "biases" in module:
                     values[path + ".biases"] = module.biases
+            elif isinstance(module, nn.Linear) and "bias" not in module:
+                source_spec = None
+                width = module.weight.shape[-1]
+                if width % 64:
+                    continue
+                values = {path + ".weight": module.weight}
+            else:
+                continue
             quantized, spec = requantize_projection(
                 values, path, source_spec, bits=bits, progress=progress
             )

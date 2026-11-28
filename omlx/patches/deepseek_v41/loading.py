@@ -15,9 +15,10 @@ from transformers import PreTrainedTokenizerFast
 
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
+from ...formats import FormatRefusedError
 from ...oqh import format as oqh_format
 from ...oqh.modules import from_tensors as oqh_module
-from ..format_load import refuse_format_checkpoint
+from ..format_load import _format_mode, refuse_format_checkpoint
 from ..mlx_lm_mtp import get_mtp_depth
 from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
@@ -187,6 +188,13 @@ def load(
                 "unsupported; falling back to full decoder prefill"
             )
     if a8_prefill:
+        fmt_mode = _format_mode(raw)
+        if fmt_mode is not None:
+            raise FormatRefusedError(
+                "DeepSeek V4.1 A8 prefill does not support quant format checkpoints",
+                mode=fmt_mode,
+                path=path,
+            )
         config.a8_prefill = quant_fast.oq_a8_available()
         config.a8_prefill_min_tokens = max(int(a8_prefill_min_tokens), MIN_TOKENS_FLOOR)
         if config.a8_prefill:

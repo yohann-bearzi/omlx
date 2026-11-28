@@ -16,6 +16,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from ... import formats
 from .sharding import ShardWriter
 from .storage import TensorFile, decode_array
 
@@ -68,7 +69,7 @@ def _repack_affine(raw, scale, scale_dtype, bias, bias_dtype, spec, force_dense)
         raise ValueError("Affine weights require both scales and biases")
     if scale_dtype not in _FLOAT_DTYPES or bias_dtype != scale_dtype:
         raise ValueError("Affine scales and biases must share a float dtype")
-    bits, group_size = spec["bits"], spec["group_size"]
+    bits, group_size = spec.get("bits"), spec.get("group_size")
     if raw.ndim != 2 or raw.dtype != np.dtype("<u4"):
         raise ValueError("Packed affine matrix must be rank two with U32 elements")
     width = raw.shape[-1] * 32 // bits
@@ -134,7 +135,8 @@ def repack_weight(
         values = {"weight": weight, "scales": mx.array(scales)}
         spec = {"bits": bits, "mode": f"mxfp{bits}"}
         if force_dense:
-            value = mx.dequantize(weight, values["scales"], group_size=32, **spec)
+            fmt = formats.get(spec["mode"])
+            value = fmt.decode(values, bits, 32)
             return {"weight": value.astype(mx.bfloat16)}, None
         return values, spec
     if scale is not None:
@@ -207,17 +209,19 @@ def iter_source_weights(source, config, mapping, *, preserve_mtp=False):
     def matrix(key, force_dense=False):
         # Affine sources use scales/biases; official MXFP sources use scale.
         prefix = key.removesuffix(".weight")
-        fields = {}
+        tensors = {}
         for field in ("weight", "scales", "biases", "scale"):
             sibling = prefix + "." + field
             if sibling in mapping:
-                fields[field] = read(sibling)
+                tensors[field] = read(sibling)
                 consumed.add(sibling)
         consumed.add(key)
-        raw, dtype = fields["weight"]
+        raw, dtype = tensors["weight"]
         spec = source_quantization_spec(config, prefix) if dtype == "U32" else None
-        scale, scale_dtype = fields.get("scales") or fields.get("scale") or (None, None)
-        bias, bias_dtype = fields.get("biases") or (None, None)
+        scale, scale_dtype = (
+            tensors.get("scales") or tensors.get("scale") or (None, None)
+        )
+        bias, bias_dtype = tensors.get("biases") or (None, None)
         # QuantizedProjection cannot retain a linear bias, so keep that module dense.
         return repack_weight(
             raw,

@@ -10,6 +10,7 @@ from dataclasses import replace
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...formats.linear import _FormatLayer
 from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
 from .head import project_logits
 from .language import Attention, Block, RMSNorm, hc_mixes, hc_post, hc_pre, rope
@@ -90,6 +91,8 @@ class DSparkAttention(Attention):
         )
         # 1017 reference DSparkAttention: act_quant(o) before the wo_a einsum.
         grouped = quantize_activation(out.reshape(batch, length, c.o_groups, -1))
+        if isinstance(self.wo_a, _FormatLayer):
+            raise TypeError("DSparkAttention.wo_a must not be a format layer")
         weight = self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1)
         return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
 
@@ -102,6 +105,8 @@ class MarkovHead(nn.Module):
 
     def __call__(self, ids):
         embedding = self.embed(ids)
+        if isinstance(self.head, _FormatLayer):
+            raise TypeError("MarkovHead.head must not be a format layer")
         return (
             project_logits(embedding, self.head.weight),
             embedding,
@@ -114,6 +119,8 @@ class ConfidenceHead(nn.Module):
         self.proj = nn.Linear(c.dim + c.dspark_markov_rank, 1, bias=False)
 
     def __call__(self, h, markov):
+        if isinstance(self.proj, _FormatLayer):
+            raise TypeError("ConfidenceHead.proj must not be a format layer")
         joined = mx.concatenate([h, markov], axis=-1).astype(mx.float32)
         return (joined @ self.proj.weight.astype(mx.float32).T).squeeze(-1)
 
@@ -224,6 +231,8 @@ def proposal_forward(model, input_ids, cache, draft_length=None):
     """Compute parallel draft logits; the shared loop applies Markov biases."""
     h = proposal_hidden(model, input_ids, cache, draft_length)
     final = model.mtp[-1]
+    if isinstance(model.head, _FormatLayer):
+        raise TypeError("model.head must not be a format layer")
     return project_logits(final.norm(h), model.head.weight), h
 
 

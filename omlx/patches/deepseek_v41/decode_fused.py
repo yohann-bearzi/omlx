@@ -15,6 +15,7 @@ from functools import lru_cache
 import mlx.core as mx
 import numpy as np
 
+from ...formats.linear import _FormatLayer
 from . import decode_layer as DL
 from . import decode_moe as DM
 from . import growth
@@ -84,13 +85,18 @@ def _woa_mxfp8(att):
     layer; a wo_a that does not round-trip exactly keeps the unfused path."""
     cached = getattr(att, "_woa_mx", None)
     if cached is None:
-        w = att.wo_a.weight
         cached = False
-        if not isinstance(att.wo_a, QuantizedProjection) and w.dtype == mx.bfloat16 and w.shape[-1] % 32 == 0:
-            q, s = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")[:2]
-            back = mx.dequantize(q, s, None, group_size=32, bits=8, mode="mxfp8", dtype=w.dtype)
-            if bool(mx.array_equal(back, w).item()):
-                cached = (q, s)
+        if not isinstance(att.wo_a, _FormatLayer) and not isinstance(
+            att.wo_a, QuantizedProjection
+        ):
+            w = att.wo_a.weight
+            if w.dtype == mx.bfloat16 and w.shape[-1] % 32 == 0:
+                q, s = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")[:2]
+                back = mx.dequantize(
+                    q, s, None, group_size=32, bits=8, mode="mxfp8", dtype=w.dtype
+                )
+                if bool(mx.array_equal(back, w).item()):
+                    cached = (q, s)
         object.__setattr__(att, "_woa_mx", cached)
     return cached or None
 
@@ -106,6 +112,8 @@ def _fused_projection(p):
 
 def _wb(p):
     """(weight, scales, biases) kernel inputs of a projection; MXFP passes a dummy bias."""
+    if isinstance(p, _FormatLayer):
+        raise TypeError("fused decode requires stock projection")
     return p.weight, p.scales, DM._biases(p)
 
 
@@ -137,8 +145,8 @@ def gemv_fp8(x, a, b=None, tiles=False):
     if tiles and _affine(_pair_formats(a, b)):
         ya, yb = gemv_fp8_nb(x.reshape(1, -1), a, b)
         return ya.reshape(-1), (yb.reshape(-1) if b is not None else None)
-    na, k = a.weight.shape[0], a.input_dims
-    nb = 0 if b is None else b.weight.shape[0]
+    na, k = a.output_dims, a.input_dims
+    nb = 0 if b is None else b.output_dims
     assert na % 4 == 0 and nb % 4 == 0, "4-row simdgroups must not straddle the two matrices"
     ya, yb = DL.kernel("gemv_fp8", _pair_formats(a, b))(
         inputs=_pair_inputs(x, a, b),
@@ -525,8 +533,8 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
     always run on matrix tiles (rows kernels are ALU bound there), which give a vector the
     same result for any B, as gemv_fp8(tiles=True) does."""
     b_n = x.shape[0]
-    na, k = a.weight.shape[0], a.input_dims
-    nb = 0 if b is None else b.weight.shape[0]
+    na, k = a.output_dims, a.input_dims
+    nb = 0 if b is None else b.output_dims
     assert na % 4 == 0 and nb % 4 == 0
     formats = _pair_formats(a, b)
     affine = _affine(formats)

@@ -17,6 +17,7 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...formats.linear import _FormatLayer
 from ..m5_gather_qmm_a8 import (
     _FMT_INT8,
     _FMT_MXFP4,
@@ -39,9 +40,15 @@ _DENSE_BM = 128
 MIN_TOKENS_FLOOR = _MIN_TOKENS_FLOOR
 
 
+def _not_format(projection):
+    return not isinstance(projection, _FormatLayer)
+
+
 def _affine_gs64(projection, bits, ndim):
     """Affine GS64 codes with matching fp16/bf16 scales and biases, as the
     A8 kernels read them."""
+    if isinstance(projection, _FormatLayer):
+        return False
     weight = projection.get("weight")
     scales, biases = projection.get("scales"), projection.get("biases")
     bits_ok = getattr(projection, "bits", None) in bits
@@ -65,6 +72,8 @@ def _affine_gs64(projection, bits, ndim):
 
 def _mx(projection, mode, ndim):
     """Source-precision MX codes with E8M0 scales per 32 and no bias."""
+    if isinstance(projection, _FormatLayer):
+        return False
     weight, scales = projection.get("weight"), projection.get("scales")
     return (
         getattr(projection, "mode", None) == mode
@@ -121,7 +130,7 @@ def tag_dense_a8(language_model, min_tokens, skip=(), group_scales=False) -> int
 
 def _plan(projection, x):
     tag = getattr(projection, _PLAN, None)
-    if tag is None:
+    if tag is None or isinstance(projection, _FormatLayer):
         return None
     # MX scales are E8M0 bytes; the output takes the activation dtype.
     dtype = x.dtype if tag[0] is _MXFP8 else projection.scales.dtype
@@ -133,6 +142,8 @@ def _plan(projection, x):
 def _mxfp8_gather(x, projections, **kwargs):
     """Dense MXFP8 projections of ``x`` as a one-expert INT8 gather; a second
     projection is the up half of a paired SwiGLU."""
+    if not all(_not_format(p) for p in projections):
+        return None
     rows = x.size // x.shape[-1]
     (w, s), *up = [mxfp8_to_int8(p.weight[None], p.scales[None]) for p in projections]
     y = sorted_gather_qmm_a8_mx(
@@ -222,14 +233,26 @@ def routed_experts_a8(experts, x, flat, order, weights, min_tokens):
     ``weights`` the route weights in token order.
     """
     # Offloaded experts stream their weights and keep the A16 path.
-    projections = [getattr(experts, name, None) for name in ("w1", "w3", "w2")]
-    if all(p is not None and _mx(p, "mxfp4", 3) for p in projections):
+    w1, w3, w2 = (getattr(experts, name, None) for name in ("w1", "w3", "w2"))
+    if not (
+        w1 is not None
+        and w3 is not None
+        and w2 is not None
+        and _not_format(w1)
+        and _not_format(w3)
+        and _not_format(w2)
+    ):
+        return None
+    if _mx(w1, "mxfp4", 3) and _mx(w3, "mxfp4", 3) and _mx(w2, "mxfp4", 3):
         mxfp4 = True
-    elif all(p is not None and _affine_gs64(p, (2, 3, 4), 3) for p in projections):
+    elif (
+        _affine_gs64(w1, (2, 3, 4), 3)
+        and _affine_gs64(w3, (2, 3, 4), 3)
+        and _affine_gs64(w2, (2, 3, 4), 3)
+    ):
         mxfp4 = False
     else:
         return None
-    w1, w3, w2 = projections
     if x.dtype not in (mx.float16, mx.bfloat16):
         return None
     tokens = _tokens(x, min_tokens, x.dtype if mxfp4 else w1.scales.dtype)

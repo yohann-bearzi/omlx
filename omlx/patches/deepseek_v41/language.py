@@ -21,6 +21,7 @@ from omlx.custom_kernels.attention import fast as attention_fast
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.utils.hardware import get_max_working_set_bytes
 
+from ...formats.linear import _FormatLayer
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
 from . import decode_fused, growth
 from .a8 import dense_a8_pair, routed_experts_a8, shared_expert_a8
@@ -486,6 +487,8 @@ class Attention(nn.Module):
         grouped = rope(
             out, rope_positions, c, bool(ratio), inverse=True, quantize=True, heads_major=heads_major
         ).reshape(1, length, c.o_groups, -1)
+        if isinstance(self.wo_a, _FormatLayer):
+            raise TypeError("Attention.wo_a must not be a format layer")
         weight = self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1)
         return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
 
@@ -537,6 +540,7 @@ class Expert(nn.Module):
             and mx.default_device() != mx.cpu
             and all(
                 isinstance(p, QuantizedProjection)
+                and not isinstance(p, _FormatLayer)
                 and (
                     (p.mode in ("mxfp4", "mxfp8") and p.group_size == 32)
                     or (
@@ -563,6 +567,8 @@ class Expert(nn.Module):
             lhs = mx.arange(ids.size, dtype=mx.uint32) // indices.shape[-1]
 
             def gather(value, projection, left):
+                if isinstance(projection, _FormatLayer):
+                    raise TypeError("grouped_expert requires stock projection")
                 return mx.gather_qmm(
                     value,
                     projection.weight,
@@ -615,6 +621,8 @@ class Expert(nn.Module):
         if (
             block_plan is not None
             and block_kind == "mxfp4"
+            and not isinstance(self.w1, _FormatLayer)
+            and not isinstance(self.w3, _FormatLayer)
             and self.w1.quantize_input == self.w3.quantize_input
             and self.w1.output_dims == self.w3.output_dims
             and quant_fast.has_symbol("mxfp4_gather_qmm_pair_concat_blocks")
@@ -636,6 +644,8 @@ class Expert(nn.Module):
             up = pair[..., self.w1.output_dims :]
         elif (
             block_kind == "affine"
+            and not isinstance(self.w1, _FormatLayer)
+            and not isinstance(self.w3, _FormatLayer)
             and self.w1.bits == self.w3.bits
             and self.w1.group_size == self.w3.group_size
             and self.w1.quantize_input == self.w3.quantize_input
@@ -1203,7 +1213,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         x = self.norm(hc_pre(h, pre))
         if self.pipeline_size > 1:
             x = _gather_stage(x)
-        return x if skip_logits else project_logits(x, self.head.weight)
+        if skip_logits:
+            return x
+        if isinstance(self.head, _FormatLayer):
+            raise TypeError("LanguageModel.head must not be a format layer")
+        return project_logits(x, self.head.weight)
 
     def _batched_decode_ok(self, input_ids, cache, masks, inputs_embeds, capture, kwargs):
         """One token per request at a valid position, through supported fused layers.

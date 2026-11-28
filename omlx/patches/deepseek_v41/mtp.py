@@ -3,6 +3,7 @@
 
 import mlx.core as mx
 
+from ...formats.linear import _FormatLayer
 from . import decode_fused, growth
 from .head import project_logits
 
@@ -111,6 +112,8 @@ class DSparkMixin:
 
     def dspark_logits(self, hidden):
         """The DSpark vocabulary head of dspark_hidden_rows outputs (any number of rows)."""
+        if isinstance(self.head, _FormatLayer):
+            raise TypeError("DSparkMixin.head must not be a format layer")
         return project_logits(self.mtp[-1].norm(hidden), self.head.weight)
 
     def dspark_markov(self, token_ids):

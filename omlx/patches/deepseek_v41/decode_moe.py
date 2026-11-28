@@ -26,6 +26,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from ...formats.linear import _FormatLayer
+
 _HEADER = r"""
 #include <metal_simdgroup_matrix>
 constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -957,9 +959,13 @@ def use_mma(nb):
 def weight_format(p):
     """(mode, bits, group_size) of a projection the fused kernels read, or None: MXFP8 /
     MXFP4 with group 32, or affine (oQ exports) with bf16 / fp16 scales and biases."""
-    mode = getattr(p, "mode", None)
-    if p is None or not getattr(p, "quantize_input", True):
+    if (
+        p is None
+        or isinstance(p, _FormatLayer)
+        or not getattr(p, "quantize_input", True)
+    ):
         return None
+    mode = getattr(p, "mode", None)
     if "rscale" in p and "oqh_signs" in p:
         ok = p.bits in (2, 3, 4, 5, 6, 8) and p.rscale.dtype in (mx.bfloat16, mx.float16)
         return ("oqh", p.bits, 0) if ok else None   # one group per row
@@ -1038,6 +1044,8 @@ def _biases(p):
 
 def _parts(p):
     """(weight, scales, biases) kernel inputs of a projection; oQh passes its row scales."""
+    if isinstance(p, _FormatLayer):
+        raise TypeError("fused MoE requires stock projection")
     return p.weight, p.rscale if "rscale" in p else p.scales, _biases(p)
 
 
@@ -1062,6 +1070,8 @@ def _gate_kernel():
 
 def _gate(moe, x, config):
     """Gate scores [NB * n_experts] and act_quant(x) [NB * dim] of x: [NB, dim] bf16."""
+    if isinstance(moe.gate, _FormatLayer):
+        raise TypeError("MoE gate must not be a format layer")
     nb, dim, ne = x.shape[0], config.dim, config.n_routed_experts
     tpg = 256
     ks = next(k for k in (4, 2, 1) if dim % (256 * k) == 0)
