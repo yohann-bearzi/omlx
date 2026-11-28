@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DeepSeek V4.1 E4M3 and E2M1 weights with E8M0 per-group scales."""
+
+from functools import cache
+from math import gcd
+
+import mlx.core as mx
+
+from . import ApplyRead, Dot, DotReads, LoadRead, MaddRead, QuantFormat, Tile, TileReads
+
+_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
+_TENSORS = ("scales",)
+
+# Two codes sixteen bits apart become the halves of one half2. For E4M3FN
+# the carry from magnitude 127 sets the missing half exponent bit (NaN).
+_PAIR = {
+    8: """uint mag = q & 0x007f007fu;
+    uint nan = ((mag + 0x00010001u) & 0x00800080u) << 7;
+    return float2(as_type<half2>(((q & 0x00800080u) << 8) | (mag << 7) | nan));""",
+    4: """return float2(as_type<half2>(((q & 0x00080008u) << 12) |
+                                 ((q & 0x00070007u) << 9)));""",
+}
+
+
+def _metal(bits):
+    shift = 8 if bits == 8 else 14
+    return f"""
+inline float2 pair(uint q) {{
+    {_PAIR[bits]}
+}}
+constant constexpr int BITS = {bits};
+constant constexpr int SHIFT = {shift};
+constant constexpr int HALF_WORD = 16 / BITS;
+
+"""
+
+
+_DOT = """
+// Shift the result back even when it is subnormal. Metal arithmetic would
+// flush that result; the discarded significand bits round to nearest even.
+inline float lower(float v, uint shift) {
+    if (!shift) return v;
+    uint raw = as_type<uint>(v), mag = raw & 0x7fffffffu;
+    if (mag >= 0x7f800000u) return v;
+    int e = int(mag >> 23) - int(shift);
+    if (e > 0) return as_type<float>(raw - (shift << 23));
+    uint sign = raw & 0x80000000u;
+    if (!mag || e < -23) return as_type<float>(sign);
+    uint m = 0x800000u | (mag & 0x7fffffu), r = uint(1 - e);
+    uint rounded = (m + ((1u << (r - 1u)) - 1u) + ((m >> r) & 1u)) >> r;
+    return as_type<float>(sign | rounded);
+}
+
+// Eight raw E4M3 halves can sum to fourteen. Reserve four exponent bits
+// in load() so their partial dot stays finite for finite FP32 activations.
+constant constexpr int RESERVE = BITS == 8 ? 4 : 0;
+
+inline float scaled_dot(float v, uint s) {
+    constexpr uint offset = SHIFT + RESERVE;
+    if (s + offset < 255u) return v * as_type<float>((s + offset) << 23);
+    float scale = as_type<float>(s == 255u ? 0x7fc00000u : s << 23);
+    return (v * float(1u << offset)) * scale;
+}
+
+struct Dot {
+  static constant constexpr int CONTRACT = 1;
+  const device uchar* codes;
+  const device uchar* scales;
+
+  template <int K> struct Lanes {
+    static constant constexpr int VPT = __VPT__;
+    static constant constexpr int BLOCK = 32 * VPT;
+    static_assert(K % 32 == 0 && (BITS == 8 || K % BLOCK == 0));
+    static constant constexpr uint ALIGN = __ALIGN__;
+    const device uint* w;
+    const device uchar* s;
+    const device uchar* first;
+    uint shifts[ALIGN];
+    uint available;
+    Lanes(Dot m, size_t row, uint lane)
+      : w((const device uint*)m.codes + (row * K + lane * VPT) / (32 / BITS)),
+        s(m.scales + row * (K / 32) + lane * VPT / 32),
+        first(m.scales + row * (K / 32)), available(ALIGN - uint(row % ALIGN)) {
+      for (uint r = 0; r < ALIGN; ++r) {
+        shifts[r] = row < __ROWS__ && r < available ? row_lift(r) : 0;
+      }
+    }
+    static constant constexpr uint LIMIT =
+        127 - (BITS == 8 ? 9 : 3) - (32 - __builtin_clz(K - 1));
+    uint row_lift(int r) const {
+      // Scale a tiny row before reduction to keep its lane partials normal.
+      // LIMIT leaves enough exponent bits for K maximum-magnitude codes.
+      const device uchar* groups = first + r * (K / 32);
+      uint peak = groups[0];
+      if (peak >= LIMIT) return 0;
+      for (int g = 1; g < K / 32; ++g) {
+        peak = max(peak, uint(groups[g]));
+        if (peak >= LIMIT) return 0;
+      }
+      return LIMIT - peak;
+    }
+    uint lift(int r) const { return uint(r) < available ? shifts[r] : row_lift(r); }
+    struct Row { const device uint* w; uint s; };
+    Row row(int r) const {
+      uint scale = s[r * (K / 32)];
+      scale += lift(r);
+      return {w + r * (K / (32 / BITS)), scale};
+    }
+    void step() { w += BLOCK / (32 / BITS); s += BLOCK / 32; }
+    __OMLX_READ_LOAD__ {
+      for (int i = 0; i < VPT; ++i) xt[i] = float(x[i]) * (1.0f / float(1u << RESERVE));
+      return 0.0f;
+    }
+    struct Decoded { float v[VPT]; uint s; };
+    static Decoded decode(Row r) {
+      Decoded d;
+      d.s = r.s;
+      __LOAD_WORDS__
+      for (int i = 0; i < VPT; i += 2 * HALF_WORD) {
+        uint word = __WORD__;
+        for (int j = 0; j < HALF_WORD; ++j) {
+          float2 p = pair(word >> (BITS * j));
+          d.v[i + j] = p.x;
+          d.v[i + j + HALF_WORD] = p.y;
+        }
+      }
+      return d;
+    }
+    __OMLX_READ_APPLY__ {
+      float v = 0;
+      for (int i = 0; i < VPT; ++i) v += xt[i] * d.v[i];
+      return acc + scaled_dot(v, d.s);
+    }
+    __OMLX_READ_MADD__ {
+      return apply(acc, decode(r), xt, aux);
+    }
+    float finish(int r, float v) const { return lower(v, lift(r)); }
+  };
+};
+"""
+
+_TILE = """
+struct Tile {
+  static constant constexpr int CONTRACT = 1;
+  const device uchar* codes;
+  const device uchar* scales;
+
+  template <int K> struct Runs {
+    static constant constexpr int RUN = 8, GROUP = 32;
+    static_assert(K % GROUP == 0);
+    using Codes = __CODES__;
+    struct P { float factor; bool low; };
+    const device Codes* w;
+    const device uchar* s;
+    Runs(Tile m, size_t row)
+      : w((const device Codes*)m.codes + row * (K / RUN)),
+        s(m.scales + row * (K / GROUP)) {}
+    P params(int g) const {
+      uint e = s[g];
+      if (e < 10u) return {as_type<float>((e + 16u) << 23), true};
+      return {as_type<float>(e == 255u ? 0x7fc00000u : e << 23), false};
+    }
+    Codes fetch(int run) const { return w[run]; }
+    __OMLX_READ_WEIGHT__ {
+      uint word = __WORD__;
+      float v = pair(word >> (BITS * (i % HALF_WORD)))[(i / HALF_WORD) % 2];
+      float w = float(half(v) * half(1u << SHIFT)) * p.factor;
+      if (!p.low) return w;
+      uint raw = as_type<uint>(w), mag = raw & 0x7fffffffu;
+      if (mag > 0x7f800000u) return w;
+      // At 2^-110 one ULP is 2^16 times the smallest FP32 subnormal.
+      constexpr float floor = 0x1p-110f;
+      uint normal = mag - (16u << 23);
+      uint sub = as_type<uint>(as_type<float>(mag) + floor) - as_type<uint>(floor);
+      return as_type<float>((raw & 0x80000000u) |
+                            (mag < as_type<uint>(floor) ? sub : normal));
+    }
+  };
+};
+"""
+
+
+@cache
+def _dot(bits, vpt, align, rows):
+    key = f"mxfp{bits}_dot_v{vpt}_a{align}_n{rows}"
+    code = (
+        _DOT.replace("__VPT__", str(vpt))
+        .replace("__ROWS__", str(rows))
+        .replace("__ALIGN__", str(align))
+    )
+    two_words = vpt * bits == 64
+    code = code.replace(
+        "__LOAD_WORDS__",
+        "uint2 words = *(const device uint2*)r.w;" if two_words else "",
+    ).replace("__WORD__", "words[i / (2 * HALF_WORD)]" if two_words else "r.w[0]")
+    return Dot(
+        key,
+        f"namespace {key} {{\n{_metal(bits)}{code}}}",
+        f"{key}::Dot",
+        _TENSORS,
+        _DTYPES,
+        vpt=vpt,
+        reads=DotReads(load=LoadRead(), madd=MaddRead(), apply=ApplyRead()),
+    )
+
+
+@cache
+def _tile(bits):
+    key = f"mxfp{bits}_tile"
+    code = _TILE.replace("__CODES__", "uint2" if bits == 8 else "uint").replace(
+        "__WORD__", "q[i / 4]" if bits == 8 else "q"
+    )
+    return Tile(
+        key,
+        f"namespace {key} {{\n{_metal(bits)}{code}}}",
+        f"{key}::Tile",
+        _TENSORS,
+        _DTYPES,
+        reads=TileReads(),
+    )
+
+
+class _MxfpFormat(QuantFormat):
+    tensors = _TENSORS
+    contract = 1
+    bits: int
+
+    def layout(self, k, n, bits, group_size):
+        if bits != self.bits or group_size != 32 or k <= 0 or n <= 0 or k % 32:
+            return None
+        return {
+            "weight": ((n, k // (32 // bits)), mx.uint32),
+            "scales": ((n, k // 32), mx.uint8),
+        }
+
+    def _valid(self, layer, k, n):
+        layout = self.layout(k, n, layer.bits, layer.group_size)
+        if layout is None or "biases" in layer:
+            return False
+        weight, scales = layer.get("weight"), layer.get("scales")
+        return (
+            isinstance(weight, mx.array)
+            and isinstance(scales, mx.array)
+            and weight.ndim in (2, 3)
+            and weight.shape[:-2] == scales.shape[:-2]
+            and weight.size >= 8
+            and scales.size >= 8
+            and (weight.shape[-2:], weight.dtype) == layout["weight"]
+            and (scales.shape[-2:], scales.dtype) == layout["scales"]
+        )
+
+    def dot(self, layer, k, n):
+        if (self.bits == 4 and k % 256) or not self._valid(layer, k, n):
+            return None
+        return _dot(
+            self.bits,
+            16 if self.bits == 4 and k % 512 == 0 else 8,
+            gcd(n, 4),
+            layer["scales"].size // (k // 32),
+        )
+
+    def tile(self, layer, k, n):
+        if self._valid(layer, k, n):
+            return _tile(self.bits)
+        return None
+
+    def decode(self, tensors, bits, group_size):
+        return mx.dequantize(
+            tensors["weight"],
+            tensors["scales"],
+            bits=bits,
+            group_size=group_size,
+            mode=self.mode,
+        )
+
+
+class Mxfp8Format(_MxfpFormat):
+    mode = "mxfp8"
+    bits = 8
+
+
+class Mxfp4Format(_MxfpFormat):
+    mode = "mxfp4"
+    bits = 4
+
+
+MXFP8 = Mxfp8Format()
+MXFP4 = Mxfp4Format()

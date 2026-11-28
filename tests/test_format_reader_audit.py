@@ -342,6 +342,7 @@ PATH_DECISIONS = {
         "tests/test_formats_debug.py: the debug tool reads layers' own tensors "
         "and builds MLX baselines; it is never imported by a runtime module",
     ),
+    "omlx/formats/mxfp.py": (OWN, "MXFP face layout and packed weight readers"),
     "omlx/formats/oqh.py": (OWN, "the built-in oQh formats' own implementation"),
     "omlx/formats/kernels.py": (OWN, "the format kernel builders"),
     "omlx/formats/tile_dense.py": (
@@ -825,6 +826,10 @@ EXPECTED = {
         "read bits",
         "read group_size",
     ),
+    ("omlx/formats/mxfp.py", "_MxfpFormat._valid"): ("read bits", "read group_size"),
+    ("omlx/formats/mxfp.py", "_MxfpFormat.dot"): ("read bits",),
+    ("omlx/formats/mxfp.py", "_MxfpFormat.layout"): ("read bits",),
+    ("omlx/formats/mxfp.py", "_MxfpFormat.tile"): ("read bits",),
     ("omlx/formats/oqh.py", "OqhAffineFormat.codes"): ("read bits", "read group_size"),
     ("omlx/formats/oqh.py", "OqhAffineFormat.dot"): ("read bits", "read group_size"),
     ("omlx/formats/oqh.py", "OqhAffineFormat.tile"): ("read bits", "read group_size"),
