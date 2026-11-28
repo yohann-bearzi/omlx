@@ -1615,22 +1615,25 @@ def _format_layer(layer, layer_cls, signature, arguments):
             # A record of a built-in mode is read where it was written, or
             # refused as damaged: the switch's list does not hide it.
             checkpoint._record(mode)
-        # A built-in format builds its layers only in the families the stock
-        # switch has ported (a plugin's own record always builds its); every
-        # other checkpoint of an MLX mode keeps MLX's layer, as before.
+        # The stock switch takes one of MLX's modes: affine, the mode of the
+        # stock checkpoints it ports (a plugin's own record always builds
+        # its). Another built-in of an MLX mode (mxfp8, mxfp4) builds its
+        # layers from a checkpoint's record alone: an unrecorded checkpoint
+        # of it keeps MLX's layer, as before.
         if (
             mode in formats._BUILTIN_MODES
             and formats._mlx_runs(mode)
             and not kept_record
             and (
-                checkpoint is None
+                mode != "affine"
+                or checkpoint is None
                 or getattr(_SHARDED, "entry", None) is not None
                 or not _ported(checkpoint)
             )
         ):
             # Outside a load, under a distributed loader (a rank shards MLX's
-            # own packed layers, DEFERRED 29), or in a family the switch has
-            # not ported: MLX's layer, as before.
+            # own packed layers, DEFERRED 29), in a family the switch has not
+            # ported, or of another of MLX's modes: MLX's layer, as before.
             return None
         geometry = (k, n, bits, group_size)
         if checkpoint is not None:

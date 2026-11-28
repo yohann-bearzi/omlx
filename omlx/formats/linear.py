@@ -1966,11 +1966,10 @@ class _FormatLayer(nn.Module):
         has_transform = formats._declares_input_transform(fmt)
         self.__dict__.update(
             _tensors=names,
-            _stock=(
-                mode in formats._BUILTIN_MODES
-                and formats._mlx_runs(mode)
-                and not has_transform
-            ),
+            # MLX's own matmul, over MLX's own tensor names: the built-in
+            # affine format's layout alone. A format of another of MLX's
+            # modes (mxfp8, mxfp4) keeps no biases for it to pass.
+            _stock=(mode == "affine" and not has_transform),
             _stored_floats=tuple(
                 name for name, (_, dtype) in (layout or {}).items() if dtype is None
             ),

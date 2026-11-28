@@ -100,6 +100,8 @@ ENTRY_POINT_GROUP = "omlx.quant_formats"
 # Formats that ship with oMLX, as entry-point values ("module:attribute").
 BUILTIN: tuple[str, ...] = (
     "omlx.formats.affine:FORMAT",
+    "omlx.formats.mxfp:MXFP4",
+    "omlx.formats.mxfp:MXFP8",
     "omlx.formats.oqh:OQH",
     "omlx.formats.oqh:OQH_AFFINE",
 )
@@ -1354,7 +1356,10 @@ def _bound_transform(fmt, layer, transforms):
 
 def dot(layer, k: int, n: int) -> Dot | None:
     """The mat-vec face of ``layer``'s ``(..., n, k)`` matrix, or None when
-    its format (``layer.mode``) is unknown or has none for it.
+    its format (``layer.mode``) is unknown or has none for it. A layer MLX
+    built keeps MLX's route for every one of MLX's modes but affine:
+    another built-in format of an MLX mode builds its layers from a
+    checkpoint's record alone.
 
     A format layer that still holds a load's placeholder is refused, as
     its call refuses it (``linear``).
@@ -1414,6 +1419,12 @@ def _face(layer, k: int, n: int, kind: type, name: str, keeps: str):
     # A format's layer keeps the object that reads it; MLX's have a mode.
     fmt = getattr(layer, "fmt", None)
     if not isinstance(fmt, QuantFormat):
+        # MLX built the layer, and a face here would change its route: of
+        # MLX's own modes only affine runs one, so a built-in format of
+        # another of them (mxfp8, mxfp4) gives its faces to the layers a
+        # checkpoint's record builds alone.
+        if mode != "affine" and _mlx_runs(mode):
+            return None
         fmt = get(mode)
     if fmt is None:
         return None

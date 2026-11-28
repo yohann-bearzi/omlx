@@ -22,6 +22,7 @@ This page is the contract between oMLX and a format. It has a revision number, a
 | `omlx/oq.py` | oQ, which writes a checkpoint in a format |
 | `omlx/formats/testing.py` | checks for a format's own tests |
 | `omlx/formats/affine.py` | affine, the built-in format |
+| `omlx/formats/mxfp.py` | mxfp8 and mxfp4, the built-in micro-scaling formats |
 
 ## Register a format
 
@@ -336,6 +337,24 @@ in the bridge family list (`qwen4_exp`, `qwen3_5`, `qwen3_5_moe`) that are
 D10-verified in `oq._QUANT_FORMAT_VERIFIED` (currently `qwen4_exp`) bridge
 onto `FormatSwitchLinear` and `FormatLinear` at load while
 non-verified/TP/sharded families keep upstream oQh modules.
+
+### Built-in `mxfp8` and `mxfp4`
+
+The built-in formats `mxfp8` (E4M3 codes, 8 bits) and `mxfp4` (E2M1 codes,
+4 bits) keep MLX's own micro-scaling layout: `weight` holds the packed codes
+(`(n, k // (32 // bits))`, `uint32`), `scales` one E8M0 byte per group of 32
+(`(n, k // 32)`, `uint8`), and `decode` is MLX's `mx.dequantize`. Their
+`Dot` face reads 8 lanes a step, or 16 for `mxfp4` when K is a multiple of
+512, and scales each lane's partial in FP32 by its group's E8M0 byte; their
+`Tile` face decodes a run of 8 codes with bit shifts and applies the
+group's scale, with no lookup table. `layout` returns None for a K that 32
+does not divide.
+
+Both are MLX's own modes, so the stock switch (`PORTED`) does not take
+their checkpoints: an unrecorded checkpoint of either loads as MLX's
+layers on every family, and such a layer keeps MLX's route (`formats.dot`
+and `formats.tile` give it no face). Their format layers come from a
+checkpoint that records the format, in a family verified with it.
 
 ### Future `CONTRACT >= 2` sketch (fused on-the-fly dot transform)
 

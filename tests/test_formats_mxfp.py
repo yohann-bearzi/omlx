@@ -5,8 +5,11 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from omlx import formats
 from omlx.formats import testing
+from omlx.formats.linear import FormatLinear
 from omlx.formats.mxfp import MXFP4, MXFP8
+from omlx.patches import moe_verify_gather, qwen35_moe_routed_decode, row_exact_qmv
 from omlx.patches.deepseek_v41.quantization import quantize_activation
 
 # The grouped wo_a geometry is also in the D4 census (BF16 in the checkpoint).
@@ -186,3 +189,62 @@ def test_mxfp8_last_simd_block_reads_only_live_groups():
     out = testing.dot_rows(MXFP8.dot(layer, k, n), (w, s), x, n, packs=(5, 0))
     np.testing.assert_array_equal(out, np.full(n, k, np.float32))
     assert MXFP4.dot(_layer(4, w[:, ::2], s), k, n) is None
+
+
+def _mlx_layer(k, n, bits, mode):
+    """The quantized linear MLX's own quantization builds."""
+    mx.random.seed(0)
+    weight = (mx.random.normal((n, k)) * 0.05).astype(mx.float32)
+    layer = nn.QuantizedLinear(k, n, bias=False, group_size=32, bits=bits, mode=mode)
+    layer.weight, layer.scales = mx.quantize(
+        weight, group_size=32, bits=bits, mode=mode
+    )
+    return layer
+
+
+def _mlx_switch(experts, k, n, bits, mode):
+    """The module MLX's switch layer holds: its mode and a stack's tensors."""
+    layers = [_mlx_layer(k, n, bits, mode) for _ in range(experts)]
+    stack = nn.Module()
+    stack.mode, stack.bits, stack.group_size = mode, bits, 32
+    stack.weight = mx.stack([layer.weight for layer in layers])
+    stack.scales = mx.stack([layer.scales for layer in layers])
+    return stack
+
+
+@pytest.mark.parametrize("fmt,mode,bits", [(MXFP8, "mxfp8", 8), (MXFP4, "mxfp4", 4)])
+def test_a_built_in_mxfp_gives_no_face_to_mlx_s_layer(fmt, mode, bits):
+    assert formats.get(mode) is fmt
+    assert mode in formats._BUILTIN_MODES
+    layer = _mlx_layer(512, 8, bits, mode)
+    assert type(layer) is nn.QuantizedLinear
+    assert formats.dot(layer, 512, 8) is None
+    assert formats.tile(layer, 512, 8) is None
+    assert row_exact_qmv._face(layer, mx.ones((1, 512), mx.float32)) is None
+
+
+@pytest.mark.parametrize("mode,bits", [("mxfp8", 8), ("mxfp4", 4)])
+def test_a_built_in_mxfp_gives_no_face_to_unported_routes(mode, bits):
+    k, n = 5120, 2304
+    layer = _mlx_layer(k, n, bits, mode)
+    assert formats.get(mode) is not None
+    assert qwen35_moe_routed_decode._projection_dot(layer, k, n) is None
+    assert moe_verify_gather.projection(_mlx_switch(2, k, n, bits, mode), k) is None
+
+
+@pytest.mark.parametrize("fmt,mode,bits", [(MXFP8, "mxfp8", 8), (MXFP4, "mxfp4", 4)])
+def test_a_built_in_mxfp_runs_the_layer_a_record_builds(fmt, mode, bits):
+    k, n = 512, 8
+    rng = np.random.default_rng(k + bits)
+    codes = rng.integers(0, 1 << bits, (n, k), dtype=np.uint8)
+    if bits == 8:
+        codes[(codes & 127) == 127] -= 1
+    else:
+        codes = codes[:, ::2] | (codes[:, 1::2] << 4)
+    weight = mx.array(codes.view(np.uint32))
+    scales = mx.array(rng.integers(117, 129, (n, k // 32), dtype=np.uint8))
+    with testing.verified("deepseek_v41"):
+        layer = FormatLinear(fmt, bits, 32, k, {"weight": weight, "scales": scales})
+    assert layer.mode == mode
+    assert formats.dot(layer, k, n) is not None
+    assert formats.tile(layer, k, n) is not None

@@ -579,6 +579,21 @@ def test_mlx_s_modes_load_as_mlx_s_layers(toy):
     assert "global_scale" in inspect.signature(stack.to_quantized).parameters
 
 
+def test_an_unrecorded_mlx_mode_stays_mlx_s_in_a_ported_family(
+    toy, tmp_path, monkeypatch
+):
+    # The stock switch takes affine checkpoints alone: another of MLX's
+    # built-in modes keeps MLX's layers in a family it has ported, and
+    # affine still switches there.
+    monkeypatch.setattr(format_load, "PORTED", format_load.PORTED | {"llama"})
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    with format_load.loading(tmp_path):
+        layer = nn.Linear(64, 16).to_quantized(group_size=32, bits=4, mode="mxfp4")
+        switched = nn.Linear(64, 16).to_quantized(group_size=32, bits=4)
+    assert type(layer) is nn.QuantizedLinear and layer.mode == "mxfp4"
+    assert type(switched) is FormatLinear
+
+
 def test_a_mode_of_no_installed_format_names_the_missing_plugin(
     toy, tmp_path, no_installed_plugins
 ):
@@ -632,17 +647,16 @@ def test_a_mode_of_no_installed_format_names_the_missing_plugin(
 
 
 def test_a_format_s_checkpoint_under_one_of_mlx_s_modes_is_refused(toy, tmp_path):
-    # Written before MLX's modes were the built-ins' only, or by a newer oMLX
-    # whose built-in format of the mode this one has not.
+    # A plugin's record of one of MLX's modes: the mode is a built-in
+    # format's, which a plugin does not write.
     entry = {"plugin": "shadow 0.1.0", "contract": 1, "record": {}}
     (tmp_path / "config.json").write_text(json.dumps(_typed({"mxfp4": entry})))
-    with (
-        format_load.loading(tmp_path),
-        pytest.raises(formats.FormatRefusedError) as no,
-    ):
-        nn.Linear(64, 16).to_quantized(group_size=32, bits=4, mode="mxfp4")
-    assert (
-        no.value.reason == "no format of this mode is installed: install shadow 0.1.0"
+    with pytest.raises(formats.FormatRefusedError) as no:
+        with format_load.loading(tmp_path):
+            nn.Linear(64, 16).to_quantized(group_size=32, bits=4, mode="mxfp4")
+    assert no.value.reason == (
+        "mxfp4 is a built-in mode, which a plugin does not write: its record "
+        "says 'shadow 0.1.0'"
     )
     # A checkpoint that records none of it is MLX's, and so is a load of
     # what is no checkpoint's directory.
@@ -1014,17 +1028,17 @@ def test_a_record_of_one_of_mlx_s_modes_is_never_read_as_mlx_s(
         nn.Linear(64, 16).to_quantized(group_size=32, bits=4, mode=mode)
     assert refusal.value.reason == reason
     # The built-in format is named so.
-    assert refusal.value.installed == ("built-in" if mode == "affine" else "none")
+    assert refusal.value.installed == "built-in"
 
 
 def test_an_entry_of_a_recorded_mlx_mode_that_binds_no_layer_is_refused(toy, tmp_path):
     _llama(tmp_path, **_written({}))
     config = json.loads((tmp_path / "config.json").read_text())
-    config["omlx_quant_formats"]["mxfp4"] = {"plugin": "shadow 0.1.0", "contract": 1}
+    config["omlx_quant_formats"]["nvfp4"] = {"plugin": "shadow 0.1.0", "contract": 1}
     config["quantization"]["model.layers.0.mlp.gate"] = {
-        "group_size": 32,
+        "group_size": 16,
         "bits": 4,
-        "mode": "mxfp4",
+        "mode": "nvfp4",
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
     with pytest.raises(
@@ -1439,12 +1453,14 @@ def test_a_formats_layer_is_built_from_its_bits_and_group_size_alone(by_hand, to
 def test_a_format_of_one_of_mlx_s_modes_takes_the_matrices_it_lays_out(
     by_hand, monkeypatch
 ):
-    monkeypatch.setitem(formats._FORMATS, "mxfp4", _Loadable("mxfp4"))
+    # mxfp4 and mxfp8 are built-in modes' (the stock switch's), so a format
+    # registered by hand proves it under MLX's other mode.
+    monkeypatch.setitem(formats._FORMATS, "nvfp4", _Loadable("nvfp4"))
     dense = nn.Linear(64, 16)
-    layer = dense.to_quantized(group_size=1, bits=8, mode="mxfp4")
-    assert type(layer) is FormatLinear and layer.mode == "mxfp4"
-    layer = dense.to_quantized(group_size=32, bits=4, mode="mxfp4")
-    assert type(layer) is nn.QuantizedLinear and layer.mode == "mxfp4"
+    layer = dense.to_quantized(group_size=1, bits=8, mode="nvfp4")
+    assert type(layer) is FormatLinear and layer.mode == "nvfp4"
+    layer = dense.to_quantized(group_size=16, bits=4, mode="nvfp4")
+    assert type(layer) is nn.QuantizedLinear and layer.mode == "nvfp4"
 
 
 def _class_name(cls):
