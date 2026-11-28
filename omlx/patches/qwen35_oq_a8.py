@@ -401,24 +401,40 @@ def _variant_bn(variant: int) -> int:
 
 def _prepared_weights(linear: Any):
     """Cache transposed Q4/Q5 metadata; Q8 and PackedLinear are read as stored."""
-    if not isinstance(linear, PackedLinear) and linear.bits == 8:
-        return (linear.weight, linear.scales, linear.biases)
-    cached = getattr(linear, _PREPARED_ATTR, None)
-    if cached is not None:
-        return cached
-
     if isinstance(linear, PackedLinear):
+        cached = getattr(linear, _PREPARED_ATTR, None)
+        if cached is not None:
+            return cached
         prepared = (
             linear.packed_weight.view(mx.uint32).reshape(linear.output_dims, -1),
             linear.packed_scales,
             linear.packed_biases,
         )
-    else:
-        prepared = (
-            linear.weight,
-            mx.contiguous(linear.scales.T),
-            mx.contiguous(linear.biases.T),
+        mx.eval(*prepared)
+        object.__setattr__(linear, _PREPARED_ATTR, prepared)
+        return prepared
+    if not isinstance(linear, nn.QuantizedLinear) and not _is_stock_affine_layer(
+        linear
+    ):
+        raise TypeError(
+            "_prepared_weights requires nn.QuantizedLinear, PackedLinear, or "
+            f"stock affine FormatLinear, got {type(linear).__name__}"
         )
+    if getattr(linear, "mode", None) != "affine":
+        raise TypeError(
+            "_prepared_weights requires affine quantized tensors, got "
+            f"{type(linear).__name__}"
+        )
+    if linear.bits == 8:
+        return (linear.weight, linear.scales, linear.biases)
+    cached = getattr(linear, _PREPARED_ATTR, None)
+    if cached is not None:
+        return cached
+    prepared = (
+        linear.weight,
+        mx.contiguous(linear.scales.T),
+        mx.contiguous(linear.biases.T),
+    )
     mx.eval(*prepared)
     object.__setattr__(linear, _PREPARED_ATTR, prepared)
     return prepared

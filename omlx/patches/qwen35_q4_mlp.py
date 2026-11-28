@@ -255,6 +255,8 @@ def _quantized_linear_output_dim(linear: Any) -> int | None:
 
 
 def _linear_qmm(linear: nn.QuantizedLinear, x: mx.array, variant: int) -> mx.array:
+    if not isinstance(linear, nn.QuantizedLinear):
+        return linear(x)
     bits = getattr(linear, "bits", None)
     qmm = _native_qmm_for_bits(int(bits)) if bits is not None else None
     if qmm is None:
@@ -546,7 +548,9 @@ def apply_qwen35_q4_prefill_linear_patch(model) -> bool:
             continue
         for name in projection_names:
             linear = getattr(module, name, None)
-            if type(linear) is nn.QuantizedLinear:
+            if isinstance(linear, nn.QuantizedLinear) and not isinstance(
+                linear, _VLMQuantizedPrefillLinear
+            ):
                 linear.__class__ = _VLMQuantizedPrefillLinear
                 installed = True
             elif type(linear) is PackedLinear:

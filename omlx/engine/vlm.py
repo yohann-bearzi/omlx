@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 from ..api.tool_calling import convert_tools_for_template
@@ -51,6 +52,7 @@ from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
 from ..formats import FormatRefusedError, LoadHookError
+from ..formats.linear import FormatLinear
 from ..lora_adapters import apply_adapter
 from ..model_settings import (
     a8_prefill_on,
@@ -3671,7 +3673,15 @@ class VLMBatchedEngine(BaseEngine):
             grid_thw = extra_model_inputs.get("image_grid_thw")
             if grid_thw is None:
                 return None
-            dtype = model.vision_tower.patch_embed.proj.weight.dtype
+            proj = model.vision_tower.patch_embed.proj
+            if isinstance(proj, (nn.Conv3d, nn.Conv2d, nn.Linear)):
+                dtype = proj.weight.dtype
+            elif isinstance(proj, FormatLinear):
+                raise TypeError(
+                    "vision_tower.patch_embed.proj cannot be a FormatLinear"
+                )
+            else:
+                dtype = proj.weight.dtype
             pv = (
                 mx.array(pixel_values)
                 if not isinstance(pixel_values, mx.array)

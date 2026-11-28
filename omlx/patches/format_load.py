@@ -64,7 +64,7 @@ from ..formats.linear import (
     FormatSwitchLinear,
     warm_layer,
 )
-from ..model_discovery import VERIFICATION, unverified_reason
+from ..model_discovery import VERIFICATION, decision_kind, unverified_reason
 from ..oqh import format as oqh_format
 
 logger = logging.getLogger(__name__)
@@ -126,6 +126,24 @@ class _VerifyGrant:
 
 
 _VERIFYING: ContextVar = ContextVar("omlx_formats_verifying", default=())
+_STOCK_SWITCH_SUSPENDED: ContextVar[int] = ContextVar(
+    "omlx_formats_stock_switch_suspended", default=0
+)
+
+
+@contextmanager
+def suspend_stock_switch() -> Iterator[None]:
+    """Disable stock-switch format-layer construction in the current context."""
+    depth = _STOCK_SWITCH_SUSPENDED.get()
+    token = _STOCK_SWITCH_SUSPENDED.set(depth + 1)
+    try:
+        yield
+    finally:
+        _STOCK_SWITCH_SUSPENDED.reset(token)
+
+
+def _stock_switch_suspended() -> bool:
+    return _STOCK_SWITCH_SUSPENDED.get() > 0
 
 
 @contextmanager
@@ -1087,7 +1105,7 @@ def ported_family(config) -> bool:
 
 def _ported(checkpoint: _Checkpoint) -> bool:
     """Whether the checkpoint's family is one the stock switch has ported."""
-    if not checkpoint._allow_stock_switch:
+    if not checkpoint._allow_stock_switch or _stock_switch_suspended():
         return False
     try:
         config = checkpoint._read_config()
@@ -1096,6 +1114,8 @@ def _ported(checkpoint: _Checkpoint) -> bool:
     if not isinstance(config, dict):
         return False
     if oqh_format.is_oqh_config(config) and checkpoint._marked_mode() is not None:
+        return False
+    if decision_kind(checkpoint.shown, config, use_name_hint=False) is not None:
         return False
     return ported_family(config)
 
@@ -1150,8 +1170,10 @@ def _refuse_family(checkpoint: _Checkpoint, mode: str | None = None) -> None:
     sharded = getattr(_SHARDED, "entry", None)
     stock_allowed = (
         checkpoint._allow_stock_switch
+        and not _stock_switch_suspended()
         and sharded is None
         and ported_family(config)
+        and decision_kind(checkpoint.shown, config, use_name_hint=False) is None
         and (not is_oqh or declared is None)
     )
     if mode is None and declared is None:

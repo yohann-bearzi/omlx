@@ -165,3 +165,99 @@ def test_swiglu_refuses_mismatched_pair():
         live.vk_swiglu_sg8(x, gate, up_bits)
     with pytest.raises(ValueError, match="one bits and group size"):
         live.vk_swiglu_sg8(x, gate, up_gs)
+
+
+def test_verify_swiglu_mixed_format_down_does_not_read_scales(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
+
+    from omlx import formats
+    from omlx.formats import testing as fmt_testing
+    from omlx.formats.linear import FormatLinear
+    from omlx.patches import format_load
+
+    class NoScalesPlugin(formats.QuantFormat):
+        mode = "toy_noscales_sg8"
+        codes_name = "codes"
+        tensors = ("gain",)
+        bits = (4,)
+        group_sizes = (64,)
+
+        def layout(self, k_dim, n_dim, bits, group_size):
+            return {
+                "codes": ((n_dim, k_dim * bits // 32), mx.uint32),
+                "gain": ((n_dim, k_dim // group_size), None),
+            }
+
+        def decode(self, tensors, bits, group_size):
+            n_dim = int(tensors["codes"].shape[0])
+            k_dim = int(tensors["gain"].shape[1]) * group_size
+            return mx.full((n_dim, k_dim), 0.01, dtype=mx.bfloat16)
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_exp",
+                "omlx_quant_formats": {NoScalesPlugin.mode: {}},
+            }
+        )
+    )
+    k_in, n_mid, n_out = 512, 1024, 256
+    gate = nn.QuantizedLinear(k_in, n_mid, bias=False, group_size=64, bits=4)
+    up = nn.QuantizedLinear(k_in, n_mid, bias=False, group_size=64, bits=4)
+    for idx, layer in enumerate((gate, up)):
+        raw = (
+            mx.random.normal((n_mid, k_in), key=mx.random.key(50 + idx)) * 0.05
+        ).astype(mx.bfloat16)
+        w, s, b = mx.quantize(raw, group_size=64, bits=4)
+        layer.weight, layer.scales, layer.biases = (
+            w,
+            s.astype(mx.bfloat16),
+            b.astype(mx.bfloat16),
+        )
+    down_codes = mx.zeros((n_out, n_mid * 4 // 32), dtype=mx.uint32)
+    down_gain = mx.ones((n_out, n_mid // 64), dtype=mx.bfloat16)
+    mx.eval(gate.parameters(), up.parameters(), down_codes, down_gain)
+    with fmt_testing.verified("qwen4_exp"), format_load.loading(tmp_path):
+        down = FormatLinear(
+            NoScalesPlugin(),
+            4,
+            64,
+            n_mid,
+            {"codes": down_codes, "gain": down_gain},
+        )
+    assert not hasattr(down, "scales")
+
+    live._patch_verify_swiglu()
+    verifier = Qwen3_5BatchInvariantForward.__new__(Qwen3_5BatchInvariantForward)
+    mlp = SimpleNamespace(gate_proj=gate, up_proj=up, down_proj=down)
+    x = (mx.random.normal((1, 4, k_in), key=mx.random.key(99)) * 0.1).astype(
+        mx.bfloat16
+    )
+    mx.eval(x)
+
+    assert live.sg8_swiglu_eligible(gate, up, x) is False
+    live.set_verify_qmm_armed(True)
+    try:
+        assert live.sg8_swiglu_eligible(gate, up, x) is True
+        got = verifier._feed_forward(mlp, x)
+        mx.eval(got)
+    finally:
+        live.set_verify_qmm_armed(False)
+
+    expected = down(nn.silu(gate(x)) * up(x))
+    mx.eval(expected)
+    assert got.shape == expected.shape
+    max_diff = mx.abs(got.astype(mx.float32) - expected.astype(mx.float32)).max().item()
+    assert max_diff < 1e-2
+
+    x2 = x.reshape(4, k_in)
+    with pytest.raises(TypeError):
+        live.vk_swiglu_sg8(x2, down, up)
+    with pytest.raises(TypeError):
+        live.vk_swiglu_sg8(x2, gate, down)
+    with pytest.raises(TypeError):
+        live.vk_group_sg8(x2, (gate, down))
+    assert live.run_route(down, x2, "sg8") is None

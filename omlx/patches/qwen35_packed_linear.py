@@ -594,7 +594,7 @@ def project(linears, x: mx.array):
 
 def eligible(linear: Any) -> bool:
     return (
-        type(linear) is nn.QuantizedLinear
+        isinstance(linear, nn.QuantizedLinear)
         and getattr(linear, "mode", "affine") == "affine"
         and int(linear.bits) == 4
         and int(linear.group_size) == 64
@@ -608,11 +608,28 @@ def eligible(linear: Any) -> bool:
 
 def _pack(linears) -> list[PackedLinear]:
     """Pack same-input linears into one store; return their replacements."""
-    K = int(linears[0].weight.shape[1]) * 8
-    groups = K // 64
-    weight = mx.concatenate([lin.weight for lin in linears])
-    scales = mx.concatenate([lin.scales for lin in linears])
-    biases = mx.concatenate([lin.biases for lin in linears])
+    if not linears:
+        raise ValueError("_pack requires at least one linear")
+    weights = []
+    scales_list = []
+    biases_list = []
+    row_counts = []
+    k = None
+    for lin in linears:
+        if not isinstance(lin, nn.QuantizedLinear):
+            raise TypeError(
+                f"_pack requires nn.QuantizedLinear, got {type(lin).__name__}"
+            )
+        if k is None:
+            k = int(lin.weight.shape[1]) * 8
+        weights.append(lin.weight)
+        scales_list.append(lin.scales)
+        biases_list.append(lin.biases)
+        row_counts.append(int(lin.weight.shape[0]))
+    groups = k // 64
+    weight = mx.concatenate(weights)
+    scales = mx.concatenate(scales_list)
+    biases = mx.concatenate(biases_list)
     n = int(weight.shape[0])
     tiles = n // TILE_N
     codes = weight.view(mx.uint8).reshape(tiles, TILE_N, groups, 32)
@@ -622,7 +639,7 @@ def _pack(linears) -> list[PackedLinear]:
         return mx.contiguous(a).reshape(-1)
 
     store = _PackedStore()
-    store.K = K
+    store.K = k
     store.N = n
     store.w = mx.contiguous(codes.transpose(0, 2, 1, 3)).reshape(-1)
     store.sc = affine(scales)
@@ -630,8 +647,7 @@ def _pack(linears) -> list[PackedLinear]:
     mx.eval(store.w, store.sc, store.bi)
     packed = []
     tile0 = 0
-    for lin in linears:
-        rows = int(lin.weight.shape[0])
+    for rows in row_counts:
         packed.append(PackedLinear(store, tile0, rows))
         tile0 += rows // TILE_N
     mx.eval([(p.packed_weight, p.packed_scales, p.packed_biases) for p in packed])

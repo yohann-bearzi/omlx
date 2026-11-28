@@ -26,7 +26,7 @@ from mlx_vlm.utils import load as vlm_load
 from .. import formats
 from ..formats.linear import FormatEmbedding, FormatLinear
 from ..model_discovery import DECISION_SIDECAR_WEIGHTS, _vision_weight_bytes
-from ..patches.format_load import check_loaded, refuse_family
+from ..patches.format_load import check_loaded, refuse_family, suspend_stock_switch
 from ..utils.image import load_image
 from ..utils.model_loading import (
     lm_load_compat,
@@ -105,23 +105,24 @@ class DecisionBackbone:
         # Its head reads the backbone's output head by hand.
         refuse_family(path, self.family)
         self.config = json.loads((path / "config.json").read_text())
-        if _vision_weight_bytes(path) > 0:
-            # Also installs the Qwen3.5 GatedDeltaNet q/k norm fix for mlx-vlm.
-            maybe_apply_pre_load_patches(self.model_path, for_vlm=True)
-            # load() evaluates the weights, so the view can go away after it.
-            with _backbone_files(path) as files:
-                model, processor = vlm_load(
-                    str(files), trust_remote_code=self.trust_remote_code
+        with suspend_stock_switch():
+            if _vision_weight_bytes(path) > 0:
+                # Also installs the Qwen3.5 GatedDeltaNet q/k norm fix for mlx-vlm.
+                maybe_apply_pre_load_patches(self.model_path, for_vlm=True)
+                # load() evaluates the weights, so the view can go away after it.
+                with _backbone_files(path) as files:
+                    model, processor = vlm_load(
+                        str(files), trust_remote_code=self.trust_remote_code
+                    )
+                check_loaded(model)
+                tokenizer = processor.tokenizer
+                self.image_processor = processor.image_processor
+            else:
+                maybe_apply_pre_load_patches(self.model_path)
+                model, wrapper = lm_load_compat(
+                    self.model_path, trust_remote_code=self.trust_remote_code
                 )
-            check_loaded(model)
-            tokenizer = processor.tokenizer
-            self.image_processor = processor.image_processor
-        else:
-            maybe_apply_pre_load_patches(self.model_path)
-            model, wrapper = lm_load_compat(
-                self.model_path, trust_remote_code=self.trust_remote_code
-            )
-            tokenizer = wrapper._tokenizer
+                tokenizer = wrapper._tokenizer
         materialize_lazy_state(model)
         self.model = model
         self.tokenizer = tokenizer

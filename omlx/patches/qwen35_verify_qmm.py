@@ -79,6 +79,8 @@ import re
 import threading
 from functools import cache, partial, wraps
 
+import mlx.nn as nn
+
 from omlx.custom_kernels import nax_skinny_qmm
 from omlx.custom_kernels.nax import is_nax_available
 
@@ -87,6 +89,7 @@ from . import m1_verify_mma, m1_verify_qmv
 logger = logging.getLogger(__name__)
 
 _KERNEL_CACHE: dict = {}
+_KERNEL_CACHE_LOCK = threading.Lock()
 
 
 class _RouteState(threading.local):
@@ -800,6 +803,10 @@ def _affine_swiglu_sg8_launch(
 
 def vk_swiglu_sg8(x2, gate, up, sums=None):
     """silu(x gate^T) * (x up^T) over the same codes traversal in one launch."""
+    if not (
+        isinstance(gate, nn.QuantizedLinear) and isinstance(up, nn.QuantizedLinear)
+    ):
+        raise TypeError("vk_swiglu_sg8 requires nn.QuantizedLinear layers")
     rows, k = x2.shape
     if (gate.bits, gate.group_size) != (up.bits, up.group_size):
         raise ValueError("swiglu needs one bits and group size for its pair")
@@ -1271,6 +1278,7 @@ def sg8_group_eligible(linears, x) -> bool:
     ):
         # Per-linear calls let the M1 route take the large projections.
         return False
+    max_n = 0
     for linear in linears:
         if not (
             isinstance(linear, nn.QuantizedLinear)
@@ -1285,11 +1293,14 @@ def sg8_group_eligible(linears, x) -> bool:
             and linear.biases.dtype == x.dtype
         ):
             return False
+        n_out = int(linear.scales.shape[0])
+        if n_out > max_n:
+            max_n = n_out
     return (
         _SG8_MIN_ROWS <= rows <= 8
         and int(first.group_size) in (32, 64, 128)
         and K % (int(first.group_size) * _SG8_GROUP_NSG) == 0
-        and max(linear.scales.shape[0] for linear in linears) >= _MIN_MMA_ROUTE_N
+        and max_n >= _MIN_MMA_ROUTE_N
     )
 
 
@@ -1297,38 +1308,51 @@ def vk_group_sg8(x2, linears, sums=None):
     """Every projection of ``x2`` (M, K) in one launch; returns their outputs."""
     import mlx.core as mx
 
-    ns = tuple(int(linear.scales.shape[0]) for linear in linears)
-    bits = tuple(int(linear.bits) for linear in linears)
+    ns_list = []
+    bits_list = []
+    args = [x2]
+    for linear in linears:
+        if not isinstance(linear, nn.QuantizedLinear):
+            raise TypeError(
+                f"vk_group_sg8 requires nn.QuantizedLinear, got {type(linear).__name__}"
+            )
+        ns_list.append(int(linear.scales.shape[0]))
+        bits_list.append(int(linear.bits))
+        args += [linear.weight, linear.scales, linear.biases]
+    ns = tuple(ns_list)
+    bits = tuple(bits_list)
     if sums is not None and int(linears[0].group_size) != _SUM_GROUP:
         sums = None
     half = x2.dtype == mx.float16
     key = ("sg8_group", ns, bits, sums is not None, half)
-    if key not in _KERNEL_CACHE:
-        inputs = ["x"]
-        for i in range(len(ns)):
-            inputs += [f"w{i}", f"s{i}", f"b{i}"]
-        source = _sg8_group_source(ns, bits, half)
-        if sums is not None:
-            inputs.append("xs")
-            source = _with_group_sums(source)
-        _KERNEL_CACHE[key] = mx.fast.metal_kernel(
-            name="omlx_vk_sg8_group_"
-            + "_".join(f"{n}q{b}" for n, b in zip(ns, bits))
-            + ("_xs" if sums is not None else "")
-            + ("_fp16" if half else ""),
-            input_names=inputs,
-            output_names=[f"y{i}" for i in range(len(ns))],
-            source=source,
-        )
+    kernel = _KERNEL_CACHE.get(key)
+    if kernel is None:
+        with _KERNEL_CACHE_LOCK:
+            kernel = _KERNEL_CACHE.get(key)
+            if kernel is None:
+                inputs = ["x"]
+                for i in range(len(ns)):
+                    inputs += [f"w{i}", f"s{i}", f"b{i}"]
+                source = _sg8_group_source(ns, bits, half)
+                if sums is not None:
+                    inputs.append("xs")
+                    source = _with_group_sums(source)
+                kernel = mx.fast.metal_kernel(
+                    name="omlx_vk_sg8_group_"
+                    + "_".join(f"{n}q{b}" for n, b in zip(ns, bits))
+                    + ("_xs" if sums is not None else "")
+                    + ("_fp16" if half else ""),
+                    input_names=inputs,
+                    output_names=[f"y{i}" for i in range(len(ns))],
+                    source=source,
+                )
+                _KERNEL_CACHE[key] = kernel
     M = int(x2.shape[0])
     K = int(x2.shape[1])
     first = linears[0]
-    args = [x2]
-    for linear in linears:
-        args += [linear.weight, linear.scales, linear.biases]
     if sums is not None:
         args.append(sums)
-    return _KERNEL_CACHE[key](
+    return kernel(
         inputs=args,
         template=[
             ("T", x2.dtype),
@@ -1399,13 +1423,17 @@ def _patch_verify_swiglu() -> None:
                 x.reshape(batch * length, K), gate, up, group_sums_for(x)
             )
             hidden = hidden.reshape(batch, length, -1)
-            if down.group_size == _SUM_GROUP and sg8_eligible(
-                batch * length,
-                hidden.shape[-1],
-                down.scales.shape[0],
-                down.bits,
-                down.group_size,
-                hidden.dtype,
+            if (
+                isinstance(down, nn.QuantizedLinear)
+                and down.group_size == _SUM_GROUP
+                and sg8_eligible(
+                    batch * length,
+                    hidden.shape[-1],
+                    down.scales.shape[0],
+                    down.bits,
+                    down.group_size,
+                    hidden.dtype,
+                )
             ):
                 register_group_sums(hidden, group_sums(hidden))
             return self._linear(down, hidden)
@@ -1660,6 +1688,8 @@ def run_route(layer, x2, route: str, *, sums=None):
 
     Returns None when the route cannot read the layer's scales dtype.
     """
+    if not isinstance(layer, nn.QuantizedLinear):
+        return None
     if route in ("m1", "m1_mma", "skinny") and layer.scales.dtype != x2.dtype:
         return None
     args = (x2, layer.weight, layer.scales, layer.biases)
