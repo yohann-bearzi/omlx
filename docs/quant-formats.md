@@ -633,7 +633,7 @@ oQ refuses a format before it reads a weight:
 
 - without `enhanced=True`: `quant format 'myformat' encodes with oQe's importance: pass enhanced=True`,
 - for a mode that is not registered: `no quant format is registered for mode 'myformat': install its plugin`,
-- for a DeepSeek V4.1 or a Muse Spark checkpoint: `oQ writes a deepseek_v41 checkpoint through a writer of its own, which takes no quant format; write it without a quant format`,
+- for a Muse Spark checkpoint: `oQ writes a muse_spark checkpoint through a writer of its own, which takes no quant format; write it without a quant format`,
 - for a family oQ does not know to read a format's layers right. The gate fails closed:
   oQ writes a format only for a family in `_QUANT_FORMAT_VERIFIED` (`omlx/oq.py`), under
   any spelling of its model type (lower case, `-` for `_`), the checkpoint's and its

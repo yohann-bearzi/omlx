@@ -437,6 +437,9 @@ def verify_written_format_checkpoint(
         chosen = prompt
         if chosen is None:
             chosen = np.arange(REFERENCE_TOKENS, dtype=np.int32) % 63 + 1
+            image_token_id = config.get("image_token_id")
+            if isinstance(image_token_id, int):
+                chosen = np.where(chosen == image_token_id, 1, chosen)
             snapshot = output / "verify" / "reference.npz"
             if snapshot.is_file():
                 with np.load(snapshot) as reference:
@@ -468,7 +471,14 @@ def verify_written_format_checkpoint(
         ):
             try:
                 with format_load.verifying(output):
-                    if is_vlm:
+                    normalized_type = (
+                        str(config.get("model_type", "")).lower().replace("-", "_")
+                    )
+                    if normalized_type == "deepseek_v41":
+                        from .patches.deepseek_v41.loading import load as load_v41
+
+                        model, _ = load_v41(output, engram_ssd_offload=True)
+                    elif is_vlm:
                         import mlx_vlm.utils as vlm_utils
 
                         from .engine.vlm import (

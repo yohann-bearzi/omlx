@@ -7,6 +7,7 @@ import re
 import struct
 from pathlib import Path
 
+from ... import formats
 from .convert import mapped
 
 
@@ -66,8 +67,35 @@ def projection_inventory(source, config, mapping, *, preserve_mtp=False):
     return inventory
 
 
+def _format_layout_bytes(quant_fmt, shape, bits, group_size, float_bytes=2):
+    """Exact serialized byte count for ``shape`` in ``quant_fmt``, or None."""
+    *stack, n, k = shape
+    layout = quant_fmt.layout(k, n, bits, group_size)
+    if layout is None:
+        return None
+    formats.check_layout(quant_fmt, n, k, layout)
+    count = math.prod(stack) if stack else 1
+    shared = set(getattr(quant_fmt, "shared_tensors", ()))
+    total = 0
+    for tensor_name, (tensor_shape, tensor_dtype) in layout.items():
+        elem_bytes = float_bytes if tensor_dtype is None else tensor_dtype.size
+        mult = 1 if tensor_name in shared else count
+        total += math.prod(tensor_shape) * elem_bytes * mult
+    return total
+
+
 def build_affine_plan(
-    inventory, budget, config, imatrix, sensitivity, *, oq_level, target, cap
+    inventory,
+    budget,
+    config,
+    imatrix,
+    sensitivity,
+    *,
+    oq_level,
+    target,
+    cap,
+    quant_fmt=None,
+    enhanced=False,
 ):
     """Price preserved source tensors separately from eligible affine projections."""
     import numpy as np
@@ -133,12 +161,19 @@ def build_affine_plan(
     }
     if any(spec["bits"] not in (2, 3, 4, 6, 8) for spec in specs.values()):
         raise ValueError("V4.1 allocation selected an unsupported affine width")
-    output_bytes = fixed_bytes + sum(
-        _tensor_quantized_bytes(
+    output_bytes = fixed_bytes
+    for name, spec in specs.items():
+        if quant_fmt is not None and enhanced:
+            fmt_bytes = _format_layout_bytes(
+                quant_fmt, shapes[name], spec["bits"], spec["group_size"]
+            )
+            if fmt_bytes is not None:
+                specs[name] = {**spec, "mode": quant_fmt.mode}
+                output_bytes += fmt_bytes
+                continue
+        output_bytes += _tensor_quantized_bytes(
             shapes[name], spec["bits"], spec["group_size"], spec["mode"]
         )
-        for name, spec in specs.items()
-    )
     effective_bpw = 8 * output_bytes / total_params
     if effective_bpw > cap:
         raise ValueError(

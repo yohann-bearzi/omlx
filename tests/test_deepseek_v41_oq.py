@@ -4,6 +4,7 @@ import json
 import math
 import shutil
 import struct
+from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
@@ -876,3 +877,322 @@ def test_unobserved_expert_uses_affine_three_bits_without_importance():
         for suffix, expected in zip(("weight", "scales", "biases"), observed):
             assert mx.array_equal(result["p." + suffix][0], expected).item()
         assert spec["bits"] == 3 and spec["mode"] == "affine"
+
+
+def _make_v41_toy_oq_format():
+    from omlx.formats import QuantFormat
+
+    class _ToyV41OQFormat(QuantFormat):
+        mode = "toy_v41_oq"
+        codes_name = "codes"
+        tensors = ("gains",)
+        contract = 1
+
+        def record(self):
+            return {"tag": "toy-v41"}
+
+        def accept(self, record):
+            if record.get("tag") != "toy-v41":
+                raise ValueError("unexpected toy record")
+            return self
+
+        def layout(self, k, n, bits, group_size):
+            if (
+                bits not in (2, 3, 4, 6, 8)
+                or group_size != 64
+                or k <= 0
+                or n <= 0
+                or k % 64 != 0
+            ):
+                return None
+            return {
+                "codes": ((n, k // 2), mx.uint8),
+                "gains": ((n, k // 64), mx.bfloat16),
+            }
+
+        def encode_layer(self, w, importance, context):
+            *stack, n, k = w.shape
+            gs = context.group_size
+            grouped = w.astype(mx.float32).reshape(*stack, n, k // gs, gs)
+            amax = mx.maximum(mx.max(mx.abs(grouped), axis=-1), 1e-6)
+            gains = (amax / 7.0).astype(mx.bfloat16)
+            # Slightly offset codes initially so refine() can improve the objective.
+            q = mx.clip(
+                mx.round(grouped / gains.astype(mx.float32)[..., None]) - 1.0,
+                -7.0,
+                7.0,
+            ).astype(mx.int32)
+            u = (q + 8).astype(mx.uint8).reshape(*stack, n, k)
+            codes = u[..., ::2] | (u[..., 1::2] << 4)
+            return {"codes": codes, "gains": gains}
+
+        def decode(self, tensors, bits, group_size):
+            codes = tensors["codes"]
+            gains = tensors["gains"].astype(mx.float32)
+            lo = (codes & 0x0F).astype(mx.int32) - 8
+            hi = (codes >> 4).astype(mx.int32) - 8
+            unpacked = mx.stack([lo, hi], axis=-1).reshape(*codes.shape[:-1], -1)
+            grouped = unpacked.astype(mx.float32).reshape(
+                *codes.shape[:-1], -1, group_size
+            )
+            return (
+                (grouped * gains[..., None])
+                .reshape(*codes.shape[:-1], -1)
+                .astype(mx.bfloat16)
+            )
+
+        def can_refine(self, in_dim, out_dim, bits, group_size):
+            return self.layout(in_dim, out_dim, bits, group_size) is not None
+
+        def refine(self, w, tensors, hessian, bits, group_size):
+            *stack, n, k = w.shape
+            grouped = w.astype(mx.float32).reshape(
+                *stack, n, k // group_size, group_size
+            )
+            gains = tensors["gains"].astype(mx.float32)
+            q = mx.clip(
+                mx.round(grouped / mx.maximum(gains[..., None], 1e-6)), -7.0, 7.0
+            ).astype(mx.int32)
+            u = (q + 8).astype(mx.uint8).reshape(*stack, n, k)
+            codes = u[..., ::2] | (u[..., 1::2] << 4)
+            return {"codes": codes, "gains": tensors["gains"]}
+
+    return _ToyV41OQFormat()
+
+
+def test_v41_oq_writes_refines_verifies_and_reloads_toy_format_below_oq4(
+    tmp_path, monkeypatch
+):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import formats, oq
+    from omlx.formats import testing
+    from omlx.patches.deepseek_v41.loading import load
+    from omlx.patches.deepseek_v41.quantization import (
+        V41FormatLinear,
+        V41FormatSwitchLinear,
+    )
+
+    toy = _make_v41_toy_oq_format()
+    formats.register(toy)
+    try:
+        source, _ = write_checkpoint(
+            tmp_path,
+            vision=False,
+            dim=64,
+            moe_inter_dim=64,
+            engram_layer_ids=(1,),
+            engram_num_embeddings=(72,),
+            engram_vocab_size=5,
+            engram_max_ngram_size=4,
+            engram_n_heads=2,
+            engram_head_dim=32,
+            engram_compressed_vocab_size=64,
+        )
+        tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+        output = tmp_path / "v41-toy-oq3"
+        with testing.verified("deepseek_v41"):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(output),
+                3,
+                enhanced=True,
+                quant_format="toy_v41_oq",
+                target_bpw=32,
+                hard_cap_bpw=32,
+                imatrix_num_samples=2,
+                imatrix_seq_length=8,
+                sensitivity_map_override={i: 1.0 for i in range(5)},
+            )
+
+        assert output.is_dir()
+        assert not output.with_name(output.name + oq.UNVERIFIED_SUFFIX).exists()
+        cfg = json.loads((output / "config.json").read_text())
+        assert cfg["omlx_quant_formats"] == {
+            "toy_v41_oq": {"plugin": None, "contract": 1, "record": {"tag": "toy-v41"}}
+        }
+        assert cfg["omlx_verification"]["verified"] is True
+        assert cfg["omlx_verification"]["mode"] == "toy_v41_oq"
+
+        index = json.loads((output / "model.safetensors.index.json").read_text())
+        weight_map = index["weight_map"]
+        qmods = cfg["omlx_deepseek_v41"]["quantized_modules"]
+        toy_mods = [m for m, spec in qmods.items() if spec["mode"] == "toy_v41_oq"]
+        assert any(".ffn.experts." in m for m in toy_mods)
+        for mod in toy_mods:
+            assert f"{mod}.codes" in weight_map
+            assert f"{mod}.gains" in weight_map
+            assert f"{mod}.weight" not in weight_map
+            assert f"{mod}.scales" not in weight_map
+
+        report = json.loads((output / "quantization_report.json").read_text())
+        assert report["refine"]["status"] == "done"
+        assert report["refine"]["tensors"] > 0
+        assert report["refine"]["after"] < report["refine"]["before"]
+        assert (
+            report["remaining_weights"]["tensor_bytes"]
+            == report["calibration"]["tensor_bytes"]
+        )
+        assert all(
+            table["bits"] == 4
+            for table in cfg["omlx_deepseek_v41"]["engram_tables"].values()
+        )
+
+        with testing.verified("deepseek_v41"):
+            model, _ = load(output, engram_ssd_offload=True)
+            try:
+                assert isinstance(
+                    model.language_model.layers[0].ffn.experts.w1,
+                    V41FormatSwitchLinear,
+                )
+                assert isinstance(
+                    model.language_model.layers[0].attn.wq_a,
+                    V41FormatLinear,
+                )
+                assert isinstance(
+                    model.language_model.layers[1].engram.embed, DiskEngramEmbedding
+                )
+                logits = model(mx.array([[3, 4, 5, 6]]))
+                mx.eval(logits)
+                assert mx.all(mx.isfinite(logits)).item()
+            finally:
+                model.close()
+    finally:
+        formats._FORMATS.pop(toy.mode, None)
+
+
+def test_v41_oq_refuses_quant_format_at_oq4_and_with_hadamard(tmp_path):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import formats, oq
+    from omlx.formats import testing
+    from omlx.patches.deepseek_v41.oq import quantize as quantize_v41
+
+    toy = _make_v41_toy_oq_format()
+    formats.register(toy)
+    try:
+        source, _ = write_checkpoint(tmp_path, vision=False, dim=64, moe_inter_dim=64)
+        with (
+            testing.verified("deepseek_v41"),
+            pytest.raises(ValueError, match="below oQ4"),
+        ):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(tmp_path / "oq4-refused"),
+                4,
+                enhanced=True,
+                quant_format="toy_v41_oq",
+                target_bpw=32,
+                hard_cap_bpw=32,
+            )
+        with (
+            testing.verified("deepseek_v41"),
+            pytest.raises(ValueError, match="hadamard|mutually exclusive"),
+        ):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(tmp_path / "oqh-refused"),
+                3,
+                enhanced=True,
+                hadamard=True,
+                quant_format="toy_v41_oq",
+                target_bpw=32,
+                hard_cap_bpw=32,
+            )
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            quantize_v41(
+                source,
+                tmp_path / "direct-oqh-refused",
+                oq_level=3,
+                enhanced=True,
+                hadamard=True,
+                quant_fmt=toy,
+            )
+    finally:
+        formats._FORMATS.pop(toy.mode, None)
+
+
+def test_v41_oq_refuses_unverified_family_without_test_override(tmp_path):
+    from omlx import formats, oq
+    from omlx.formats import FormatRefusedError
+
+    toy = _make_v41_toy_oq_format()
+    formats.register(toy)
+    try:
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+        output = tmp_path / "unverified-refused"
+        with pytest.raises(FormatRefusedError):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(output),
+                3,
+                enhanced=True,
+                quant_format="toy_v41_oq",
+            )
+        assert not output.exists()
+    finally:
+        formats._FORMATS.pop(toy.mode, None)
+
+
+def test_v41_oq_verify_failure_leaves_unverified_staged_dir(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import formats, oq
+    from omlx.formats import FormatRefusedError, testing
+    from omlx.patches.deepseek_v41.loading import load
+
+    toy = _make_v41_toy_oq_format()
+    formats.register(toy)
+    try:
+        source, _ = write_checkpoint(tmp_path, vision=False, dim=64, moe_inter_dim=64)
+        tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+        output = tmp_path / "v41-bad-verify"
+        staged = output.with_name(output.name + oq.UNVERIFIED_SUFFIX)
+        real_load = load
+
+        def nan_load(path, **kwargs):
+            model, proc = real_load(path, **kwargs)
+            if Path(path).resolve() == staged.resolve():
+                head = model.language_model.head
+                head.weight = mx.full(
+                    head.weight.shape, float("nan"), head.weight.dtype
+                )
+            return model, proc
+
+        monkeypatch.setattr("omlx.patches.deepseek_v41.loading.load", nan_load)
+        with (
+            testing.verified("deepseek_v41"),
+            pytest.raises(RuntimeError, match="non-finite"),
+        ):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(output),
+                3,
+                enhanced=True,
+                quant_format="toy_v41_oq",
+                target_bpw=32,
+                hard_cap_bpw=32,
+                imatrix_num_samples=2,
+                imatrix_seq_length=8,
+                sensitivity_map_override={i: 1.0 for i in range(5)},
+            )
+        assert not output.exists()
+        assert staged.is_dir()
+        assert (staged / "VERIFY-FAILED.txt").is_file()
+        staged_cfg = json.loads((staged / "config.json").read_text())
+        assert staged_cfg["omlx_verification"]["verified"] is False
+        # Loading an unverified staged checkpoint outside verifying() fails closed.
+        monkeypatch.setattr("omlx.patches.deepseek_v41.loading.load", real_load)
+        with (
+            testing.verified("deepseek_v41"),
+            pytest.raises(FormatRefusedError, match="not verified"),
+        ):
+            real_load(staged, engram_ssd_offload=True)
+    finally:
+        formats._FORMATS.pop(toy.mode, None)

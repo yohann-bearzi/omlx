@@ -24,13 +24,18 @@ import mlx.core as mx
 import numpy as np
 
 from ... import formats
-from ...model_discovery import SOURCE_RECORDS
+from ...model_discovery import SOURCE_RECORDS, VERIFICATION
 from ...oq import (
     _OQE_REFINE_SAMPLES,
     _OQE_REFINE_SEQ_LENGTH,
+    VERIFY_VERSION,
+    _encode_in_format,
+    _format_supports_refinement,
     _OQRefineWriter,
     _refine_affine_codes,
+    _refine_format_tensors,
     _shrunk_gram,
+    _tensor_quantized_bytes,
 )
 from ...oqh import format as oqh_format
 from ...oqh import targets as oqh_targets
@@ -51,8 +56,53 @@ from .storage import TensorFile, decode_array
 logger = logging.getLogger(__name__)
 
 
+def _dequantize_source_weight(values, name, source_spec, src_fmt, rows_per_chunk):
+    weight = values[name + ".weight"]
+    if source_spec is None:
+        return weight.astype(mx.bfloat16)
+    experts = weight.shape[0] if weight.ndim == 3 else 1
+    decoded_experts = []
+    for expert in range(experts):
+        current = weight[expert] if weight.ndim == 3 else weight
+        decoded_rows = []
+        for start in range(0, current.shape[0], rows_per_chunk):
+            stop = min(start + rows_per_chunk, current.shape[0])
+            chunk = current[start:stop]
+
+            def part(suffix, expert=expert, start=start, stop=stop):
+                value = values.get(name + suffix)
+                if value is None:
+                    return None
+                value = value[expert] if weight.ndim == 3 else value
+                return value[start:stop]
+
+            chunk_tensors = {"weight": chunk, "scales": part(".scales")}
+            biases_part = part(".biases")
+            if biases_part is not None:
+                chunk_tensors["biases"] = biases_part
+            decoded = src_fmt.decode(
+                chunk_tensors,
+                source_spec["bits"],
+                source_spec.get("group_size", 32),
+            ).astype(mx.bfloat16)
+            mx.eval(decoded)
+            decoded_rows.append(decoded)
+        decoded_experts.append(mx.concatenate(decoded_rows))
+    return mx.stack(decoded_experts) if weight.ndim == 3 else decoded_experts[0]
+
+
 def requantize_projection(
-    values, name, source_spec, *, bits, importance=None, progress=None
+    values,
+    name,
+    source_spec,
+    *,
+    bits,
+    group_size=64,
+    importance=None,
+    progress=None,
+    quant_fmt=None,
+    reader=None,
+    config=None,
 ):
     """Convert one projection with bounded floating workspace and oQe arithmetic."""
     from ...oq import _quantize_chunked
@@ -74,12 +124,61 @@ def requantize_projection(
             )
     else:
         src_fmt = None
-    if width % 64:
-        raise ValueError("V4.1 affine projection width must divide into 64 channels")
+    if width % group_size:
+        raise ValueError(
+            f"V4.1 projection width must divide into {group_size} channels"
+        )
     # Slice before dequantization. In particular, do not expand a complete
     # stacked expert tensor to BF16 while its packed source is still live.
     rows_per_chunk = max(1, (128 * 1024**2) // (2 * width))
+    rows = weight.shape[-2]
     experts = weight.shape[0] if weight.ndim == 3 else 1
+    if (
+        quant_fmt is not None
+        and quant_fmt.layout(width, rows, bits, group_size) is not None
+    ):
+        w_bf16 = _dequantize_source_weight(
+            values, name, source_spec, src_fmt, rows_per_chunk
+        )
+        imp = importance
+        if imp is None:
+            imp = (
+                mx.ones((experts, width), mx.float32)
+                if w_bf16.ndim == 3
+                else mx.ones((width,), mx.float32)
+            )
+        encoded = _encode_in_format(
+            quant_fmt,
+            f"{name}.weight",
+            w_bf16,
+            imp,
+            bits,
+            group_size,
+            reader,
+            config=config,
+        )
+        del w_bf16
+        if encoded is not None:
+            mx.eval(*encoded.values())
+            result = {
+                f"{name}.{tensor_name}": array for tensor_name, array in encoded.items()
+            }
+            if progress is not None:
+                progress(experts * rows, experts * rows)
+            spec = {
+                "bits": bits,
+                "group_size": group_size,
+                "mode": quant_fmt.mode,
+                "quantize_input": (
+                    source_spec.get("quantize_input", True) if source_spec else False
+                ),
+            }
+            return result, spec
+        logger.info(
+            "V4.1 oQ: quant format %s declined %s; falling back to affine",
+            quant_fmt.mode,
+            name,
+        )
     packed_experts, scale_experts, bias_experts = [], [], []
     for expert in range(experts):
         current = weight[expert] if weight.ndim == 3 else weight
@@ -109,7 +208,7 @@ def requantize_projection(
                     source_spec.get("group_size", 32),
                 )
             q, s, b = _quantize_chunked(
-                chunk.astype(mx.bfloat16), 64, bits, "affine", importance=imp
+                chunk.astype(mx.bfloat16), group_size, bits, "affine", importance=imp
             )
             mx.eval(q, s, b)
             packed_rows.append(q)
@@ -129,7 +228,7 @@ def requantize_projection(
     mx.eval(result)
     spec = {
         "bits": bits,
-        "group_size": 64,
+        "group_size": group_size,
         "mode": "affine",
         "quantize_input": (
             source_spec.get("quantize_input", True) if source_spec else False
@@ -396,29 +495,49 @@ def copy_engram(
     return spec
 
 
-def refine_experts(source, destination, weight_map, quantized, progress=None):
-    """oQe code refinement of an export's affine routed experts, written in place.
+def refine_experts(
+    source,
+    destination,
+    weight_map,
+    quantized,
+    progress=None,
+    *,
+    quant_fmt=None,
+    reader=None,
+):
+    """oQe code refinement of an export's affine or quant-format routed experts.
 
-    The routed experts are the FP4 source re-rounded to affine codes, so the
-    dequantized source is the target the codes approximate. Each expert's codes
-    are re-picked against its calibration Gram, as the generic oQe refinement
-    does; scales and biases stay, so the export keeps its size and format.
+    The routed experts are the FP4 source re-rounded to affine or format codes,
+    so the dequantized source is the target the codes approximate. Each expert's
+    codes are re-picked against its calibration Gram, as the generic oQe
+    refinement does, keeping the export's size and format intact.
     """
+    fmt_refinable = _format_supports_refinement(quant_fmt)
+    allowed_modes = {"affine"}
+    if fmt_refinable:
+        allowed_modes.add(quant_fmt.mode)
     names = {
         name
         for name, spec in quantized.items()
         if name.startswith("language_model.layers.")
         and ".ffn.experts." in name
-        and spec.get("mode") == "affine"
+        and spec.get("mode") in allowed_modes
     }
     stats = {"tensors": 0, "kept": 0, "before": 0.0, "after": 0.0}
     if not names:
-        return {"status": "skipped", "reason": "no affine routed experts"}
+        return {"status": "skipped", "reason": "no refinable routed experts"}
     layers = {expert_layer(name) for name in names}
     # The writer only sees these tensors: V4.1 specs have no global default for
     # the rest, and flushing a shard keeps every tensor it does not rewrite.
     expert_map = {k: v for k, v in weight_map.items() if k.rsplit(".", 1)[0] in names}
-    writer = _OQRefineWriter(Path(destination), expert_map, quantized)
+    active_reader = quant_fmt if reader is None else reader
+    writer = _OQRefineWriter(
+        Path(destination),
+        expert_map,
+        quantized,
+        quant_fmt=quant_fmt,
+        reader=active_reader,
+    )
     grams = iter_expert_grams(
         source,
         layers,
@@ -432,6 +551,65 @@ def refine_experts(source, destination, weight_map, quantized, progress=None):
                 continue
             owner = expert_owner(collector, name)
             module = getattr(experts, part)
+            if writer.is_format(name):
+                tensors = writer.read_format(name)
+                bits, group_size = writer.spec(name)
+                codes = tensors[quant_fmt.codes_name]
+                n_exp, out_dim = int(codes.shape[0]), int(codes.shape[1])
+                in_dim = int(float_experts(module, 0, 1).shape[-1])
+                if not quant_fmt.can_refine(in_dim, out_dim, bits, group_size):
+                    stats["kept"] += 1
+                    continue
+                shared = set(getattr(active_reader, "shared_tensors", ()))
+                chunks = {t_name: [] for t_name in tensors}
+                before, after, changed = 0.0, 0.0, False
+                ranges = (
+                    [(0, n_exp)]
+                    if shared
+                    else list(collector.expert_ranges(owner, n_exp, in_dim, out_dim))
+                )
+                for first, stop in ranges:
+                    hessian = _shrunk_gram(collector.switch_gram(owner, first, stop))
+                    sub = {
+                        t_name: (arr if t_name in shared else arr[first:stop])
+                        for t_name, arr in tensors.items()
+                    }
+                    result = _refine_format_tensors(
+                        quant_fmt,
+                        active_reader,
+                        name,
+                        float_experts(module, first, stop),
+                        sub,
+                        hessian,
+                        bits,
+                        group_size,
+                    )
+                    del hessian
+                    if result is None:
+                        for t_name, arr in sub.items():
+                            chunks[t_name].append(arr)
+                    else:
+                        refined, b_err, a_err = result
+                        for t_name, arr in refined.items():
+                            chunks[t_name].append(arr)
+                        before, after, changed = before + b_err, after + a_err, True
+                    mx.clear_cache()
+                if changed:
+                    joined = {
+                        t_name: (
+                            arr_list[0]
+                            if t_name in shared
+                            else mx.concatenate(arr_list)
+                        )
+                        for t_name, arr_list in chunks.items()
+                    }
+                    writer.write(name, joined)
+                    stats["tensors"] += 1
+                    stats["before"] += before
+                    stats["after"] += after
+                else:
+                    stats["kept"] += 1
+                continue
             packed, scales, biases = writer.read(name)
             bits, group_size = writer.spec(name)
             n_exp, out_dim, in_dim = (
@@ -502,6 +680,9 @@ def quantize(
     imatrix_seq_length=512,
     preserve_ngram_table=False,
     hadamard=False,
+    quant_fmt=None,
+    quant_record=None,
+    reader=None,
 ):
     from ...oq import (
         _OQ_BPW_TARGETS,
@@ -513,6 +694,17 @@ def quantize(
     )
 
     _validate_v41_oq_settings(oq_level, dtype, group_size)
+    if quant_fmt is not None and hadamard:
+        raise ValueError("V4.1 oQh hadamard and a quant format are mutually exclusive")
+    if quant_fmt is not None and oq_level >= 4:
+        raise ValueError(
+            "V4.1 quant formats apply below oQ4; oQ4 preserves lossless source weights"
+        )
+    if quant_fmt is not None and not enhanced:
+        raise ValueError(
+            f"quant format {quant_fmt.mode!r} encodes with oQe's importance: "
+            "pass enhanced=True"
+        )
     if hadamard and oq_level >= oqh_targets.DEEPSEEK_V41.max_level:
         raise ValueError(
             "V4.1 oQh re-rounds the routed experts below oQ4; oQ4 keeps the "
@@ -576,6 +768,8 @@ def quantize(
             imatrix_num_samples=imatrix_num_samples,
             imatrix_seq_length=imatrix_seq_length,
             progress_callback=progress_callback,
+            quant_fmt=quant_fmt,
+            enhanced=enhanced,
         )
         budget["remaining_weights"].update(
             {key: preparation[key] for key in ("tensor_bytes", "effective_bpw")}
@@ -675,6 +869,8 @@ def quantize(
         exported_tables[name] = spec
     quantized = {}
     written_bytes = 0
+    format_layers = 0
+    fallback_delta = 0
     with closing(
         iter_source_weights(source, config, mapping, preserve_mtp=preserve_mtp)
     ) as batches:
@@ -700,11 +896,11 @@ def quantize(
                     continue
                 if name not in allocation:
                     continue
+                shape = tuple(values[key].shape)
+                if name in specs:
+                    shape = (*shape[:-1], shape[-1] * 32 // specs[name]["bits"])
                 importance = None
                 if enhanced:
-                    shape = tuple(values[key].shape)
-                    if name in specs:
-                        shape = (*shape[:-1], shape[-1] * 32 // specs[name]["bits"])
                     importance = _lookup_imatrix_importance(
                         imatrix,
                         key,
@@ -713,12 +909,19 @@ def quantize(
                         strict=True,
                         report=None,
                     )
+                planned_spec = allocation[name]
+                alloc_bits = planned_spec["bits"]
+                alloc_gs = planned_spec.get("group_size", 64)
                 converted, spec = requantize_projection(
                     values,
                     name,
                     specs.get(name),
-                    bits=allocation[name]["bits"],
+                    bits=alloc_bits,
+                    group_size=alloc_gs,
                     importance=importance,
+                    quant_fmt=quant_fmt if enhanced else None,
+                    reader=reader,
+                    config=config,
                     progress=lambda done, total, name=name, written=written_bytes: _emit_progress(
                         progress_callback,
                         "quantizing",
@@ -729,8 +932,24 @@ def quantize(
                         f"Quantizing {name}: {done}/{total} rows",
                     ),
                 )
+                for suffix in (".weight", ".scales", ".biases"):
+                    values.pop(name + suffix, None)
                 values.update(converted)
                 specs[name] = spec
+                if quant_fmt is not None and spec["mode"] == quant_fmt.mode:
+                    format_layers += 1
+                elif (
+                    quant_fmt is not None and planned_spec.get("mode") == quant_fmt.mode
+                ):
+                    from .oq_inventory import _format_layout_bytes
+
+                    planned_bytes_mod = _format_layout_bytes(
+                        quant_fmt, shape, alloc_bits, alloc_gs
+                    )
+                    actual_bytes_mod = _tensor_quantized_bytes(
+                        shape, alloc_bits, alloc_gs, spec["mode"]
+                    )
+                    fallback_delta += actual_bytes_mod - planned_bytes_mod
                 if enhanced:
                     report["imatrix_applied_modules"].append(name)
             writer.add(values)
@@ -751,6 +970,23 @@ def quantize(
                     / max(budget["remaining_weights"]["tensor_bytes"], 1),
                     f"Exported {i + 1} projection groups",
                 )
+    if fallback_delta:
+        budget["remaining_weights"]["tensor_bytes"] += fallback_delta
+        budget["remaining_weights"]["effective_bpw"] = (
+            8
+            * budget["remaining_weights"]["tensor_bytes"]
+            / max(budget["remaining_weights"]["logical_parameters"], 1)
+        )
+        budget["tensor_bytes"] = (
+            budget["remaining_weights"]["tensor_bytes"]
+            + budget["engram"]["tensor_bytes"]
+        )
+        if budget["remaining_weights"]["effective_bpw"] > cap:
+            raise ValueError(
+                f"V4.1 format fallback requires "
+                f"{budget['remaining_weights']['effective_bpw']:.4f} bpw, "
+                f"above {cap:.4f} cap"
+            )
     oqh_report = None
     if widths:
         oqh_report = write_experts(
@@ -776,6 +1012,8 @@ def quantize(
             destination,
             output_map,
             quantized,
+            quant_fmt=quant_fmt,
+            reader=reader,
             progress=lambda done, total: _emit_progress(
                 progress_callback,
                 "refine",
@@ -793,6 +1031,21 @@ def quantize(
     config.pop("quantization_config", None)
     for key in SOURCE_RECORDS:
         config.pop(key, None)
+    if quant_fmt is not None:
+        config[VERIFICATION] = {
+            "verified": False,
+            "mode": quant_fmt.mode,
+            "verify_version": VERIFY_VERSION,
+            "reason": "its quantization did not complete",
+        }
+        if format_layers:
+            config["omlx_quant_formats"] = {
+                quant_fmt.mode: {
+                    "plugin": formats.origin(quant_fmt.mode),
+                    "contract": quant_fmt.contract,
+                    "record": {} if quant_record is None else quant_record,
+                }
+            }
     if not preserve_mtp:
         strip_draft_config(config)
     if text_only:
@@ -853,6 +1106,8 @@ def prepare_affine_conversion(
     imatrix_num_samples,
     imatrix_seq_length,
     progress_callback,
+    quant_fmt=None,
+    enhanced=False,
 ):
     from ...oq import (
         _OQE_CALIB_DATASET,
@@ -955,6 +1210,8 @@ def prepare_affine_conversion(
         oq_level=oq_level,
         target=target,
         cap=cap,
+        quant_fmt=quant_fmt,
+        enhanced=enhanced,
     )
     report.update(
         imatrix_cache_path=imatrix.path,

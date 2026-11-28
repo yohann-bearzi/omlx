@@ -8254,7 +8254,7 @@ def _open_oq_run(
         and _has_vision_subconfig(config)
         and not text_only
     )
-    own_writer = normalized_model_type in ("deepseek_v41", "muse_spark")
+    own_writer = normalized_model_type == "muse_spark"
     if quant_fmt is not None and own_writer:
         raise ValueError(
             f"oQ writes a {config.get('model_type')} checkpoint through a writer "
@@ -9214,7 +9214,9 @@ def quantize_oq_streaming(
     if normalized_model_type == "deepseek_v41":
         from .patches.deepseek_v41.oq import quantize as quantize_v41
 
-        return quantize_v41(
+        quant_fmt = run.get("quant_fmt")
+        final_output = run.get("final_output")
+        result = quantize_v41(
             source,
             output,
             oq_level=oq_level,
@@ -9235,7 +9237,27 @@ def quantize_oq_streaming(
             progress_callback=progress_callback,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=run.get("hadamard"),
+            quant_fmt=quant_fmt,
+            quant_record=run.get("quant_record"),
+            reader=reader,
         )
+        if final_output is not None:
+            from .oq_verify import verify_written_format_checkpoint
+
+            verify_written_format_checkpoint(
+                output,
+                mode=quant_fmt.mode,
+                trust_remote_code=run.get("trust_remote_code", False),
+            )
+            written = json.loads((output / "config.json").read_text())
+            written[VERIFICATION] = {
+                "verified": True,
+                "mode": quant_fmt.mode,
+                "verify_version": VERIFY_VERSION,
+            }
+            _atomic_write_json(output / "config.json", written)
+            output.rename(final_output)
+        return result
     _calibrate_oq_run(run)
     if run.get("quant_fmt") is not None:
         # Pin the source's reference before another job can replace the cache.

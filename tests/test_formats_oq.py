@@ -1394,7 +1394,7 @@ def test_a_quant_format_needs_oqe_and_a_registered_mode(source, toy, tmp_path):
     assert not output.exists() and toy.offered == []
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v41", "muse_spark", "Muse-Spark"])
+@pytest.mark.parametrize("model_type", ["muse_spark", "Muse-Spark"])
 def test_a_model_with_a_writer_of_its_own_takes_no_format(toy, tmp_path, model_type):
     source = tmp_path / "source"
     source.mkdir()
@@ -1408,8 +1408,7 @@ def test_a_model_with_a_writer_of_its_own_takes_no_format(toy, tmp_path, model_t
         f"oQ writes a {model_type} checkpoint through a writer of its own, "
         "which takes no quant format; write it without a quant format"
     )
-    # The page quotes it of one of the two.
-    assert str(refusal.value).replace(model_type, "deepseek_v41") in _QUOTED
+    assert str(refusal.value).replace(model_type, "muse_spark") in _QUOTED
     assert not output.exists()
 
 
