@@ -1029,8 +1029,9 @@ def test_v41_oq_writes_refines_verifies_and_reloads_toy_format_below_oq4(
 
         report = json.loads((output / "quantization_report.json").read_text())
         assert report["refine"]["status"] == "done"
-        assert report["refine"]["tensors"] > 0
-        assert report["refine"]["after"] < report["refine"]["before"]
+        assert report["refine"]["tensors"] == 0
+        assert report["refine"]["format_tensors"] > 0
+        assert report["refine"]["format_after"] < report["refine"]["format_before"]
         assert (
             report["remaining_weights"]["tensor_bytes"]
             == report["calibration"]["tensor_bytes"]
@@ -1194,5 +1195,424 @@ def test_v41_oq_verify_failure_leaves_unverified_staged_dir(tmp_path, monkeypatc
             pytest.raises(FormatRefusedError, match="not verified"),
         ):
             real_load(staged, engram_ssd_offload=True)
+    finally:
+        formats._FORMATS.pop(toy.mode, None)
+
+
+def _make_v41_shared_toy_oq_format(
+    mode="toy_v41_shared", *, corrupt_second=False, bad_can_refine=False
+):
+    from omlx.formats import QuantFormat
+
+    class _SharedToyV41OQFormat(QuantFormat):
+        codes_name = "codes"
+        tensors = ("gains",)
+        shared_tensors = ("signs",)
+        contract = 1
+
+        def __init__(self):
+            self.mode = mode
+            self._refine_calls = 0
+
+        def layout(self, k, n, bits, group_size):
+            if (
+                bits not in (2, 3, 4, 6, 8)
+                or group_size != 64
+                or k <= 0
+                or n <= 0
+                or k % 64 != 0
+            ):
+                return None
+            return {
+                "codes": ((n, k // 2), mx.uint8),
+                "gains": ((n, k // 64), mx.bfloat16),
+                "signs": ((k,), mx.bfloat16),
+            }
+
+        def encode_layer(self, w, importance, context):
+            *stack, n, k = w.shape
+            gs = context.group_size
+            grouped = w.astype(mx.float32).reshape(*stack, n, k // gs, gs)
+            amax = mx.maximum(mx.max(mx.abs(grouped), axis=-1), 1e-6)
+            gains = (amax / 7.0).astype(mx.bfloat16)
+            q = mx.clip(
+                mx.round(grouped / gains.astype(mx.float32)[..., None]) - 1.0,
+                -7.0,
+                7.0,
+            ).astype(mx.int32)
+            u = (q + 8).astype(mx.uint8).reshape(*stack, n, k)
+            codes = u[..., ::2] | (u[..., 1::2] << 4)
+            return {
+                "codes": codes,
+                "gains": gains,
+                "signs": mx.ones((k,), mx.bfloat16),
+            }
+
+        def decode(self, tensors, bits, group_size):
+            codes = tensors["codes"]
+            gains = tensors["gains"].astype(mx.float32)
+            lo = (codes & 0x0F).astype(mx.int32) - 8
+            hi = (codes >> 4).astype(mx.int32) - 8
+            unpacked = mx.stack([lo, hi], axis=-1).reshape(*codes.shape[:-1], -1)
+            grouped = unpacked.astype(mx.float32).reshape(
+                *codes.shape[:-1], -1, group_size
+            )
+            return (
+                (grouped * gains[..., None])
+                .reshape(*codes.shape[:-1], -1)
+                .astype(mx.bfloat16)
+            )
+
+        def can_refine(self, in_dim, out_dim, bits, group_size):
+            if bad_can_refine:
+                return 1
+            return self.layout(in_dim, out_dim, bits, group_size) is not None
+
+        def refine(self, w, tensors, hessian, bits, group_size):
+            self._refine_calls += 1
+            *stack, n, k = w.shape
+            grouped = w.astype(mx.float32).reshape(
+                *stack, n, k // group_size, group_size
+            )
+            gains = tensors["gains"].astype(mx.float32)
+            q = mx.clip(
+                mx.round(grouped / mx.maximum(gains[..., None], 1e-6)), -7.0, 7.0
+            ).astype(mx.int32)
+            u = (q + 8).astype(mx.uint8).reshape(*stack, n, k)
+            codes = u[..., ::2] | (u[..., 1::2] << 4)
+            signs = tensors["signs"]
+            if corrupt_second and self._refine_calls == 2:
+                signs = signs * mx.array(2.0, mx.bfloat16)
+            return {"codes": codes, "gains": tensors["gains"], "signs": signs}
+
+    return _SharedToyV41OQFormat()
+
+
+def test_v41_refine_chunks_experts_with_shared_tensors(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import formats, oq
+    from omlx.formats import testing
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64, moe_inter_dim=64)
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr(oq, "_OQE_REFINE_EXPERT_BYTES", 1)
+
+    calls = []
+    real_switch_gram = oq._OQGramCollector.switch_gram
+
+    def spy_switch_gram(self, owner, first, stop):
+        calls.append((first, stop))
+        return real_switch_gram(self, owner, first, stop)
+
+    monkeypatch.setattr(oq._OQGramCollector, "switch_gram", spy_switch_gram)
+
+    toy = _make_v41_shared_toy_oq_format("toy_v41_shared_ok")
+    formats.register(toy)
+    try:
+        output = tmp_path / "shared-ok"
+        with testing.verified("deepseek_v41"):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(output),
+                3,
+                enhanced=True,
+                quant_format=toy.mode,
+                target_bpw=32,
+                hard_cap_bpw=32,
+                imatrix_num_samples=2,
+                imatrix_seq_length=8,
+                sensitivity_map_override={i: 1.0 for i in range(5)},
+            )
+        assert calls
+        assert max(stop - first for first, stop in calls) == 1
+        report = json.loads((output / "quantization_report.json").read_text())
+        assert report["refine"]["format_tensors"] > 0
+        assert report["refine"]["format_after"] < report["refine"]["format_before"]
+    finally:
+        formats._FORMATS.pop(toy.mode, None)
+
+    corrupt = _make_v41_shared_toy_oq_format("toy_v41_shared_bad", corrupt_second=True)
+    formats.register(corrupt)
+    try:
+        with (
+            testing.verified("deepseek_v41"),
+            pytest.raises(ValueError, match="inconsistent shared tensor"),
+        ):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(tmp_path / "shared-bad"),
+                3,
+                enhanced=True,
+                quant_format=corrupt.mode,
+                target_bpw=32,
+                hard_cap_bpw=32,
+                imatrix_num_samples=2,
+                imatrix_seq_length=8,
+                sensitivity_map_override={i: 1.0 for i in range(5)},
+            )
+    finally:
+        formats._FORMATS.pop(corrupt.mode, None)
+
+    bad_bool = _make_v41_shared_toy_oq_format(
+        "toy_v41_shared_nonbool", bad_can_refine=True
+    )
+    formats.register(bad_bool)
+    try:
+        with (
+            testing.verified("deepseek_v41"),
+            pytest.raises(TypeError, match="not a bool"),
+        ):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(tmp_path / "shared-nonbool"),
+                3,
+                enhanced=True,
+                quant_format=bad_bool.mode,
+                target_bpw=32,
+                hard_cap_bpw=32,
+                imatrix_num_samples=2,
+                imatrix_seq_length=8,
+                sensitivity_map_override={i: 1.0 for i in range(5)},
+            )
+    finally:
+        formats._FORMATS.pop(bad_bool.mode, None)
+
+
+def test_v41_oq_prices_float32_format_tensors(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import formats, oq
+    from omlx.formats import QuantFormat, testing
+    from omlx.patches.deepseek_v41.loading import load
+
+    class _Float32GainsToyFormat(QuantFormat):
+        mode = "toy_v41_f32_gains"
+        codes_name = "codes"
+        tensors = ("gains",)
+        contract = 1
+
+        def layout(self, k, n, bits, group_size):
+            if (
+                bits not in (2, 3, 4, 6, 8)
+                or group_size != 64
+                or k <= 0
+                or n <= 0
+                or k % 64 != 0
+            ):
+                return None
+            return {
+                "codes": ((n, k // 2), mx.uint8),
+                "gains": ((n, k // 64), None),
+            }
+
+        def encode_layer(self, w, importance, context):
+            *stack, n, k = w.shape
+            gs = context.group_size
+            grouped = w.astype(mx.float32).reshape(*stack, n, k // gs, gs)
+            amax = mx.maximum(mx.max(mx.abs(grouped), axis=-1), 1e-6)
+            gains = (amax / 7.0).astype(mx.float32)
+            q = mx.clip(mx.round(grouped / gains[..., None]), -7.0, 7.0).astype(
+                mx.int32
+            )
+            u = (q + 8).astype(mx.uint8).reshape(*stack, n, k)
+            codes = u[..., ::2] | (u[..., 1::2] << 4)
+            return {"codes": codes, "gains": gains}
+
+        def decode(self, tensors, bits, group_size):
+            codes = tensors["codes"]
+            gains = tensors["gains"].astype(mx.float32)
+            lo = (codes & 0x0F).astype(mx.int32) - 8
+            hi = (codes >> 4).astype(mx.int32) - 8
+            unpacked = mx.stack([lo, hi], axis=-1).reshape(*codes.shape[:-1], -1)
+            grouped = unpacked.astype(mx.float32).reshape(
+                *codes.shape[:-1], -1, group_size
+            )
+            return (
+                (grouped * gains[..., None])
+                .reshape(*codes.shape[:-1], -1)
+                .astype(mx.bfloat16)
+            )
+
+    toy = _Float32GainsToyFormat()
+    formats.register(toy)
+    try:
+        source, _ = write_checkpoint(tmp_path, vision=False, dim=64, moe_inter_dim=64)
+        tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+        output = tmp_path / "v41-f32-gains"
+        with testing.verified("deepseek_v41"):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(output),
+                3,
+                enhanced=True,
+                quant_format=toy.mode,
+                target_bpw=32,
+                hard_cap_bpw=32,
+                imatrix_num_samples=2,
+                imatrix_seq_length=8,
+                sensitivity_map_override={i: 1.0 for i in range(5)},
+            )
+        report = json.loads((output / "quantization_report.json").read_text())
+        assert (
+            report["remaining_weights"]["tensor_bytes"]
+            > report["calibration"]["tensor_bytes"]
+        )
+        assert report["tensor_bytes"] == (
+            report["remaining_weights"]["tensor_bytes"]
+            + report["engram"]["tensor_bytes"]
+        )
+        with testing.verified("deepseek_v41"):
+            model, _ = load(output, engram_ssd_offload=True)
+            try:
+                logits = model(mx.array([[3, 4, 5, 6]]))
+                mx.eval(logits)
+                assert mx.all(mx.isfinite(logits)).item()
+            finally:
+                model.close()
+    finally:
+        formats._FORMATS.pop(toy.mode, None)
+
+
+def test_v41_oq_format_decline_falls_back_to_affine(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import formats, oq
+    from omlx.formats import QuantFormat, testing
+    from omlx.patches.deepseek_v41.oq_inventory import (
+        _format_layout_bytes,
+        projection_inventory,
+    )
+
+    class _DeclineSwitchToyFormat(QuantFormat):
+        mode = "toy_v41_decline_sw"
+        codes_name = "codes"
+        tensors = ("gains",)
+        contract = 1
+
+        def layout(self, k, n, bits, group_size):
+            if (
+                bits not in (2, 3, 4, 6, 8)
+                or group_size != 64
+                or k <= 0
+                or n <= 0
+                or k % 64 != 0
+            ):
+                return None
+            # Compact 1-bit sign layout (1.25 bpw) so affine fallback increases bytes.
+            return {
+                "codes": ((n, k // 8), mx.uint8),
+                "gains": ((n, k // 64), mx.bfloat16),
+            }
+
+        def encode_layer(self, w, importance, context):
+            if context.is_switch:
+                return None
+            n, k = w.shape
+            gs = context.group_size
+            grouped = w.astype(mx.float32).reshape(n, k // gs, gs)
+            gains = mx.maximum(mx.mean(mx.abs(grouped), axis=-1), 1e-6).astype(
+                mx.bfloat16
+            )
+            bits_arr = (
+                (w.astype(mx.float32) >= 0).astype(mx.uint8).reshape(n, k // 8, 8)
+            )
+            shifts = mx.arange(8, dtype=mx.uint8)
+            codes = mx.sum(bits_arr << shifts, axis=-1).astype(mx.uint8)
+            return {"codes": codes, "gains": gains}
+
+        def decode(self, tensors, bits, group_size):
+            codes = tensors["codes"]
+            gains = tensors["gains"].astype(mx.float32)
+            shifts = mx.arange(8, dtype=mx.uint8)
+            bits_arr = ((codes[..., None] >> shifts) & 1).astype(mx.float32) * 2.0 - 1.0
+            unpacked = bits_arr.reshape(*codes.shape[:-1], -1)
+            grouped = unpacked.reshape(*codes.shape[:-1], -1, group_size)
+            return (
+                (grouped * gains[..., None])
+                .reshape(*codes.shape[:-1], -1)
+                .astype(mx.bfloat16)
+            )
+
+    toy = _DeclineSwitchToyFormat()
+    formats.register(toy)
+    try:
+        source, _ = write_checkpoint(tmp_path, vision=False, dim=64, moe_inter_dim=64)
+        tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+        output = tmp_path / "v41-decline-fallback"
+        with testing.verified("deepseek_v41"):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(output),
+                3,
+                enhanced=True,
+                quant_format=toy.mode,
+                target_bpw=32,
+                hard_cap_bpw=32,
+                imatrix_num_samples=2,
+                imatrix_seq_length=8,
+                sensitivity_map_override={i: 1.0 for i in range(5)},
+            )
+        cfg = json.loads((output / "config.json").read_text())
+        qmods = cfg["omlx_deepseek_v41"]["quantized_modules"]
+        expert_mods = [m for m in qmods if ".ffn.experts." in m]
+        assert expert_mods
+        assert all(qmods[m]["mode"] == "affine" for m in expert_mods)
+        assert any(spec["mode"] == toy.mode for spec in qmods.values())
+
+        src_cfg = json.loads((source / "config.json").read_text())
+        src_map = json.loads((source / "model.safetensors.index.json").read_text())[
+            "weight_map"
+        ]
+        inventory = projection_inventory(source, src_cfg, src_map, preserve_mtp=False)
+        expected_delta = 0
+        for mod in expert_mods:
+            spec = qmods[mod]
+            shape = inventory[mod]["shape"]
+            aff_bytes = oq._tensor_quantized_bytes(
+                shape, spec["bits"], spec["group_size"], "affine"
+            )
+            fmt_bytes = _format_layout_bytes(
+                toy, shape, spec["bits"], spec["group_size"]
+            )
+            expected_delta += aff_bytes - fmt_bytes
+        assert expected_delta > 0
+
+        report = json.loads((output / "quantization_report.json").read_text())
+        assert (
+            report["remaining_weights"]["tensor_bytes"]
+            == report["calibration"]["tensor_bytes"] + expected_delta
+        )
+        assert report["tensor_bytes"] == (
+            report["remaining_weights"]["tensor_bytes"]
+            + report["engram"]["tensor_bytes"]
+        )
+
+        # Fallback above hard_cap_bpw must fail closed before export completes.
+        planned_bpw = report["calibration"]["effective_bpw"]
+        actual_bpw = report["remaining_weights"]["effective_bpw"]
+        assert actual_bpw > planned_bpw
+        tight_cap = (planned_bpw + actual_bpw) / 2.0
+        with (
+            testing.verified("deepseek_v41"),
+            pytest.raises(ValueError, match="above .* cap"),
+        ):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(tmp_path / "v41-decline-cap"),
+                3,
+                enhanced=True,
+                quant_format=toy.mode,
+                target_bpw=planned_bpw,
+                hard_cap_bpw=tight_cap,
+                imatrix_num_samples=2,
+                imatrix_seq_length=8,
+                sensitivity_map_override={i: 1.0 for i in range(5)},
+            )
     finally:
         formats._FORMATS.pop(toy.mode, None)

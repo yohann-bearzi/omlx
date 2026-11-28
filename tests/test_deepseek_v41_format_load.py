@@ -401,3 +401,68 @@ def test_v41_loader_refuses_missing_plugin_and_bad_shapes(tmp_path):
         pytest.raises(ValueError, match="one shard|missing"),
     ):
         load(missing_side, engram_ssd_offload=True)
+
+
+def test_attention_input_projections_quantizes_v41_format_linear_once(monkeypatch):
+    from omlx.patches.deepseek_v41 import language
+    from omlx.patches.deepseek_v41.config import ModelConfig
+
+    cfg = ModelConfig(
+        dim=64,
+        moe_inter_dim=64,
+        n_layers=1,
+        n_heads=2,
+        head_dim=32,
+        q_lora_rank=32,
+        o_groups=2,
+        o_lora_rank=16,
+        rope_head_dim=8,
+        index_n_heads=8,
+        index_head_dim=32,
+        index_topk=3,
+        n_routed_experts=4,
+        n_activated_experts=2,
+        window_size=4,
+        engram_layer_ids=(),
+        engram_num_embeddings=(),
+    )
+    toy = _ToyV41Format()
+    with _registered(toy), testing.verified("deepseek_v41"):
+        att = language.Attention(cfg, 0)
+        att.wq_a = V41FormatLinear(
+            toy,
+            4,
+            32,
+            64,
+            toy.encode(mx.ones((32, 64), mx.bfloat16)),
+            quantize_input=True,
+        )
+        att.wkv = V41FormatLinear(
+            toy,
+            4,
+            32,
+            64,
+            toy.encode(mx.ones((32, 64), mx.bfloat16)),
+            quantize_input=True,
+        )
+        x = mx.ones((1, 2, 64), mx.bfloat16)
+
+        calls = []
+        real_qa = v41_quant.quantize_activation
+
+        def spy_qa(arr, *args, **kwargs):
+            calls.append(tuple(arr.shape))
+            return real_qa(arr, *args, **kwargs)
+
+        monkeypatch.setattr(v41_quant, "quantize_activation", spy_qa)
+        monkeypatch.setattr(language, "quantize_activation", spy_qa)
+
+        q, kv = att._input_projections(x)
+        mx.eval(q, kv)
+        assert len(calls) == 1
+        np.testing.assert_allclose(
+            q.astype(mx.float32), att.wq_a(x).astype(mx.float32), atol=1e-5
+        )
+        np.testing.assert_allclose(
+            kv.astype(mx.float32), att.wkv(x).astype(mx.float32), atol=1e-5
+        )

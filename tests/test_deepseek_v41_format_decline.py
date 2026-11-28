@@ -307,3 +307,62 @@ def test_router_ties_go_to_lower_expert_id():
         np.array([100, 300, 5, 17, 42, 88], dtype=np.int32), (1, 2, 1)
     )
     np.testing.assert_array_equal(np.asarray(idx2), expected_tie)
+
+
+def test_fused_decode_moe_ties_go_to_lower_expert_id():
+    if mx.default_device() != mx.gpu:
+        pytest.skip("fused decode MoE kernel requires GPU")
+
+    from omlx.patches.deepseek_v41.quantization import QuantizedProjection
+
+    cfg = ModelConfig(
+        dim=256,
+        moe_inter_dim=64,
+        n_layers=1,
+        n_routed_experts=384,
+        n_activated_experts=6,
+    )
+    moe = language.MoE(cfg)
+    moe.gate.weight = mx.zeros((384, 256), dtype=mx.bfloat16)
+
+    for part, shape in (
+        ("w1", (384, 64, 256)),
+        ("w3", (384, 64, 256)),
+        ("w2", (384, 256, 64)),
+    ):
+        w = mx.zeros(shape, dtype=mx.bfloat16)
+        packed, scales = mx.quantize(w, group_size=32, bits=4, mode="mxfp4")[:2]
+        setattr(moe.experts, part, QuantizedProjection(packed, scales, 4, "mxfp4"))
+    for part, shape in (("w1", (64, 256)), ("w3", (64, 256)), ("w2", (256, 64))):
+        w = mx.zeros(shape, dtype=mx.bfloat16)
+        packed, scales = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")[:2]
+        setattr(
+            moe.shared_experts, part, QuantizedProjection(packed, scales, 8, "mxfp8")
+        )
+    mx.eval(moe.parameters())
+
+    x = mx.ones((1, 1, 256), dtype=mx.bfloat16)
+    if not decode_moe.supported(moe, x, cfg):
+        pytest.skip("decode_moe not supported for synthetic MoE geometry")
+
+    bias_cases = [
+        np.zeros((384,), dtype=np.float32),
+        np.full((384,), -10.0, dtype=np.float32),
+    ]
+    bias_cases[1][[300, 100]] = 5.0
+    bias_cases[1][[5, 17, 42, 88, 123, 200, 250, 310, 350, 383]] = 2.0
+
+    for bias in bias_cases:
+        moe.gate.bias = mx.array(bias)
+        gate_idx, _ = moe.gate(x, None)
+        _, fused_idx, _ = decode_moe.fused_decode_moe(moe, x, cfg)
+        _, fused_nb_idx, _ = decode_moe.fused_decode_moe_nb(
+            moe, x.reshape(1, -1), cfg, mma=False
+        )
+        mx.eval(gate_idx, fused_idx, fused_nb_idx)
+        ref = np.asarray(gate_idx).reshape(-1)
+        got = np.asarray(fused_idx).reshape(-1)
+        got_nb = np.asarray(fused_nb_idx).reshape(-1)
+        np.testing.assert_array_equal(np.sort(got), np.sort(ref))
+        np.testing.assert_array_equal(got, ref)
+        np.testing.assert_array_equal(got_nb, ref)

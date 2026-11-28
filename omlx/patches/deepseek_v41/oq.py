@@ -35,12 +35,11 @@ from ...oq import (
     _refine_affine_codes,
     _refine_format_tensors,
     _shrunk_gram,
-    _tensor_quantized_bytes,
 )
 from ...oqh import format as oqh_format
 from ...oqh import targets as oqh_targets
 from .convert import iter_source_weights, source_engram_tables, strip_draft_config
-from .oq_inventory import projection_inventory
+from .oq_inventory import _format_layout_bytes, projection_inventory
 from .oqh import (
     expert_layer,
     expert_owner,
@@ -523,7 +522,16 @@ def refine_experts(
         and ".ffn.experts." in name
         and spec.get("mode") in allowed_modes
     }
-    stats = {"tensors": 0, "kept": 0, "before": 0.0, "after": 0.0}
+    stats = {
+        "tensors": 0,
+        "kept": 0,
+        "before": 0.0,
+        "after": 0.0,
+        "format_tensors": 0,
+        "format_kept": 0,
+        "format_before": 0.0,
+        "format_after": 0.0,
+    }
     if not names:
         return {"status": "skipped", "reason": "no refinable routed experts"}
     layers = {expert_layer(name) for name in names}
@@ -556,18 +564,20 @@ def refine_experts(
                 bits, group_size = writer.spec(name)
                 codes = tensors[quant_fmt.codes_name]
                 n_exp, out_dim = int(codes.shape[0]), int(codes.shape[1])
-                in_dim = int(float_experts(module, 0, 1).shape[-1])
-                if not quant_fmt.can_refine(in_dim, out_dim, bits, group_size):
-                    stats["kept"] += 1
+                in_dim = int(module.input_dims)
+                ok = quant_fmt.can_refine(in_dim, out_dim, bits, group_size)
+                if type(ok) is not bool:
+                    raise TypeError(
+                        f"{type(quant_fmt).__name__}.can_refine returned "
+                        f"{ok!r}, not a bool"
+                    )
+                if not ok:
+                    stats["format_kept"] += 1
                     continue
                 shared = set(getattr(active_reader, "shared_tensors", ()))
                 chunks = {t_name: [] for t_name in tensors}
                 before, after, changed = 0.0, 0.0, False
-                ranges = (
-                    [(0, n_exp)]
-                    if shared
-                    else list(collector.expert_ranges(owner, n_exp, in_dim, out_dim))
-                )
+                ranges = list(collector.expert_ranges(owner, n_exp, in_dim, out_dim))
                 for first, stop in ranges:
                     hessian = _shrunk_gram(collector.switch_gram(owner, first, stop))
                     sub = {
@@ -595,20 +605,27 @@ def refine_experts(
                         before, after, changed = before + b_err, after + a_err, True
                     mx.clear_cache()
                 if changed:
-                    joined = {
-                        t_name: (
-                            arr_list[0]
-                            if t_name in shared
-                            else mx.concatenate(arr_list)
-                        )
-                        for t_name, arr_list in chunks.items()
-                    }
+                    joined = {}
+                    for t_name, arr_list in chunks.items():
+                        if t_name in shared:
+                            for arr in arr_list[1:]:
+                                if (
+                                    arr.dtype != arr_list[0].dtype
+                                    or not mx.array_equal(arr, arr_list[0]).item()
+                                ):
+                                    raise ValueError(
+                                        f"refine({name}) returned inconsistent "
+                                        f"shared tensor {t_name!r}"
+                                    )
+                            joined[t_name] = arr_list[0]
+                        else:
+                            joined[t_name] = mx.concatenate(arr_list)
                     writer.write(name, joined)
-                    stats["tensors"] += 1
-                    stats["before"] += before
-                    stats["after"] += after
+                    stats["format_tensors"] += 1
+                    stats["format_before"] += before
+                    stats["format_after"] += after
                 else:
-                    stats["kept"] += 1
+                    stats["format_kept"] += 1
                 continue
             packed, scales, biases = writer.read(name)
             bits, group_size = writer.spec(name)
@@ -936,20 +953,15 @@ def quantize(
                     values.pop(name + suffix, None)
                 values.update(converted)
                 specs[name] = spec
-                if quant_fmt is not None and spec["mode"] == quant_fmt.mode:
-                    format_layers += 1
-                elif (
-                    quant_fmt is not None and planned_spec.get("mode") == quant_fmt.mode
-                ):
-                    from .oq_inventory import _format_layout_bytes
-
-                    planned_bytes_mod = _format_layout_bytes(
-                        quant_fmt, shape, alloc_bits, alloc_gs
-                    )
-                    actual_bytes_mod = _tensor_quantized_bytes(
-                        shape, alloc_bits, alloc_gs, spec["mode"]
-                    )
-                    fallback_delta += actual_bytes_mod - planned_bytes_mod
+                if quant_fmt is not None:
+                    if spec["mode"] == quant_fmt.mode:
+                        format_layers += 1
+                    if planned_spec.get("mode") == quant_fmt.mode:
+                        planned_bytes_mod = _format_layout_bytes(
+                            quant_fmt, shape, alloc_bits, alloc_gs
+                        )
+                        actual_bytes_mod = sum(v.nbytes for v in converted.values())
+                        fallback_delta += actual_bytes_mod - planned_bytes_mod
                 if enhanced:
                     report["imatrix_applied_modules"].append(name)
             writer.add(values)
@@ -981,6 +993,7 @@ def quantize(
             budget["remaining_weights"]["tensor_bytes"]
             + budget["engram"]["tensor_bytes"]
         )
+        report["tensor_bytes"] = budget["tensor_bytes"]
         if budget["remaining_weights"]["effective_bpw"] > cap:
             raise ValueError(
                 f"V4.1 format fallback requires "
