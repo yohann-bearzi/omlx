@@ -1995,6 +1995,7 @@ QWEN35_DENSE_AUDIT_FILES = (
     "omlx/patches/mlx_vlm_mtp/qwen35_vlm_model.py",
     "omlx/patches/mlx_vlm_mtp/qwen35_vlm_runtime.py",
     "omlx/patches/mlx_lm_mtp/qwen35_model.py",
+    "omlx/patches/mlx_lm_mtp/batch_generator.py",
     "omlx/engine/vlm.py",
 )
 

@@ -16,6 +16,7 @@ import contextlib
 import inspect
 import logging
 import math
+import threading
 import time
 import weakref
 from collections import deque
@@ -26,7 +27,9 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from omlx.prefill_progress import get_prefill_tracker
 
+from ... import formats as _formats
 from ...formats import kernels as _format_kernels
+from ...formats.linear import FormatLinear
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
@@ -1869,6 +1872,12 @@ _COARSE_HEAD_GROUP = 128
 _COARSE_CANDIDATES = 64
 _COARSE_MIN_VOCAB = 65536
 _COARSE_HEADS: Dict[int, Any] = {}
+_COARSE_HEADS_LOCK = threading.RLock()
+
+
+def _drop_coarse_head(key: int) -> None:
+    with _COARSE_HEADS_LOCK:
+        _COARSE_HEADS.pop(key, None)
 
 
 class _CoarseDraftHead:
@@ -1898,29 +1907,53 @@ class _CoarseDraftHead:
         from omlx.utils.sampling import top_k_indices
 
         head = self.lang.lm_head
-        approx = self.coarse(h[:, -1, :]).astype(mx.float32)
+        h_last = h[:, -1, :]
+        approx = self.coarse(h_last).astype(mx.float32)
         ids = top_k_indices(approx, _COARSE_CANDIDATES)
-        exact = mx.quantized_matmul(
-            h[:, -1, :],
-            *_head_rows(head, ids.reshape(-1)),
-            transpose=True,
-            group_size=head.group_size,
-            bits=head.bits,
-        )
+        if isinstance(head, FormatLinear):
+            w = head._decoded(ids.reshape(-1)).astype(h_last.dtype)
+            exact = h_last @ w.T
+        else:
+            exact = mx.quantized_matmul(
+                h_last,
+                *_head_rows(head, ids.reshape(-1)),
+                transpose=True,
+                group_size=head.group_size,
+                bits=head.bits,
+            )
         exact = exact.astype(mx.float32)
         return ids, exact - mx.logsumexp(exact, axis=-1, keepdims=True)
 
 
 def _head_rows(head, rows):
     """Weight, scales and biases of lm_head rows, also from M5's packed layout."""
+    import mlx.nn as nn
+
     gather = getattr(head, "quantized_rows", None)
     if gather is not None:
         return gather(rows)
+    if not isinstance(head, nn.QuantizedLinear):
+        raise TypeError(
+            "_head_rows requires nn.QuantizedLinear or quantized_rows, "
+            f"got {type(head).__name__}"
+        )
     return head.weight[rows], head.scales[rows], head.biases[rows]
 
 
 def _head_vocab(head) -> int:
-    return int(getattr(head, "output_dims", 0) or head.weight.shape[0])
+    import mlx.nn as nn
+
+    if isinstance(head, FormatLinear):
+        return int(head.output_dims)
+    output_dims = getattr(head, "output_dims", 0)
+    if output_dims:
+        return int(output_dims)
+    if not isinstance(head, nn.QuantizedLinear):
+        raise TypeError(
+            "_head_vocab requires FormatLinear, nn.QuantizedLinear, or "
+            f"output_dims, got {type(head).__name__}"
+        )
+    return int(head.weight.shape[0])
 
 
 def _mtp_language_model(model):
@@ -2046,7 +2079,7 @@ def _sample_candidates_fused(sampler, lp, top_k: int):
     return token, ids, logq[None]
 
 
-def _quantize_mtp_fc(mtp) -> None:
+def _quantize_mtp_fc(mtp, *, as_format: bool = False) -> None:
     """Store a dense MTP input projection at 4 bits.
 
     Checkpoints keep it in bf16; at 4 bits the head's first-step acceptance
@@ -2057,13 +2090,28 @@ def _quantize_mtp_fc(mtp) -> None:
 
     fc = getattr(mtp, "fc", None)
     if (
-        type(fc) is not nn.Linear
+        not isinstance(fc, nn.Linear)
+        or type(fc) is not nn.Linear
         or "bias" in fc
         or fc.weight.dtype not in (mx.bfloat16, mx.float16)
         or fc.weight.shape[1] % 64
     ):
         return
-    mtp.fc = nn.QuantizedLinear.from_linear(fc, group_size=64, bits=4)
+    if as_format:
+        w, scales, biases = mx.quantize(fc.weight, group_size=64, bits=4)
+        fmt = _formats.get("affine")
+        layer = FormatLinear.__new__(FormatLinear)
+        layer._init_tensors(
+            fmt,
+            4,
+            64,
+            int(fc.weight.shape[1]),
+            {"weight": w, "scales": scales, "biases": biases},
+            None,
+        )
+        mtp.fc = layer
+    else:
+        mtp.fc = nn.QuantizedLinear.from_linear(fc, group_size=64, bits=4)
     mx.eval(mtp.fc.parameters())
 
 
@@ -2084,43 +2132,70 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
         not getattr(forward, "_omlx_lm_head_logits", False)
         or mtp is None
         or getattr(getattr(lang, "args", None), "tie_word_embeddings", True)
-        or not (isinstance(head, nn.QuantizedLinear) or hasattr(head, "quantized_rows"))
-        or getattr(head, "mode", "affine") != "affine"
+        or head is None
         or "bias" in head
-        or _head_vocab(head) < _COARSE_MIN_VOCAB
     ):
         return None
-    coarse = _COARSE_HEADS.get(id(head))
-    if coarse is None:
-        _quantize_mtp_fc(mtp)
-        rows = _head_vocab(head)
-        parts = []
-        for start in range(0, rows, 16384):
-            end = min(rows, start + 16384)
-            weight = mx.dequantize(
-                *_head_rows(head, mx.arange(start, end)),
-                group_size=head.group_size,
-                bits=head.bits,
+    key = id(head)
+    coarse = _COARSE_HEADS.get(key)
+    if coarse is not None:
+        return _CoarseDraftHead(lang, mtp, coarse)
+    is_format = isinstance(head, FormatLinear)
+    if is_format:
+        if _formats.input_transform(head, refuse=False) is not None or not (
+            _formats.stackable(
+                head.fmt,
+                head.input_dims,
+                head.output_dims,
+                head.bits,
+                head.group_size,
             )
-            part = mx.quantize(
-                weight, group_size=_COARSE_HEAD_GROUP, bits=_COARSE_HEAD_BITS
+        ):
+            return None
+    elif not (
+        (isinstance(head, nn.QuantizedLinear) or hasattr(head, "quantized_rows"))
+        and getattr(head, "mode", "affine") == "affine"
+    ):
+        return None
+    rows = _head_vocab(head)
+    if rows < _COARSE_MIN_VOCAB:
+        return None
+    with _COARSE_HEADS_LOCK:
+        coarse = _COARSE_HEADS.get(key)
+        if coarse is None:
+            _quantize_mtp_fc(mtp, as_format=is_format)
+            parts = []
+            for start in range(0, rows, 16384):
+                end = min(rows, start + 16384)
+                if isinstance(head, FormatLinear):
+                    weight = head._decoded(mx.arange(start, end))
+                else:
+                    weight = mx.dequantize(
+                        *_head_rows(head, mx.arange(start, end)),
+                        group_size=head.group_size,
+                        bits=head.bits,
+                    )
+                part = mx.quantize(
+                    weight, group_size=_COARSE_HEAD_GROUP, bits=_COARSE_HEAD_BITS
+                )
+                mx.eval(part)
+                parts.append(part)
+            coarse = nn.QuantizedLinear(
+                int(weight.shape[1]),
+                rows,
+                bias=False,
+                group_size=_COARSE_HEAD_GROUP,
+                bits=_COARSE_HEAD_BITS,
             )
-            mx.eval(part)
-            parts.append(part)
-        coarse = nn.QuantizedLinear(
-            int(weight.shape[1]),
-            rows,
-            bias=False,
-            group_size=_COARSE_HEAD_GROUP,
-            bits=_COARSE_HEAD_BITS,
-        )
-        coarse.weight, coarse.scales, coarse.biases = (
-            mx.concatenate([part[i] for part in parts], axis=0) for i in range(3)
-        )
-        mx.eval(coarse.parameters())
-        _COARSE_HEADS[id(head)] = coarse
-        # The copy lives as long as its model.
-        weakref.finalize(head, _COARSE_HEADS.pop, id(head), None)
+            if isinstance(coarse, nn.QuantizedLinear):
+                coarse.weight, coarse.scales, coarse.biases = (
+                    mx.concatenate([part[i] for part in parts], axis=0)
+                    for i in range(3)
+                )
+            mx.eval(coarse.parameters())
+            _COARSE_HEADS[key] = coarse
+            # The copy lives as long as its model.
+            weakref.finalize(head, _drop_coarse_head, key)
     return _CoarseDraftHead(lang, mtp, coarse)
 
 

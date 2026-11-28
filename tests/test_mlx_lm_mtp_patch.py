@@ -6665,6 +6665,188 @@ def test_coarse_draft_head_splits_qwen4_logits_source_from_chain_hidden():
     assert mx.argmax(exact).item() in ids.tolist()[0]
 
 
+@pytest.mark.parametrize("kind", ["affine6", "plugin"])
+def test_coarse_draft_head_builds_and_rescores_format_linear_affine_and_plugin(
+    tmp_path, monkeypatch, kind
+):
+    """Coarse draft head admits stackable FormatLinear (affine and plugin),
+    rescores top-64 via _decoded, wraps mtp.fc as FormatLinear outside a load,
+    and is thread-safe under concurrent first-call construction."""
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from omlx import formats
+    from omlx.formats import testing as fmt_testing
+    from omlx.formats.linear import FormatLinear
+    from omlx.patches import format_load
+
+    class ToyCoarsePlugin(formats.QuantFormat):
+        mode = "toy_coarse_plugin"
+        codes_name = "codes"
+        tensors = ("gain", "offset")
+        bits = (4,)
+        group_sizes = (64,)
+
+        def layout(self, k_dim, n_dim, bits, group_size):
+            return {
+                "codes": ((n_dim, k_dim * bits // 32), mx.uint32),
+                "gain": ((n_dim, k_dim // group_size), None),
+                "offset": ((n_dim, k_dim // group_size), None),
+            }
+
+        def decode(self, tensors, bits, group_size):
+            return mx.dequantize(
+                tensors["codes"],
+                tensors["gain"],
+                tensors["offset"],
+                group_size=group_size,
+                bits=bits,
+                mode="affine",
+            )
+
+    vocab, k_dim = 20000, 256
+    monkeypatch.setattr(bg, "_COARSE_MIN_VOCAB", 16384)
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_exp",
+                "omlx_quant_formats": {"affine": {}, ToyCoarsePlugin.mode: {}},
+            }
+        )
+    )
+    mx.random.seed(17 if kind == "affine6" else 19)
+    raw = (mx.random.normal((vocab, k_dim)) * 0.05).astype(mx.bfloat16)
+    bits = 6 if kind == "affine6" else 4
+    wq, sc, bi = mx.quantize(raw, group_size=64, bits=bits)
+    mx.eval(wq, sc, bi)
+    with fmt_testing.verified("qwen4_exp"), format_load.loading(tmp_path):
+        if kind == "affine6":
+            lm_head = FormatLinear(
+                "affine", 6, 64, k_dim, {"weight": wq, "scales": sc, "biases": bi}
+            )
+        else:
+            lm_head = FormatLinear(
+                ToyCoarsePlugin(),
+                4,
+                64,
+                k_dim,
+                {"codes": wq, "gain": sc, "offset": bi},
+            )
+
+    class Mtp(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(k_dim, 128, bias=False)
+
+    class Language(nn.Module):
+        def __init__(self, head_layer):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.mtp = Mtp()
+            self.lm_head = head_layer
+
+        def mtp_forward(self):
+            pass
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    lang = Language(lm_head)
+    lang.mtp.fc.weight = lang.mtp.fc.weight.astype(mx.bfloat16)
+    mx.eval(lang.mtp.fc.weight)
+    fc_ref = lang.mtp.fc(mx.ones((1, 1, k_dim), dtype=mx.bfloat16))
+    mx.eval(fc_ref)
+
+    # Concurrent first call outside format_load.loading() (Rule 14).
+    gate = Barrier(2)
+
+    def build(target_lang):
+        gate.wait(timeout=20)
+        return bg._coarse_draft_head(SimpleNamespace(language_model=target_lang))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        head1, head2 = [
+            f.result() for f in (pool.submit(build, lang), pool.submit(build, lang))
+        ]
+
+    assert head1 is not None and head2 is not None
+    assert head1.coarse is head2.coarse
+    assert isinstance(lang.mtp.fc, FormatLinear)
+    assert not isinstance(lang.mtp.fc, nn.QuantizedLinear)
+    assert (lang.mtp.fc.bits, lang.mtp.fc.group_size) == (4, 64)
+    fc_got = lang.mtp.fc(mx.ones((1, 1, k_dim), dtype=mx.bfloat16))
+    mx.eval(fc_got)
+    assert fc_got.shape == fc_ref.shape
+
+    for step in range(8):
+        h = mx.random.normal((1, 1, k_dim), key=mx.random.key(100 + step)).astype(
+            mx.bfloat16
+        )
+        ids, lp = head1.candidates(h)
+        exact = lang.lm_head(h[:, -1, :]).astype(mx.float32)
+        picked = mx.take_along_axis(exact, ids, axis=-1)
+        expected_lp = picked - mx.logsumexp(picked, axis=-1, keepdims=True)
+        mx.eval(ids, lp, exact, expected_lp)
+        assert ids.shape == (1, bg._COARSE_CANDIDATES)
+        assert mx.allclose(lp, expected_lp, atol=2e-2).item()
+        assert mx.argmax(exact).item() in ids.tolist()[0]
+
+    key = id(lang.lm_head)
+    del head1, head2, lang, lm_head
+    gc.collect()
+    assert key not in bg._COARSE_HEADS
+
+
+def test_coarse_draft_head_declines_unstackable_format_linear(tmp_path, monkeypatch):
+    import json
+
+    from omlx import formats
+    from omlx.formats import testing as fmt_testing
+    from omlx.formats.linear import FormatLinear
+    from omlx.patches import format_load
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_exp", "omlx_quant_formats": {"affine": {}}})
+    )
+    vocab, k_dim = 512, 256
+    monkeypatch.setattr(bg, "_COARSE_MIN_VOCAB", 256)
+    wq, sc, bi = mx.quantize(
+        mx.zeros((vocab, k_dim), dtype=mx.bfloat16), group_size=64, bits=6
+    )
+    mx.eval(wq, sc, bi)
+    with fmt_testing.verified("qwen4_exp"), format_load.loading(tmp_path):
+        lm_head = FormatLinear(
+            "affine", 6, 64, k_dim, {"weight": wq, "scales": sc, "biases": bi}
+        )
+
+    class Mtp(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(k_dim, 128, bias=False)
+
+    class Language(nn.Module):
+        def __init__(self, head_layer):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.mtp = Mtp()
+            self.lm_head = head_layer
+
+        def mtp_forward(self):
+            pass
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    lang = Language(lm_head)
+    lang.mtp.fc.weight = lang.mtp.fc.weight.astype(mx.bfloat16)
+
+    def fail_decode(*_args, **_kwargs):
+        pytest.fail("_decoded must not be called for unstackable FormatLinear")
+
+    monkeypatch.setattr(formats, "stackable", lambda *_a, **_k: False)
+    monkeypatch.setattr(lm_head, "_decoded", fail_decode)
+
+    assert bg._coarse_draft_head(lang) is None
+    assert type(lang.mtp.fc) is nn.Linear
+
+
 def test_batch_park_verdict_outlives_its_cohort():
     """MTP parked at k rows keeps new cohorts of k or more rows parked for what
     is left of the park, until a cohort where MTP holds up clears it."""

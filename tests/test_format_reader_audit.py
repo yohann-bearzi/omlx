@@ -1174,9 +1174,18 @@ EXPECTED = {
         "read bits",
         "read " "group_size",
     ),
-    ("omlx/patches/mlx_lm_mtp/batch_generator.py", "_head_rows"): ("read scales",),
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py", "_head_rows"): (
+        "QuantizedLinear",
+        "isinstance QuantizedLinear",
+        "read scales",
+    ),
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py", "_head_vocab"): (
+        "QuantizedLinear",
+        "isinstance QuantizedLinear",
+    ),
     ("omlx/patches/mlx_lm_mtp/batch_generator.py", "_quantize_mtp_fc"): (
         "QuantizedLinear",
+        "quantize-call quantize",
     ),
     ("omlx/patches/mlx_vlm_glm5_next_compat/decode_kernels.py", "_affine_parts"): (
         "read " "bits",
