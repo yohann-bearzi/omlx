@@ -22,23 +22,30 @@ quantization, the seven expert GEMMs, SwiGLU and the combine run in three kernel
 selected experts' packed MXFP4 / MXFP8 / affine weights read in place (weight_format).
 """
 
+from dataclasses import dataclass, replace
 from functools import cache
+from threading import Lock
 
 import mlx.core as mx
+import mlx.nn as nn
 
+from ... import formats
+from ...formats.kernels import Matrices, unrolled_tile_ok
 from ...formats.linear import _FormatLayer
+from ...oqh.modules import OqhSwitchLinear
+from ..module_cache import cached_per_module
+from .quantization import QuantizedProjection, V41FormatLinear, V41FormatSwitchLinear
 
-_HEADER = r"""
+_LEGACY_PREFIX = r"""
 #include <metal_simdgroup_matrix>
-constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-                                 -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
 inline float e8m0(uchar s) { return s == 0 ? 0x1p-127f : as_type<float>(uint(s) << 23); }
 inline float e4m3(uint code) {
     const uint a = code & 127u, e = a >> 3, m = a & 7u;
     const float v = e == 0 ? float(m) * 0x1p-9f : as_type<float>(((e + 120u) << 23) | (m << 20));
     return (code & 128u) ? -v : v;
 }
-// act_quant scale for an amax already floored at 1e-4 (kernel.py fast_round_scale).
+"""
+_ACT_HEADER = r"""// act_quant scale for an amax already floored at 1e-4 (kernel.py fast_round_scale).
 inline float act_scale(float amax) {
     const uint b = as_type<uint>(amax * (1.0f / 448.0f));
     const int e = int((b >> 23) & 0xFFu) - 127 + int((b & 0x7FFFFFu) != 0u);
@@ -53,10 +60,11 @@ inline float round_e4m3(float v) {
     return v < 0.0f ? -q : q;
 }
 // One act_quant(inplace) element: x / s clamped, cast to fp8, times s, cast to bf16.
-inline float act_quant_value(float x, float s) {
-    return float(bfloat16_t(round_e4m3(clamp(x / s, -448.0f, 448.0f)) * s));
+inline V41Act act_quant_value(float x, float s) {
+    return V41Act(bfloat16_t(round_e4m3(clamp(x / s, -448.0f, 448.0f)) * s));
 }
-// Exact FP8 E4M3 / FP4 E2M1 decode via fp16 bit patterns: shifting the code's exponent and
+"""
+_LEGACY_ROWS = r"""// Exact FP8 E4M3 / FP4 E2M1 decode via fp16 bit patterns: shifting the code's exponent and
 // mantissa bits into an fp16 encoding gives value * 2^-8 (E4M3) or value * 2^-14 (E2M1) for
 // normal and subnormal codes alike. Products with act_quant-ed inputs (<= 4 significant bits,
 // magnitude >= 2^-31) are exact in fp32 either way, and multiplying the group partial by 2^8 /
@@ -605,7 +613,8 @@ inline void aff_mma16(W w, S s, B b, uint r0, X x, uint XS, uint lane, uint ks,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-// Top-k of scores + bias with ties to the lower index (any tie order is spec-conformant).
+"""
+_TOPK_HEADER = r"""// Top-k of scores + bias with ties to the lower index (any tie order is spec-conformant).
 template <int NE, int K>
 inline void topk_select(const device float* scores, const device float* bias, threadgroup int* chosen, uint tid) {
     // Simdgroup 0 keeps the biased scores in registers (lane l holds experts l + 32 i) and takes
@@ -634,6 +643,14 @@ inline void topk_select(const device float* scores, const device float* bias, th
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 """
+
+_HEADER = (
+    _LEGACY_PREFIX
+    + _ACT_HEADER.replace("V41Act", "float")
+    + _LEGACY_ROWS
+    + _TOPK_HEADER
+)
+_ACT_HEADER = _ACT_HEADER.replace("V41Act", "bfloat16_t")
 
 # M1: gate scores of NB tokens + act_quant(x) shared by all experts. KS simdgroups split one
 # expert row (8 consecutive dims per lane and step, one 16-byte weight load for all NB
@@ -688,7 +705,7 @@ _GATE = r"""
 # M2: up projections of the K routed experts (MXFP4) + shared expert (MXFP8), SwiGLU,
 # routing weight, bf16, and act_quant over each 32-row block (= one threadgroup).
 _UP = r"""
-    threadgroup int chosen[8];
+    threadgroup int chosen[TOPK];
     threadgroup float hblock[32];
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -703,28 +720,26 @@ _UP = r"""
             out_idx[j] = chosen[j];
             out_w[j] = scores[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
         }
-    float g4[4], u4[4];
-    const uint row0 = threadgroup_position_in_grid.x * 32 + sg * 4;
+    float gate_dot[1], up_dot[1];
+    const uint row0 = threadgroup_position_in_grid.x * 32 + sg;
     if (slot < uint(TOPK)) {
         const uint e = uint(chosen[slot]);
-        R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X, lane, g4);
-        R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X, lane, u4);
+        v41_up<DIM>(R1, R3, size_t(e) * INTER + row0, R1_X, lane, gate_dot, up_dot);
     } else {
-        S1_ROWS(DIM, 4, sw1, ss1, sb1, row0, xq, lane, g4);
-        S3_ROWS(DIM, 4, sw3, ss3, sb3, row0, xq, lane, u4);
+        v41_up<DIM>(S1, S3, row0, xq, lane, gate_dot, up_dot);
     }
-    if (lane < 4) {
-        float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));   // bf16 GEMM outputs
+    if (lane == 0) {
+        float gate = float(bfloat16_t(gate_dot[0])), up = float(bfloat16_t(up_dot[0]));   // bf16 GEMM outputs
         if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
         float h = gate / (1.0f + metal::precise::exp(-gate)) * up;               // F.silu(gate) * up
         if (slot < uint(TOPK)) h = rw * h;                                       // weights * x
-        hblock[sg * 4 + lane] = float(bfloat16_t(h));                            // x.to(dtype)
+        hblock[sg] = float(bfloat16_t(h));                            // x.to(dtype)
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {   // act_quant over this 32-row block (the w2 input's quantization group)
         const float v = hblock[lane];
         const uint at = slot * INTER + threadgroup_position_in_grid.x * 32 + lane;
-#if R2_OQH
+#if ROTATED_H
         if (slot < uint(TOPK)) hb[at] = bfloat16_t(v);   // oQh w2 reads it rotated, unquantized
         else
 #endif
@@ -734,177 +749,143 @@ _UP = r"""
 
 # M3: down projections of all K+1 experts per output row, bf16 per expert, fp32 sum, bf16.
 _DOWN = r"""
-    // simdgroup s computes expert slot s (s == TOPK: shared expert) for 4 output rows; the
+    // simdgroup s computes expert slot s (s == TOPK: shared expert) for two output rows; the
     // per-expert bf16 outputs are then summed in slot order, as in the serial formulation.
-    threadgroup float part[(TOPK + 1) * 4];
+    threadgroup float part[(TOPK + 1) * 2];
     const uint lane = thread_index_in_simdgroup, slot = simdgroup_index_in_threadgroup;
-    const uint row0 = threadgroup_position_in_grid.x * 4;
+    const uint row0 = threadgroup_position_in_grid.x * 2;
     if (slot <= uint(TOPK)) {
-        float acc[4];
-        const device float* hrow = hq + slot * INTER;
+        float acc[2];
+        const auto hrow = hq + slot * INTER;
         if (slot < uint(TOPK)) {
             const uint e = uint(idx[slot]);
-            R2_ROWS(INTER, 4, w2 + size_t(e) * DIM * R2_WPR(INTER), s2p + size_t(e) * DIM * R2_SPR(INTER), b2p + size_t(e) * DIM * R2_SPR(INTER), row0, R2_H + slot * INTER, lane, acc);
+            v41_rows<INTER>(R2, size_t(e) * DIM + row0, R2_H + slot * INTER, lane, acc);
         } else {
-            S2_ROWS(INTER, 4, sw2, ss2, sb2, row0, hrow, lane, acc);
+            v41_rows<INTER>(S2, row0, hrow, lane, acc);
         }
-        if (lane < 4) part[slot * 4 + lane] = float(bfloat16_t(acc[lane]));   // each expert's w2 output is bf16
+        if (lane < 2) part[slot * 2 + lane] = float(bfloat16_t(acc[lane]));   // each expert's w2 output is bf16
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (slot == 0 && lane < 4) {
+    if (slot == 0 && lane < 2) {
         float total = 0.0f;
-        for (int s = 0; s <= TOPK; ++s) total += part[s * 4 + lane];
+        for (int s = 0; s <= TOPK; ++s) total += part[s * 2 + lane];
         out[row0 + lane] = bfloat16_t(total);
     }
 """
 
 
 # ---- batched decode MoE (NB tokens) --------------------------------------------------------
-# Up: threadgroup (x, y) = (column, 32-row block). Column x < NB * TOPK is (token x / TOPK,
-# routed slot x % TOPK) and runs _UP's routed path on that token; the last column runs the
-# shared expert for all NB tokens with one weight read (fp8_rows_nb). Columns vary fastest in
-# dispatch order, so tokens routed to the same expert read the same 32 rows at about the same
-# time and the repeats hit the GPU caches instead of DRAM (real decode at B = 8 routes 48 slots
-# to ~34 distinct experts; row-block-major order: B = 8 +9%, B = 4 +4%).
-_UP_NB = r"""
-    threadgroup int chosen[8];
-    threadgroup float hblock[NB][32];
+_UP_ROUTED_NB = r"""
+    threadgroup int chosen[TOPK];
+    threadgroup float hblock[32];
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
+    const uint ys = threadgroup_position_in_grid.y, rb = threadgroup_position_in_grid.x;
     const uint row0 = rb * 32 + sg * 4;
-    if (ys < uint(NB * TOPK)) {
-        const uint b = ys / TOPK, slot = ys % TOPK;
-        const device float* sc_b = scores + b * NE;
-        topk_select<NE, TOPK>(sc_b, bias, chosen, tid);
-        float wsum = 0.0f;
-        for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[j]];
-        const float rw = sc_b[chosen[slot]] / (wsum + 1e-20f) * route_scale[0];
-        if (tid == 0 && rb == 0 && slot == 0)
-            for (int j = 0; j < TOPK; ++j) {
-                out_idx[b * TOPK + j] = chosen[j];
-                out_w[b * TOPK + j] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
-            }
-        const uint e = uint(chosen[slot]);
-        float g4[4], u4[4];
-        R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);
-        R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);
-        if (lane < 4) {
-            float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
-            if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
-            float h = gate / (1.0f + metal::precise::exp(-gate)) * up;
-            h = rw * h;
-            hblock[0][sg * 4 + lane] = float(bfloat16_t(h));
+    const uint b = ys / TOPK, slot = ys % TOPK;
+    const device float* sc_b = scores + b * NE;
+    topk_select<NE, TOPK>(sc_b, bias, chosen, tid);
+    float wsum = 0.0f;
+    for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[j]];
+    const float rw = sc_b[chosen[slot]] / (wsum + 1e-20f) * route_scale[0];
+    if (tid == 0 && rb == 0 && slot == 0)
+        for (int j = 0; j < TOPK; ++j) {
+            out_idx[b * TOPK + j] = chosen[j];
+            out_w[b * TOPK + j] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            const float v = hblock[0][lane];
-            const uint at = (b * TOPK + slot) * INTER + rb * 32 + lane;
-#if R2_OQH
-            hb[at] = bfloat16_t(v);
+    const uint e = uint(chosen[slot]);
+    float g4[4], u4[4];
+    v41_up<DIM>(R1, R3, size_t(e) * INTER + row0, R1_X + b * DIM, lane, g4, u4);
+    if (lane < 4) {
+        float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
+        if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+        float h = gate / (1.0f + metal::precise::exp(-gate)) * up;
+        h = rw * h;
+        hblock[sg * 4 + lane] = float(bfloat16_t(h));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float v = hblock[lane];
+        const uint at = (b * TOPK + slot) * INTER + rb * 32 + lane;
+#if ROTATED_H
+        hb[at] = bfloat16_t(v);
 #else
-            hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
+        hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
 #endif
-        }
-    } else {
-        float g4[4 * NB], u4[4 * NB];
-        S1_ROWS_NB(DIM, 4, NB, sw1, ss1, sb1, row0, xq, uint(DIM), lane, g4);
-        S3_ROWS_NB(DIM, 4, NB, sw3, ss3, sb3, row0, xq, uint(DIM), lane, u4);
-        if (lane < 4)
-            for (int b = 0; b < NB; ++b) {
-                float gate = float(bfloat16_t(g4[lane * NB + b])), up = float(bfloat16_t(u4[lane * NB + b]));
-                if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
-                hblock[b][sg * 4 + lane] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
-            }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint v = sg; v < uint(NB); v += 8) {
-            const float y = hblock[v][lane];
-            const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
-            hqs[v * INTER + rb * 32 + lane] = act_quant_value(y, s);
-        }
     }
 """
-# _UP_NB with the shared expert on simdgroup matrices (fp8_mma8); routed path unchanged.
-_UP_NB_MMA = r"""
-    threadgroup int chosen[8];
+
+_UP_SHARED_NB = r"""
     threadgroup float hblock[NB][32];
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
-    const uint row0 = rb * 32 + sg * 4;
-    if (ys < uint(NB * TOPK)) {
-        const uint b = ys / TOPK, slot = ys % TOPK;
-        const device float* sc_b = scores + b * NE;
-        topk_select<NE, TOPK>(sc_b, bias, chosen, tid);
-        float wsum = 0.0f;
-        for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[j]];
-        const float rw = sc_b[chosen[slot]] / (wsum + 1e-20f) * route_scale[0];
-        if (tid == 0 && rb == 0 && slot == 0)
-            for (int j = 0; j < TOPK; ++j) {
-                out_idx[b * TOPK + j] = chosen[j];
-                out_w[b * TOPK + j] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
-            }
-        const uint e = uint(chosen[slot]);
-        float g4[4], u4[4];
-        R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);
-        R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);
-        if (lane < 4) {
-            float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
+    const uint sg = simdgroup_index_in_threadgroup, rb = threadgroup_position_in_grid.x;
+"""
+_UP_NB_TAIL = r"""
+    if (lane < 4)
+        for (int b = 0; b < NB; ++b) {
+            float gate = float(bfloat16_t(g4[b * 4 + lane])), up = float(bfloat16_t(u4[b * 4 + lane]));
             if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
-            float h = gate / (1.0f + metal::precise::exp(-gate)) * up;
-            h = rw * h;
-            hblock[0][sg * 4 + lane] = float(bfloat16_t(h));
+            hblock[b][sg * 4 + lane] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            const float v = hblock[0][lane];
-            const uint at = (b * TOPK + slot) * INTER + rb * 32 + lane;
-#if R2_OQH
-            hb[at] = bfloat16_t(v);
-#else
-            hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
-#endif
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint v = sg; v < uint(NB); v += 8) {
+        const float y = hblock[v][lane];
+        const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
+        hqs[v * INTER + rb * 32 + lane] = act_quant_value(y, s);
+    }
+"""
+_UP_NB = _UP_SHARED_NB + r"""
+    const uint row0 = rb * 32 + sg * 4;
+    float g4[4 * NB], u4[4 * NB];
+    qmv_shared<T, DIM, NB, 4, S1_VPT, false>(S1, row0, 4, xq, lane, g4);
+    qmv_shared<T, DIM, NB, 4, S3_VPT, false>(S3, row0, 4, xq, lane, u4);
+""" + _UP_NB_TAIL
+_UP_NB_PAIR = _UP_SHARED_NB + r"""
+    const uint row0 = rb * 32 + sg * 4;
+    float g4[4 * NB], u4[4 * NB];
+    if constexpr (NB == 2 && metal::is_same_v<decltype(S1), decltype(S3)>) {
+        float r0[8], r1[8];
+        qmv_pair_rows<T, DIM, 4>(S1, row0, S3, row0, xq, xq + DIM, lane, r0, r1);
+        for (int j = 0; j < 4; ++j) {
+            g4[j] = r0[j]; u4[j] = r0[4 + j];
+            g4[4 + j] = r1[j]; u4[4 + j] = r1[4 + j];
         }
     } else {
-        // shared expert, 32 rows x NB tokens: 4 row tiles x 2 K-halves on the 8 simdgroups,
-        // one column tile per 8 tokens
-        constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;
-        threadgroup float red[4][CT * 2 * 64], tg_g[CT][4][64], tg_u[CT][4][64];
-        const uint t = sg / 2, ks = sg % 2, r0 = rb * 32 + t * 8;
-        if (CT > 1) {
-            S1_MMA16(DIM, 2, NB16, sw1, ss1, sb1, r0, xq, uint(DIM), lane, ks, red[t], tg_g[0][t], tg_g[CT - 1][t]);
-            S3_MMA16(DIM, 2, NB16, sw3, ss3, sb3, r0, xq, uint(DIM), lane, ks, red[t], tg_u[0][t], tg_u[CT - 1][t]);
-        } else {
-            S1_MMA8(DIM, 2, NB0, sw1, ss1, sb1, r0, xq, uint(DIM), lane, ks, red[t], tg_g[0][t]);
-            S3_MMA8(DIM, 2, NB0, sw3, ss3, sb3, r0, xq, uint(DIM), lane, ks, red[t], tg_u[0][t]);
-        }
-        for (uint i = tid; i < uint(32 * NB); i += 256) {
-            const uint r = i % 32, b = i / 32;
-            const uint e = (r % 8) * 8 + b % 8;
-            float gate = float(bfloat16_t(tg_g[b / 8][r / 8][e])), up = float(bfloat16_t(tg_u[b / 8][r / 8][e]));
-            if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
-            hblock[b][r] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint v = sg; v < uint(NB); v += 8) {
-            const float y = hblock[v][lane];
-            const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
-            hqs[v * INTER + rb * 32 + lane] = act_quant_value(y, s);
-        }
+        qmv_shared<T, DIM, NB, 4, S1_VPT, false>(S1, row0, 4, xq, lane, g4);
+        qmv_shared<T, DIM, NB, 4, S3_VPT, false>(S3, row0, 4, xq, lane, u4);
+    }
+""" + _UP_NB_TAIL
+
+_UP_NB_MMA = _UP_SHARED_NB + r"""
+    constexpr int CT = (NB + 7) / 8;
+    threadgroup float red[4][CT * 2 * 64], tg_g[CT][4][64], tg_u[CT][4][64];
+    const uint t = sg / 2, ks = sg % 2, r0 = rb * 32 + t * 8;
+    v41_tile<DIM, NB>(S1, r0, xq, lane, ks, red[t], tg_g[0][t], tg_g[CT-1][t]);
+    v41_tile<DIM, NB>(S3, r0, xq, lane, ks, red[t], tg_u[0][t], tg_u[CT-1][t]);
+    for (uint i = tid; i < uint(32 * NB); i += 256) {
+        const uint r = i % 32, b = i / 32;
+        const uint e = (r % 8) * 8 + b % 8;
+        float gate = float(bfloat16_t(tg_g[b / 8][r / 8][e])), up = float(bfloat16_t(tg_u[b / 8][r / 8][e]));
+        if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+        hblock[b][r] = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint v = sg; v < uint(NB); v += 8) {
+        const float y = hblock[v][lane];
+        const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
+        hqs[v * INTER + rb * 32 + lane] = act_quant_value(y, s);
     }
 """
 
 # Down, routed: one threadgroup per (token x, 4 output rows y), simdgroup = routed slot; the
 # fp32 sum over slots in slot order is kept unrounded for the shared expert's addition.
-# Tokens vary fastest in dispatch order (shared experts' rows read together, as in up).
 _DOWN_R_NB = r"""
     threadgroup float part[TOPK * 4];
     const uint lane = thread_index_in_simdgroup, slot = simdgroup_index_in_threadgroup;
     const uint b = threadgroup_position_in_grid.x, row0 = threadgroup_position_in_grid.y * 4;
     float acc[4];
     const uint e = uint(idx[b * TOPK + slot]);
-    R2_ROWS(INTER, 4, w2 + size_t(e) * DIM * R2_WPR(INTER), s2p + size_t(e) * DIM * R2_SPR(INTER),
-            b2p + size_t(e) * DIM * R2_SPR(INTER), row0, R2_H + (b * TOPK + slot) * INTER, lane, acc);
+    v41_rows<INTER>(R2, size_t(e) * DIM + row0, R2_H + (b * TOPK + slot) * INTER, lane, acc);
     if (lane < 4) part[slot * 4 + lane] = float(bfloat16_t(acc[lane]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (slot == 0 && lane < 4) {
@@ -913,32 +894,28 @@ _DOWN_R_NB = r"""
         partial[b * DIM + row0 + lane] = total;
     }
 """
-# Down, shared: all NB tokens per weight read, then out = bf16(routed partial + bf16(shared)),
-# i.e. _DOWN's slot-order sum with the shared expert last.
 _DOWN_S_NB = r"""
     const uint lane = thread_index_in_simdgroup;
     const uint row0 = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * 4;
     float acc[4 * NB];
-    S2_ROWS_NB(INTER, 4, NB, sw2, ss2, sb2, row0, hqs, uint(INTER), lane, acc);
+    qmv_shared<T, INTER, NB, 4, S2_VPT, false>(S2, row0, 4, hqs, lane, acc);
     if (lane < 4)
         for (int b = 0; b < NB; ++b)
-            out[b * DIM + row0 + lane] = bfloat16_t(partial[b * DIM + row0 + lane] + float(bfloat16_t(acc[lane * NB + b])));
+            out[b * DIM + row0 + lane] = bfloat16_t(acc[b * 4 + lane]);
 """
 
 # _DOWN_S_NB on simdgroup matrices: one 8-row tile per threadgroup, K split over 2 simdgroups.
 _DOWN_S_NB_MMA = r"""
-    constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;
+    constexpr int CT = (NB + 7) / 8;
     threadgroup float red[CT * 2 * 64], tile[CT][64];
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_index_in_threadgroup;
     const uint r0 = threadgroup_position_in_grid.x * 8;
-    if (CT > 1) S2_MMA16(INTER, 2, NB16, sw2, ss2, sb2, r0, hqs, uint(INTER), lane, sg, red, tile[0], tile[CT - 1]);
-    else S2_MMA8(INTER, 2, NB0, sw2, ss2, sb2, r0, hqs, uint(INTER), lane, sg, red, tile[0]);
+    v41_tile<INTER, NB>(S2, r0, hqs, lane, sg, red, tile[0], tile[CT-1]);
     for (uint i = tid; i < uint(8 * NB); i += 64) {
         const uint r = i % 8, b = i / 8;
-        out[b * DIM + r0 + r] = bfloat16_t(partial[b * DIM + r0 + r] + float(bfloat16_t(tile[b / 8][r * 8 + b % 8])));
+        out[b * DIM + r0 + r] = bfloat16_t(tile[b / 8][r * 8 + b % 8]);
     }
 """
-
 
 
 # Batched FP8 GEMVs run on simdgroup matrices from MMA_MIN_BATCH vectors: a request's result
@@ -967,8 +944,11 @@ def weight_format(p):
         return None
     mode = getattr(p, "mode", None)
     if "rscale" in p and "oqh_signs" in p:
-        ok = p.bits in (2, 3, 4, 5, 6, 8) and p.rscale.dtype in (mx.bfloat16, mx.float16)
-        return ("oqh", p.bits, 0) if ok else None   # one group per row
+        ok = p.bits in (2, 3, 4, 5, 6, 8) and p.rscale.dtype in (
+            mx.bfloat16,
+            mx.float16,
+        )
+        return ("oqh", p.bits, 0) if ok else None  # one group per row
     if mode in ("mxfp8", "mxfp4"):
         fmt = MXFP8 if mode == "mxfp8" else MXFP4
         return fmt if p.group_size == 32 and "biases" not in p else None
@@ -1003,18 +983,20 @@ def format_macros(roles):
             rows = "fp8_rows<K_, R_>(w_, s_, r0_, x_, l_, acc_)"
             nb = "fp8_rows_nb<K_, R_, NB_>(w_, s_, r0_, x_, xs_, l_, acc_)"
             mma = "fp8_mma8<K_, KS_, NB_>(w_, s_, r0_, x_, xs_, l_, ks_, red_, tile_)"
-            mma16 = "fp8_mma16<K_, KS_, NB_>(w_, s_, r0_, x_, xs_, l_, ks_, red_, t0_, t1_)"
+            mma16 = (
+                "fp8_mma16<K_, KS_, NB_>(w_, s_, r0_, x_, xs_, l_, ks_, red_, t0_, t1_)"
+            )
         elif mode == "oqh":
             helper = "aff16" if bits in (3, 5) else "aff8"
             wpr, spr = f"((K_) * {bits} / 32)", "1"
             rows = f"{helper}_rows<K_, R_, {bits}, K_>(w_, s_, oqh_biases<{bits}>(s_), r0_, x_, l_, acc_)"
-            nb = "static_assert(false, \"oQh only as routed experts\")"
+            nb = 'static_assert(false, "oQh only as routed experts")'
             mma = mma16 = nb
         else:
             wpr, spr = "((K_) / 8)", "((K_) / 32)"
             rows = "fp4_rows<K_, R_>(w_, s_, r0_, x_, l_, acc_)"
-            nb = "static_assert(false, \"no MXFP4 multi-vector rows\")"
-            mma = "static_assert(false, \"no MXFP4 matrix rows\")"
+            nb = 'static_assert(false, "no MXFP4 multi-vector rows")'
+            mma = 'static_assert(false, "no MXFP4 matrix rows")'
             mma16 = mma
         lines += [
             f"#define {role}_WPR(K_) {wpr}",
@@ -1042,30 +1024,265 @@ def _biases(p):
     return p.biases if "biases" in p else _const((0,) * 8)
 
 
-def _parts(p):
-    """(weight, scales, biases) kernel inputs of a projection; oQh passes its row scales."""
-    if isinstance(p, _FormatLayer):
-        raise TypeError("fused MoE requires stock projection")
-    return p.weight, p.rscale if "rscale" in p else p.scales, _biases(p)
+_ROWS_HEADER = r"""
+template <int K, typename D, typename X, int N>
+METAL_FUNC void v41_rows(D m, size_t row, const device X* x, uint lane, thread float (&acc)[N]) {
+    qmv_rows<X, K, N, 0>(m, row, m, row, x, lane, acc);
+}
 
+template <int K, typename A, typename B, typename X, int N>
+METAL_FUNC void v41_up(A a, B b, size_t row, const device X* x, uint lane,
+                        thread float (&gate)[N], thread float (&up)[N]) {
+    if constexpr (metal::is_same_v<A, B>) {
+        float values[2 * N];
+        qmv_rows<X, K, N, N>(a, row, b, row, x, lane, values);
+        for (int i = 0; i < N; ++i) {
+            gate[i] = values[i];
+            up[i] = values[N + i];
+        }
+    } else {
+        v41_rows<K>(a, row, x, lane, gate);
+        v41_rows<K>(b, row, x, lane, up);
+    }
+}
+"""
 
-def _formats(moe):
-    e, s = moe.experts, moe.shared_experts
-    return tuple(weight_format(getattr(m, n, None)) for m in (e, s) for n in ("w1", "w3", "w2"))
-
+_TILE_HEADER = r"""
+#include <metal_simdgroup_matrix>
+template <int K, int NB, typename F, typename X>
+METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint ks,
+                         threadgroup float* red, threadgroup float* t0, threadgroup float* t1) {
+    if constexpr (omlx_tile_face<F, K>::value) {
+        using R = typename F::template Runs<K>;
+        constexpr int CT = (NB + 7) / 8;
+        static_assert(NB <= 16 && K % 32 == 0);
+        const uint fm = ((lane >> 2) & 4) + ((lane >> 1) & 3);
+        const uint fn = (((lane >> 2) & 2) << 1) + ((lane & 1) << 1);
+        R r(matrix, row + fm);
+        simdgroup_matrix<float, 8, 8> acc[CT], a, b;
+        for (int c = 0; c < CT; ++c)
+            for (int e = 0; e < 2; ++e) acc[c].thread_elements()[e] = 0;
+        for (uint block = ks * (K / 32) / 2; block < (ks + 1) * (K / 32) / 2; ++block) {
+            const uint k = 32 * block, run = k / 8 + fn / 2;
+            auto p = r.params((8 * run) / R::GROUP);
+            auto q = r.fetch(run);
+            float w0[4], w1[4];
+            for (int j = 0; j < 4; ++j) {
+                w0[j] = R::weight(p, q, j);
+                w1[j] = R::weight(p, q, j + 4);
+            }
+            float4 xv[CT][2];
+            for (int c = 0; c < CT; ++c)
+                for (int e = 0; e < 2; ++e) {
+                    uint v = 8 * c + fn + e;
+                    const device X* xp = x + v * K + k + 4 * fm;
+                    xv[c][e] = v < NB ? float4(xp[0], xp[1], xp[2], xp[3]) : float4(0.0f);
+                }
+            for (int j = 0; j < 4; ++j) {
+                a.thread_elements()[0] = w0[j];
+                a.thread_elements()[1] = w1[j];
+                for (int c = 0; c < CT; ++c) {
+                    b.thread_elements()[0] = xv[c][0][j];
+                    b.thread_elements()[1] = xv[c][1][j];
+                    simdgroup_multiply_accumulate(acc[c], a, b, acc[c]);
+                }
+            }
+        }
+        for (int c = 0; c < CT; ++c)
+            for (int e = 0; e < 2; ++e)
+                red[(c*2 + ks)*64 + fm*8 + fn + e] = acc[c].thread_elements()[e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks == 0) {
+            for (int c = 0; c < CT; ++c)
+                for (int e = 0; e < 2; ++e) {
+                    uint i = fm*8 + fn + e;
+                    (c ? t1 : t0)[i] = red[c*128+i] + red[c*128+64+i];
+                }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+"""
 
 _ROLES = ("R1", "R3", "R2", "S1", "S3", "S2")
+_UP_ROLES = ("R1", "R3", "S1", "S3")
+_PLAN_LOCK = Lock()
 
 
-def _oqh_io(formats):
-    """(rotated x, rotated h) flags: oQh routed experts read both in their basis."""
-    return formats[0][0] == "oqh", formats[2][0] == "oqh"
+@dataclass(frozen=True)
+class _Plan:
+    single: tuple
+    routed: tuple
+    rows: tuple
+    rows_unrolled: tuple
+    tiles: tuple
+    shared_vpt: int
+    rotate_x: bool
+    rotate_h: bool
+
+
+@cache
+def _kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
+    matrices = Matrices(unrolled=unrolled)
+    routed_up = kind in ("up", "up_r_nb")
+    shared_up = kind.startswith("up_s_nb")
+    batched = "nb" in kind
+    tile = kind.endswith("mma")
+    if routed_up:
+        inputs = ["scores", "bias", "route_scale", "limit", "xq"]
+        outputs = ["hq", "out_idx", "out_w"]
+    elif shared_up:
+        inputs, outputs = ["limit", "xq"], ["hqs"]
+    elif kind.startswith("down_s"):
+        inputs, outputs = ["hqs"], ["out"]
+    else:
+        inputs, outputs = ["hq", "idx"], ["partial" if batched else "out"]
+    source = {
+        "up": _UP,
+        "down": _DOWN,
+        "up_r_nb": _UP_ROUTED_NB,
+        "up_s_nb": _UP_NB_PAIR if unrolled else _UP_NB,
+        "up_s_nb_mma": _UP_NB_MMA,
+        "down_r_nb": _DOWN_R_NB,
+        "down_s_nb": _DOWN_S_NB,
+        "down_s_nb_mma": _DOWN_S_NB_MMA,
+    }[kind]
+    for role, face in bindings:
+        shared = batched and role.startswith("S") and not tile
+        pair = kind == "up_s_nb" and unrolled and role.startswith("S")
+        inputs.extend(matrices.add(role, face, shared=shared, pair=pair))
+        if shared:
+            source = source.replace(role + "_VPT", str(face.vpt))
+    if rotate_x and routed_up:
+        inputs.append("xr")
+    if rotate_h:
+        if routed_up:
+            outputs.append("hb")
+        elif kind in ("down", "down_r_nb"):
+            inputs.append("hr")
+    source = (
+        source.replace("R1_X", "xr" if rotate_x else "xq")
+        .replace("R2_H", "hr" if rotate_h else "hq")
+        .replace("#if ROTATED_H", f"#if {int(rotate_h)}")
+    )
+    header = matrices.header
+    if routed_up or shared_up:
+        header += _ACT_HEADER
+    if routed_up:
+        header += _TOPK_HEADER
+    if routed_up or kind in ("down", "down_r_nb"):
+        header += _ROWS_HEADER
+    if tile:
+        header += _TILE_HEADER
+    return mx.fast.metal_kernel(
+        name=f"v41_faces_moe_{kind}{'_u' if unrolled else ''}",
+        input_names=inputs,
+        output_names=outputs,
+        source="using T = bfloat16_t;\n" + matrices.declarations + source,
+        header=header,
+    )
+
+
+def _make_plan(moe, dim, inter):
+    dots, tiles = {}, {}
+    rotations = []
+    for role in _ROLES:
+        expert = moe.experts if role.startswith("R") else moe.shared_experts
+        proj = getattr(expert, "w" + role[1], None)
+        k, n = (inter, dim) if role.endswith("2") else (dim, inter)
+        rotated = isinstance(proj, OqhSwitchLinear)
+        rotations.append(rotated)
+        if isinstance(proj, (V41FormatLinear, V41FormatSwitchLinear)):
+            if (
+                not proj.quantize_input
+                or "bias" in proj
+                or formats.input_transform(proj)
+            ):
+                return None
+            reader = proj
+        elif isinstance(proj, QuantizedProjection) or rotated:
+            desc = weight_format(proj)
+            if desc is None:
+                return None
+            reader = nn.Module()
+            dict.update(reader, proj)
+            reader.fmt = formats.get(desc[0])
+            reader.bits, reader.group_size = desc[1:]
+        else:
+            return None
+        dot = formats.dot(reader, k, n)
+        if dot is None or (role.startswith("S") and not dot.vpt):
+            return None
+        faces = [(dots, dot)]
+        if role.startswith("S"):
+            tile = formats.tile(reader, k, n)
+            if tile is not None:
+                faces.append((tiles, tile))
+        for dest, face in faces:
+            if not face.exact_for(mx.bfloat16):
+                if not isinstance(proj, QuantizedProjection) or face.dtypes != (
+                    mx.float16,
+                ):
+                    return None
+                face = replace(face, type=face.type.replace("<T>", "<half>"))
+            names = (formats.tensor_names(proj)[0], *face.tensors)
+            dest[role] = (face, tuple(proj[name] for name in names))
+
+    rotate_x, rotate_h = rotations[0], rotations[2]
+    if rotate_x != rotations[1] or any(rotations[3:]):
+        return None
+
+    def bind(kind, roles, unrolled=False):
+        bindings, inputs = [], []
+        for role in roles:
+            selected = tiles if kind.endswith("mma") and role.startswith("S") else dots
+            face, tensors = selected[role]
+            bindings.append((role, face))
+            inputs.extend(tensors)
+        return _kernel(kind, tuple(bindings), rotate_x, rotate_h, unrolled), tuple(
+            inputs
+        )
+
+    return _Plan(
+        (bind("up", _UP_ROLES), bind("down", ("R2", "S2"))),
+        (bind("up_r_nb", ("R1", "R3")), bind("down_r_nb", ("R2",))),
+        (bind("up_s_nb", ("S1", "S3")), bind("down_s_nb", ("S2",))),
+        (
+            bind("up_s_nb", ("S1", "S3"), unrolled=True),
+            bind("down_s_nb", ("S2",), unrolled=True),
+        ),
+        (
+            (bind("up_s_nb_mma", ("S1", "S3")), bind("down_s_nb_mma", ("S2",)))
+            if len(tiles) == 3
+            else ()
+        ),
+        max(dots[role][0].vpt for role in ("S1", "S3", "S2")),
+        rotate_x,
+        rotate_h,
+    )
+
+
+def _plan(moe, config):
+    dim, inter = config.dim, config.moe_inter_dim
+    with _PLAN_LOCK:
+        return cached_per_module(
+            moe,
+            "_omlx_v41_moe_plan",
+            lambda m: _make_plan(m, dim, inter),
+            flags=(dim, inter),
+            depth=2,
+        )
 
 
 @cache
 def _gate_kernel():
-    return mx.fast.metal_kernel(name="v41_decode_moe_gate", input_names=["x", "w", "temp"],
-                                output_names=["scores", "xq"], source=_GATE, header=_HEADER)
+    return mx.fast.metal_kernel(
+        name="v41_decode_moe_gate",
+        input_names=["x", "w", "temp"],
+        output_names=["scores", "xq"],
+        source=_GATE,
+        header=_ACT_HEADER,
+    )
 
 
 def _gate(moe, x, config):
@@ -1079,70 +1296,99 @@ def _gate(moe, x, config):
     n_tg = (ne + rows - 1) // rows
     return _gate_kernel()(
         inputs=[x, moe.gate.weight, _const((getattr(config, "gate_temp", 1.0),))],
-        template=[("NE", ne), ("DIM", dim), ("TPG", tpg), ("KS", ks), ("NGROUPS_STRIDE", n_tg * (tpg // 32)),
-                  ("NB", nb)],
-        grid=(n_tg * tpg, 1, 1), threadgroup=(tpg, 1, 1),
-        output_shapes=[(nb * ne,), (nb * dim,)], output_dtypes=[mx.float32, mx.float32])
-
-
-@cache
-def _kernels_nb(mma, formats):
-    header = format_macros(zip(_ROLES, formats)) + _HEADER
-    tag = format_tag(formats)
-    rot_x, rot_h = _oqh_io(formats)
-    up_inputs = ["scores", "bias", "route_scale", "limit", "xq", "w1", "s1p", "b1p", "w3", "s3p", "b3p",
-                 "sw1", "ss1", "sb1", "sw3", "ss3", "sb3"] + ["xr"] * rot_x
-    up_outputs = ["hq", "hqs", "out_idx", "out_w"] + ["hb"] * rot_h
-    up = mx.fast.metal_kernel(
-        name=f"v41_decode_moe_up_nb_{tag}", input_names=up_inputs,
-        output_names=up_outputs, source=_UP_NB, header=header)
-    down_r = mx.fast.metal_kernel(name=f"v41_decode_moe_down_routed_nb_{tag}",
-                                  input_names=["hq", "idx", "w2", "s2p", "b2p"] + ["hr"] * rot_h,
-                                  output_names=["partial"], source=_DOWN_R_NB, header=header)
-    down_s = mx.fast.metal_kernel(name=f"v41_decode_moe_down_shared_nb_{tag}",
-                                  input_names=["hqs", "partial", "sw2", "ss2", "sb2"],
-                                  output_names=["out"], source=_DOWN_S_NB, header=header)
-    if mma:
-        up = mx.fast.metal_kernel(
-            name=f"v41_decode_moe_up_nb_mma_{tag}", input_names=up_inputs,
-            output_names=up_outputs, source=_UP_NB_MMA, header=header)
-        down_s = mx.fast.metal_kernel(name=f"v41_decode_moe_down_shared_nb_mma_{tag}",
-                                      input_names=["hqs", "partial", "sw2", "ss2", "sb2"],
-                                      output_names=["out"], source=_DOWN_S_NB_MMA, header=header)
-    return up, down_r, down_s
+        template=[
+            ("NE", ne),
+            ("DIM", dim),
+            ("TPG", tpg),
+            ("KS", ks),
+            ("NGROUPS_STRIDE", n_tg * (tpg // 32)),
+            ("NB", nb),
+        ],
+        grid=(n_tg * tpg, 1, 1),
+        threadgroup=(tpg, 1, 1),
+        output_shapes=[(nb * ne,), (nb * dim,)],
+        output_dtypes=[mx.float32, mx.bfloat16],
+    )
 
 
 def fused_decode_moe_nb(moe, x, config, mma=None):
     """NB tokens at once. x: [NB, dim] bf16 (ffn_norm outputs). Returns [NB, dim] bf16; each
     token's result equals fused_decode_moe on that token alone, bit for bit without matrix
     tiles (mma=False) and within fp32 summation rounding with them (default: use_mma(NB)).
-    Matrix tiles (MXFP8 or affine shared experts) give a token the same result for any NB."""
+    The shared expert uses its tile faces when all three projections provide them.
+    """
     nb = x.shape[0]
-    formats = _formats(moe)
-    mma = (use_mma(nb) if mma is None else mma) and all(f[0] in ("mxfp8", "affine") for f in formats[3:])
-    up_k, down_r, down_s = _kernels_nb(mma, formats)
-    dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
+    plan = _plan(moe, config)
+    mma = use_mma(nb) if mma is None else mma
+    (up_r, up_inputs), (down_r, routed_inputs) = plan.routed
+    (up_s, shared_up), (down_s, shared_inputs) = (
+        plan.tiles
+        if mma and plan.tiles
+        else (
+            plan.rows_unrolled
+            if unrolled_tile_ok(plan.shared_vpt, 4, nb)
+            else plan.rows
+        )
+    )
+    dim, inter, ne, topk = (
+        config.dim,
+        config.moe_inter_dim,
+        config.n_routed_experts,
+        config.n_activated_experts,
+    )
     scores, xq = _gate(moe, x, config)
-    e, s = moe.experts, moe.shared_experts
-    rot_x, rot_h = _oqh_io(formats)
-    hq, hqs, idx, w, *hb = up_k(
-        inputs=[scores, moe.gate.bias, _const((config.route_scale,)), _const((config.swiglu_limit,)), xq,
-                *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)] + ([e.w1.rotate(x)] if rot_x else []),
-        template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
-        grid=((nb * topk + 1) * 256, inter // 32, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(nb * topk * inter,), (nb * inter,), (nb * topk,), (nb * topk,)]
+    e = moe.experts
+    rot_x, rot_h = plan.rotate_x, plan.rotate_h
+    limit = _const((config.swiglu_limit,))
+    hq, idx, w, *hb = up_r(
+        inputs=[
+            scores,
+            moe.gate.bias,
+            _const((config.route_scale,)),
+            limit,
+            xq,
+            *up_inputs,
+        ]
+        + ([e.w1.rotate(x)] if rot_x else []),
+        template=[
+            ("NE", ne),
+            ("TOPK", topk),
+            ("DIM", dim),
+            ("INTER", inter),
+            ("NB", nb),
+        ],
+        grid=(inter // 32 * 256, nb * topk, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(nb * topk * inter,), (nb * topk,), (nb * topk,)]
         + [(nb * topk * inter,)] * rot_h,
-        output_dtypes=[mx.float32, mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
-    partial = down_r(
-        inputs=[hq, idx, *_parts(e.w2)] + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
-        template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
-        grid=(nb * topk * 32, dim // 4, 1), threadgroup=(topk * 32, 1, 1),
-        output_shapes=[(nb * dim,)], output_dtypes=[mx.float32])[0]
-    out = down_s(
-        inputs=[hqs, partial, *_parts(s.w2)],
+        output_dtypes=[mx.bfloat16, mx.int32, mx.float32] + [mx.bfloat16] * rot_h,
+    )
+    hqs = up_s(
+        inputs=[limit, xq, *shared_up],
         template=[("DIM", dim), ("INTER", inter), ("NB", nb)],
-        grid=(dim // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
-        output_shapes=[(nb * dim,)], output_dtypes=[mx.bfloat16])[0]
+        grid=(inter // 32 * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(nb * inter,)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    partial = down_r(
+        inputs=[hq, idx, *routed_inputs]
+        + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
+        template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
+        grid=(nb * topk * 32, dim // 4, 1),
+        threadgroup=(topk * 32, 1, 1),
+        output_shapes=[(nb * dim,)],
+        output_dtypes=[mx.float32],
+    )[0]
+    shared = down_s(
+        inputs=[hqs, *shared_inputs],
+        template=[("DIM", dim), ("INTER", inter), ("NB", nb)],
+        grid=(dim // 8 * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(nb * dim,)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    out = (shared + partial).astype(mx.bfloat16)
     return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
 
 
@@ -1154,62 +1400,55 @@ def _const(values):
     return a
 
 
-@cache
-def _kernels(formats):
-    header = format_macros(zip(_ROLES, formats)) + _HEADER
-    tag = format_tag(formats)
-    rot_x, rot_h = _oqh_io(formats)
-    up = mx.fast.metal_kernel(
-        name=f"v41_decode_moe_up_{tag}",
-        input_names=["scores", "bias", "route_scale", "limit", "xq", "w1", "s1p", "b1p", "w3", "s3p", "b3p",
-                     "sw1", "ss1", "sb1", "sw3", "ss3", "sb3"] + ["xr"] * rot_x,
-        output_names=["hq", "out_idx", "out_w"] + ["hb"] * rot_h, source=_UP, header=header)
-    down = mx.fast.metal_kernel(
-        name=f"v41_decode_moe_down_{tag}",
-        input_names=["hq", "idx", "w2", "s2p", "b2p", "sw2", "ss2", "sb2"] + ["hr"] * rot_h,
-        output_names=["out"], source=_DOWN, header=header)
-    return up, down
-
-
 def supported(moe, x, config):
-    # Offloaded experts (OffloadedExpert) hold resident slots, not w1 / w2 / w3.
-    formats = _formats(moe)
     return (
         x.size == config.dim
         and x.dtype == mx.bfloat16
         and getattr(config, "score_func", "sqrtsoftplus") == "sqrtsoftplus"
-        and all(f is not None for f in formats)
-        and formats[3] != MXFP4 and formats[4] != MXFP4 and formats[5] != MXFP4
-        # w1 and w3 read one input; shared experts are never oQh.
-        and (formats[0][0] == "oqh") == (formats[1][0] == "oqh")
-        and all(f[0] != "oqh" for f in formats[3:])
         and config.n_activated_experts <= 31
         and config.dim % 256 == 0
-        # The shared down projection splits its groups over two simdgroups.
-        and config.moe_inter_dim % (2 * formats[5][2]) == 0
+        and config.moe_inter_dim % 32 == 0
+        and _plan(moe, config) is not None
     )
 
 
 def fused_decode_moe(moe, x, config):
     """x: [1, 1, dim] bf16 (ffn_norm output). Returns ([1, 1, dim] bf16, idx, weights)."""
-    formats = _formats(moe)
-    up_k, down_k = _kernels(formats)
-    dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
+    plan = _plan(moe, config)
+    (up_k, up_inputs), (down_k, down_inputs) = plan.single
+    dim, inter, ne, topk = (
+        config.dim,
+        config.moe_inter_dim,
+        config.n_routed_experts,
+        config.n_activated_experts,
+    )
     scores, xq = _gate(moe, x.reshape(1, -1), config)
-    e, s = moe.experts, moe.shared_experts
-    rot_x, rot_h = _oqh_io(formats)
+    e = moe.experts
+    rot_x, rot_h = plan.rotate_x, plan.rotate_h
     hq, idx, w, *hb = up_k(
-        inputs=[scores, moe.gate.bias, _const((config.route_scale,)),
-                _const((config.swiglu_limit,)), xq,
-                *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)]
+        inputs=[
+            scores,
+            moe.gate.bias,
+            _const((config.route_scale,)),
+            _const((config.swiglu_limit,)),
+            xq,
+            *up_inputs,
+        ]
         + ([e.w1.rotate(x.reshape(1, -1))] if rot_x else []),
         template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter)],
-        grid=(inter // 32 * 256, topk + 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[((topk + 1) * inter,), (topk,), (topk,)] + [(topk * inter,)] * rot_h,
-        output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
+        grid=(inter // 32 * 1024, topk + 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[((topk + 1) * inter,), (topk,), (topk,)]
+        + [(topk * inter,)] * rot_h,
+        output_dtypes=[mx.bfloat16, mx.int32, mx.float32] + [mx.bfloat16] * rot_h,
+    )
     out = down_k(
-        inputs=[hq, idx, *_parts(e.w2), *_parts(s.w2)] + [e.w2.rotate(h.reshape(topk, inter)) for h in hb],
+        inputs=[hq, idx, *down_inputs]
+        + [e.w2.rotate(h.reshape(topk, inter)) for h in hb],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
-        grid=(dim // 4 * (topk + 1) * 32, 1, 1), threadgroup=((topk + 1) * 32, 1, 1),
-        output_shapes=[(dim,)], output_dtypes=[mx.bfloat16])[0]
+        grid=(dim // 2 * (topk + 1) * 32, 1, 1),
+        threadgroup=((topk + 1) * 32, 1, 1),
+        output_shapes=[(dim,)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
     return out.reshape(x.shape), idx, w

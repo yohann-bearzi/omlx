@@ -2,19 +2,27 @@
 """Frozen oracle tests for DeepSeek V4.1 decode kernels (P1.5a).
 
 Asserts byte-for-byte verbatim equality between ``tests/oracles/deepseek_v41_decode.py``
-and the live ``decode_moe``, ``decode_layer``, and ``gemv`` weight-reading Metal sources
-while both exist, and compares live vs frozen outputs bit-for-bit across MXFP8, MXFP4,
-affine (2/3/4/6/8b), and B=1..8 (single-vector, NB rows, and NB MMA paths).
+and the remaining legacy Metal sources. Compares live and frozen outputs across B=1..8
+for the row and MMA kernels, including a pre-rounding float64 reference for reordered
+affine down projections.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Barrier
 from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
+from omlx import formats
+from omlx.formats import QuantFormat, testing
+from omlx.formats.kernels import Matrices
+from omlx.formats.linear import FormatLinear
+from omlx.formats.mxfp import MXFP4, MXFP8
 from omlx.patches.deepseek_v41 import decode_fused as live_fused
 from omlx.patches.deepseek_v41 import decode_layer as live_layer
 from omlx.patches.deepseek_v41 import decode_moe as live_moe
@@ -23,26 +31,15 @@ from omlx.patches.deepseek_v41 import language
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.quantization import (
     QuantizedProjection,
+    V41FormatLinear,
+    V41FormatSwitchLinear,
     quantize_activation,
 )
 from tests.oracles import deepseek_v41_decode as oracle
 
 _GPU = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
-_MOE_SOURCES = (
-    ("MOE_HEADER", "_HEADER"),
-    ("MOE_GATE", "_GATE"),
-    ("MOE_UP", "_UP"),
-    ("MOE_DOWN", "_DOWN"),
-    ("MOE_UP_NB", "_UP_NB"),
-    ("MOE_UP_NB_MMA", "_UP_NB_MMA"),
-    ("MOE_DOWN_R_NB", "_DOWN_R_NB"),
-    ("MOE_DOWN_S_NB", "_DOWN_S_NB"),
-    ("MOE_DOWN_S_NB_MMA", "_DOWN_S_NB_MMA"),
-)
-
 _LAYER_SOURCES = (
-    ("LAYER_HEADER", "_HEADER"),
     ("LAYER_GEMV_FP8", "_GEMV_FP8"),
     ("LAYER_WQB_ROPE", "_WQB_ROPE"),
     ("LAYER_WOA", "_WOA"),
@@ -70,10 +67,12 @@ def _same(a: mx.array, b: mx.array) -> bool:
 
 
 def test_oracle_metal_sources_match_live_verbatim():
-    for oracle_name, live_name in _MOE_SOURCES:
-        assert getattr(oracle, oracle_name) == getattr(
-            live_moe, live_name
-        ), f"decode_moe.{live_name}"
+    table_start = oracle.MOE_HEADER.index("constant float FP4_VALUES[16]")
+    table_end = oracle.MOE_HEADER.index("};\n", table_start) + 3
+    legacy_header = oracle.MOE_HEADER[:table_start] + oracle.MOE_HEADER[table_end:]
+    assert live_moe._GATE == oracle.MOE_GATE
+    assert legacy_header == live_moe._HEADER
+    assert legacy_header + oracle.LAYER_HEADER_EXTRA == live_layer._HEADER
     for oracle_name, live_name in _LAYER_SOURCES:
         assert getattr(oracle, oracle_name) == getattr(
             live_layer, live_name
@@ -126,8 +125,6 @@ def test_oracle_metal_sources_match_live_verbatim():
 
     # Oracle kernel caches are isolated from live module caches.
     assert oracle._gate_kernel is not live_moe._gate_kernel
-    assert oracle._moe_kernels is not live_moe._kernels
-    assert oracle._moe_kernels_nb is not live_moe._kernels_nb
     assert oracle.layer_kernel is not live_layer.kernel
     assert oracle._gemv_kernel is not live_gemv._kernel
 
@@ -217,12 +214,12 @@ def _act_quant_f32(rows: int, k: int, seed: int) -> mx.array:
 
 
 @_GPU
-@pytest.mark.parametrize("inter", [256, 384])
-def test_decode_moe_mxfp_matches_oracle(inter):
-    """MXFP4 routed + MXFP8 shared MoE across B=1..8 (single, NB rows, and NB MMA)."""
+@pytest.mark.parametrize("inter,routed_bits", [(256, 4), (384, 4), (256, 8)])
+def test_decode_moe_mxfp_matches_oracle(inter, routed_bits):
+    """MXFP4 or MXFP8 routed and MXFP8 shared, with single, NB rows, and MMA."""
     moe, cfg = _make_moe(
-        routed_mode="mxfp4",
-        routed_bits=4,
+        routed_mode=f"mxfp{routed_bits}",
+        routed_bits=routed_bits,
         routed_gs=32,
         shared_mode="mxfp8",
         shared_bits=8,
@@ -254,9 +251,83 @@ def test_decode_moe_mxfp_matches_oracle(inter):
                 assert _same(g, r), f"inter={inter} B={b} mma={mma}"
 
 
+def _assert_shared_down_rounding(moe, x, cfg, got, ref, monkeypatch):
+    factory = oracle._moe_kernels_nb
+    captured = {}
+
+    def kernels(mma, formats):
+        up, down_r, down_s = factory(mma, formats)
+
+        def shared(**launch):
+            captured["x"], captured["partial"] = launch["inputs"][:2]
+            return down_s(**launch)
+
+        return up, down_r, shared
+
+    with monkeypatch.context() as patch:
+        patch.setattr(oracle, "_moe_kernels_nb", kernels)
+        oracle.fused_decode_moe_nb(moe, x, cfg, mma=True)
+
+    proj = moe.shared_experts.w2
+    nb, n = x.shape
+    k = cfg.moe_inter_dim
+    face = formats.get("affine").tile(proj, k, n)
+    matrices = Matrices()
+    weight, scale, bias = names = matrices.add("S2", face)
+    header = oracle.format_macros([("S2", ("affine", proj.bits, proj.group_size))])
+    kernel = mx.fast.metal_kernel(
+        name="v41_test_shared_down_fp32",
+        input_names=[*names, "h"],
+        output_names=["old_dot", "new_dot"],
+        header=header + oracle.MOE_HEADER + matrices.header + live_moe._TILE_HEADER,
+        source="using T = bfloat16_t;\n" + matrices.declarations + f"""
+            threadgroup float red[128], tile[64];
+            const uint i = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+            const uint ks = simdgroup_index_in_threadgroup, row = threadgroup_position_in_grid.x * 8;
+            S2_MMA8(K, 2, NB, {weight}, {scale}, {bias}, row, h, K, lane, ks, red, tile);
+            if (i < 8 * NB) old_dot[(i/8)*N + row + i%8] = tile[(i%8)*8 + i/8];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            v41_tile<K, NB>(S2, row, h, lane, ks, red, tile, tile);
+            if (i < 8 * NB) new_dot[(i/8)*N + row + i%8] = tile[(i%8)*8 + i/8];
+        """,
+    )
+    h = captured["x"].reshape(nb, k)
+    old, new = kernel(
+        inputs=[proj[name] for name in (formats.tensor_names(proj)[0], *face.tensors)]
+        + [h.astype(mx.bfloat16)],
+        template=[("K", k), ("N", n), ("NB", nb)],
+        grid=(n // 8 * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(nb, n)] * 2,
+        output_dtypes=[mx.float32] * 2,
+    )
+    w = mx.dequantize(
+        proj.weight,
+        proj.scales.astype(mx.float32),
+        proj.biases.astype(mx.float32),
+        bits=proj.bits,
+        group_size=proj.group_size,
+        dtype=mx.float32,
+    )
+    exact = (
+        np.asarray(h).astype(np.float64) @ np.asarray(w).astype(np.float64).T
+    ).astype(np.float32)
+    denom = np.linalg.norm(exact)
+    assert np.isfinite(np.asarray(new)).all()
+    assert np.linalg.norm(np.asarray(new) - exact) / denom <= (
+        1.05 * np.linalg.norm(np.asarray(old) - exact) / denom + 1e-6
+    )
+    partial = captured["partial"].reshape(nb, n)
+    for dot, out in ((old, ref), (new, got)):
+        assert _same(
+            (partial + dot.astype(mx.bfloat16).astype(mx.float32)).astype(mx.bfloat16),
+            out,
+        )
+
+
 @_GPU
 @pytest.mark.parametrize("bits", [2, 3, 4, 6, 8])
-def test_decode_moe_affine_matches_oracle(bits):
+def test_decode_moe_affine_matches_oracle(bits, monkeypatch):
     """Affine 2/3/4/6/8b routed + shared MoE across B=1..8 (single, NB rows, NB MMA)."""
     moe, cfg = _make_moe(
         routed_mode="affine",
@@ -282,15 +353,253 @@ def test_decode_moe_affine_matches_oracle(bits):
     ):
         assert _same(g, r)
 
-    for b in (1, 2, 4, 6, 8):
+    for b in range(1, 9):
         xb = mx.array(rng.normal(0.0, 0.5, (b, cfg.dim)).astype(np.float32)).astype(
             mx.bfloat16
         )
         for mma in (False, True):
             got = live_moe.fused_decode_moe_nb(moe, xb, cfg, mma=mma)
             ref = oracle.fused_decode_moe_nb(moe, xb, cfg, mma=mma)
-            for g, r in zip(got, ref):
-                assert _same(g, r), f"affine bits={bits} B={b} mma={mma}"
+            for g, r in zip(got[1:], ref[1:]):
+                assert _same(g, r), (bits, b, mma)
+            if mma and not _same(got[0], ref[0]):
+                _assert_shared_down_rounding(moe, xb, cfg, got[0], ref[0], monkeypatch)
+            else:
+                assert _same(got[0], ref[0]), (bits, b, mma)
+
+
+@_GPU
+@pytest.mark.parametrize(
+    "projection,bias", [(FormatLinear, False), (V41FormatLinear, True)]
+)
+def test_decode_moe_declines_different_expert_math(projection, bias):
+    moe, cfg = _make_moe(
+        routed_mode="mxfp4",
+        routed_bits=4,
+        routed_gs=32,
+        shared_mode="mxfp8",
+        shared_bits=8,
+        shared_gs=32,
+    )
+    original = moe.shared_experts.w1
+    with testing.verified("deepseek_v41"):
+        moe.shared_experts.w1 = projection(
+            MXFP8,
+            8,
+            32,
+            cfg.dim,
+            {"weight": original.weight, "scales": original.scales},
+            bias=mx.ones((cfg.moe_inter_dim,), mx.bfloat16) if bias else None,
+        )
+    assert not live_moe.supported(moe, mx.ones((1, 1, cfg.dim), mx.bfloat16), cfg)
+
+
+@_GPU
+def test_decode_moe_mixed_matches_oracle():
+    moe, cfg = _make_moe(
+        routed_mode="affine",
+        routed_bits=3,
+        routed_gs=64,
+        shared_mode="mxfp8",
+        shared_bits=8,
+        shared_gs=32,
+    )
+    for b in range(1, 9):
+        x = _act_quant_f32(b, cfg.dim, 2000 + b).astype(mx.bfloat16)
+        for mma in (False, True):
+            for got, ref in zip(
+                live_moe.fused_decode_moe_nb(moe, x, cfg, mma=mma),
+                oracle.fused_decode_moe_nb(moe, x, cfg, mma=mma),
+            ):
+                assert _same(got, ref), (b, mma)
+        if b == 1:
+            for got, ref in zip(
+                live_moe.fused_decode_moe(moe, x[:, None], cfg),
+                oracle.fused_decode_moe(moe, x[:, None], cfg),
+            ):
+                assert _same(got, ref)
+
+
+@_GPU
+def test_decode_moe_concurrent_first_call_binds_once(monkeypatch):
+    moe, cfg = _make_moe(
+        routed_mode="mxfp4",
+        routed_bits=4,
+        routed_gs=32,
+        shared_mode="mxfp8",
+        shared_bits=8,
+        shared_gs=32,
+    )
+    counts = {"dot": 0, "tile": 0}
+
+    def count(fn):
+        def wrapped(*args):
+            counts[fn.__name__] += 1
+            return fn(*args)
+
+        return wrapped
+
+    for name in counts:
+        monkeypatch.setattr(formats, name, count(getattr(formats, name)))
+    start = Barrier(2)
+    inputs = [_act_quant_f32(b, cfg.dim, 313 + b).astype(mx.bfloat16) for b in (1, 4)]
+    refs = [
+        oracle.fused_decode_moe(moe, inputs[0][:, None], cfg),
+        oracle.fused_decode_moe_nb(moe, inputs[1], cfg, mma=True),
+    ]
+    mx.eval(inputs, refs)
+
+    def run(worker):
+        with mx.stream(mx.new_thread_local_stream(mx.gpu)):
+            start.wait()
+            for _ in range(100):
+                if worker:
+                    got = live_moe.fused_decode_moe_nb(moe, inputs[1], cfg, mma=True)
+                else:
+                    got = live_moe.fused_decode_moe(moe, inputs[0][:, None], cfg)
+                assert all(_same(g, r) for g, r in zip(got, refs[worker]))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run, range(2)))
+    assert counts == {"dot": 6, "tile": 3}
+
+
+class _ToyMoEFormat(QuantFormat):
+    mode = "v41_moe_toy"
+    codes_name = "packed"
+    tensors = ("gain",)
+    contract = 1
+
+    def layout(self, k, n, bits, group_size):
+        layout = MXFP4.layout(k, n, bits, group_size)
+        return {"packed": layout["weight"], "gain": layout["scales"]}
+
+    def decode(self, tensors, bits, group_size):
+        return MXFP4.decode(
+            {"weight": tensors["packed"], "scales": tensors["gain"]}, bits, group_size
+        )
+
+    def dot(self, layer, k, n):
+        stock = QuantizedProjection(layer.packed, layer.gain, 4, "mxfp4")
+        return replace(MXFP4.dot(stock, k, n), tensors=self.tensors)
+
+    def tile(self, layer, k, n):
+        stock = QuantizedProjection(layer.packed, layer.gain, 4, "mxfp4")
+        return replace(MXFP4.tile(stock, k, n), tensors=self.tensors)
+
+
+@_GPU
+@pytest.mark.parametrize("plugin", [False, True], ids=["toy", "oqel"])
+def test_moe_format_projections(plugin):
+    fmt = pytest.importorskip("omlx_oqel.format").FORMAT if plugin else _ToyMoEFormat()
+    cfg = ModelConfig(
+        dim=512,
+        moe_inter_dim=256,
+        n_layers=1,
+        n_routed_experts=8,
+        n_activated_experts=2,
+        swiglu_limit=10.0,
+    )
+    moe = language.MoE(cfg)
+    rng = np.random.default_rng(970)
+    moe.gate.weight = mx.array(rng.normal(0, 0.125, (8, 512))).astype(mx.bfloat16)
+    moe.gate.bias = mx.zeros((8,), mx.float32)
+    with testing.verified("deepseek_v41"):
+        for expert, cls, stack in (
+            (moe.experts, V41FormatSwitchLinear, (8,)),
+            (moe.shared_experts, V41FormatLinear, ()),
+        ):
+            for role, k, n in (("w1", 512, 256), ("w3", 512, 256), ("w2", 256, 512)):
+                bits = 3 if plugin else 4
+                tensors = {}
+                for name, (dims, dtype) in fmt.layout(k, n, bits, 32).items():
+                    shape = (*stack, *dims)
+                    if dtype == mx.uint32:
+                        data = rng.integers(0, 2**32, shape, dtype=np.uint32)
+                    elif name == "gain":
+                        data = rng.integers(119, 123, shape)
+                    else:
+                        data = rng.integers(32, 128, shape)
+                    tensors[name] = mx.array(data).astype(dtype)
+                setattr(expert, role, cls(fmt, bits, 32, k, tensors))
+    x = mx.array(rng.integers(-8, 9, (8, 1, 512))).astype(mx.bfloat16)
+    assert live_moe.supported(moe, x[:1], cfg)
+    for b in (1, 2, 4, 8):
+        ref = moe(x[:b], None).reshape(b, -1)
+        assert mx.isfinite(ref).all().item() and mx.max(mx.abs(ref)).item() > 0
+        for mma in (False, True):
+            got, _, _ = live_moe.fused_decode_moe_nb(moe, x[:b, 0], cfg, mma=mma)
+            assert _same(got, ref), (b, mma)
+        if b == 1:
+            got, _, _ = live_moe.fused_decode_moe(moe, x[:1], cfg)
+            assert _same(got.reshape(1, -1), ref)
+
+
+class _DotOnlyMoEFormat(_ToyMoEFormat):
+    mode = "v41_moe_dot_only"
+
+    def tile(self, layer, k, n):
+        return None
+
+
+@_GPU
+def test_moe_batched_shared_pair_mixed_and_wide_tile():
+    """Verify NB=2 pair/mixed-face shared rows, dot-only NB=8 rolled fallback, and NB=10 CT=2 tile."""
+    # 1. Mixed S1 != S3 at NB=2 (takes the non-pair branch of _UP_NB) and NB=10 (CT=2) for MXFP8.
+    moe, cfg = _make_moe(
+        routed_mode="mxfp4",
+        routed_bits=4,
+        routed_gs=32,
+        shared_mode="mxfp8",
+        shared_bits=8,
+        shared_gs=32,
+        seed=981,
+    )
+    x10 = _act_quant_f32(10, cfg.dim, 982).astype(mx.bfloat16)
+    got10 = live_moe.fused_decode_moe_nb(moe, x10, cfg, mma=True)
+    ref10 = oracle.fused_decode_moe_nb(moe, x10, cfg, mma=True)
+    for g, r in zip(got10, ref10):
+        assert _same(g, r)
+
+    moe.shared_experts.w1 = _quantized_proj(
+        (cfg.moe_inter_dim, cfg.dim), "affine", 4, 64, seed=983
+    )
+    x2 = x10[:2]
+    got2 = live_moe.fused_decode_moe_nb(moe, x2, cfg, mma=False)
+    ref2 = oracle.fused_decode_moe_nb(moe, x2, cfg, mma=False)
+    for g, r in zip(got2, ref2):
+        assert _same(g, r)
+
+    # 2. Dot-only format (no Tile face): NB=2 uses unrolled/pair, NB=8 falls back to rolled rows.
+    fmt = _DotOnlyMoEFormat()
+    dot_moe = language.MoE(cfg)
+    dot_moe.gate.weight = moe.gate.weight
+    dot_moe.gate.bias = moe.gate.bias
+    rng = np.random.default_rng(984)
+    with testing.verified("deepseek_v41"):
+        for expert, cls, stack in (
+            (dot_moe.experts, V41FormatSwitchLinear, (cfg.n_routed_experts,)),
+            (dot_moe.shared_experts, V41FormatLinear, ()),
+        ):
+            for role, k, n in (
+                ("w1", cfg.dim, cfg.moe_inter_dim),
+                ("w3", cfg.dim, cfg.moe_inter_dim),
+                ("w2", cfg.moe_inter_dim, cfg.dim),
+            ):
+                tensors = {
+                    name: mx.array(
+                        rng.integers(0, 2**32, (*stack, *dims), dtype=np.uint32)
+                        if dtype == mx.uint32
+                        else rng.integers(119, 123, (*stack, *dims))
+                    ).astype(dtype)
+                    for name, (dims, dtype) in fmt.layout(k, n, 4, 32).items()
+                }
+                setattr(expert, role, cls(fmt, 4, 32, k, tensors))
+    assert live_moe.supported(dot_moe, x10[:1, None], cfg)
+    for b in (2, 8):
+        ref = dot_moe(x10[:b, None], None).reshape(b, -1)
+        got, _, _ = live_moe.fused_decode_moe_nb(dot_moe, x10[:b], cfg, mma=True)
+        assert _same(got, ref), b
 
 
 @_GPU
@@ -331,7 +640,7 @@ def test_decode_layer_gemv_fp8_affine_matches_oracle(bits):
             assert _same(ga, ra)
             assert (gb is None and rb is None) or _same(gb, rb)
 
-    for batch in (1, 2, 4, 6, 8):
+    for batch in range(1, 9):
         xb = _act_quant_f32(batch, 512, seed=780 + bits * 10 + batch)
         for second in (None, b_proj):
             ga, gb = live_fused.gemv_fp8_nb(xb, a, second)
@@ -369,8 +678,7 @@ def test_decode_layer_wqb_rope_matches_oracle(mode, bits, gs):
             oracle.wqb_rope(att, x1, cos1, sin1, cfg, tiles=tiles),
         )
 
-    batches = range(1, 9) if mode == "mxfp8" else (1, 2, 4, 6, 8)
-    for batch in batches:
+    for batch in range(1, 9):
         xb = _act_quant_f32(batch, cfg.q_lora_rank, seed=870 + bits * 10 + batch)
         cos = mx.array(
             rng.normal(0.0, 1.0, (batch, cfg.rope_head_dim // 2)).astype(np.float32)

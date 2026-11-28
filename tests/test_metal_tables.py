@@ -63,6 +63,7 @@ def _face(kind=Dot, source="", key="legal", type="F", tensors=(), **kw):
         **kw,
     )
 
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -82,9 +83,6 @@ ALLOWED = {
     ("omlx/patches/m5_gather_qmm_a8.py", "kE2M1x2"): (
         "upstream 624cff0, unchanged: the M5 Max A8 gather's FP4 pair table "
         "(UPSTREAM-BUGS E8)"
-    ),
-    ("omlx/patches/deepseek_v41/decode_moe.py", "FP4_VALUES"): (
-        "upstream 624cff0, unchanged, and never read (UPSTREAM-BUGS E8)"
     ),
     ("omlx/custom_kernels/lowbit/csrc/t5_quantized.h", "T5_TO_B4"): (
         "upstream 624cff0, unchanged: lowbit_qmv.metal stages it, which "
@@ -798,9 +796,7 @@ def test_no_kernel_built_over_faces_holds_a_table_written_by_hand(monkeypatch):
         captures.clear()
     poly = _toy("polymorphic", "")
     assert poly.dtypes == ()
-    routed._gate_up_topk_kernel.__wrapped__(
-        poly, None, None, _activation_dtype(poly)
-    )
+    routed._gate_up_topk_kernel.__wrapped__(poly, None, None, _activation_dtype(poly))
     assert captures == [False]
     captures.clear()
     toy = _toy(

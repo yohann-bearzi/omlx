@@ -269,3 +269,66 @@ def test_a_built_in_mxfp4_without_a_dot_face_runs_its_decode():
     np.testing.assert_allclose(
         np.array(layer(x)), np.array(x @ decoded.astype(x.dtype).T), rtol=1e-5
     )
+
+
+@pytest.mark.parametrize("fmt,bits", [(MXFP8, 8), (MXFP4, 4)])
+def test_dot_extreme_scales_mixed_rows_and_short_k(fmt, bits):
+    """Extreme E8M0 scales (0, 250, 255), unaligned rows, r=4 fallback, and K < BLOCK."""
+    # Stacked MXFP4 accepts K % 32 == 0; MXFP8 accepts K % 32 == 0 at 2D too.
+    for k, stacked in ((64, bits == 4), (512, False)):
+        n = 10
+        rng = np.random.default_rng(700 + bits * 10 + k)
+        codes = rng.integers(0, 1 << bits, (n, k), dtype=np.uint8)
+        if bits == 8:
+            codes[(codes & 127) == 127] -= 1
+            word_bytes = codes
+        else:
+            word_bytes = codes[:, ::2] | (codes[:, 1::2] << 4)
+        w = mx.array(word_bytes.view(np.uint32))
+        s_np = np.full((n, k // 32), 120, dtype=np.uint8)
+        # Rows 0..4 (launch 0) and 5..9 (launch 1, row=5 unaligned to 4):
+        # 1,5,9: all tiny (s=0, incl. r=4 boundary); 2: group 0 normal, rest 0;
+        # 7: group 0 tiny, rest normal; 3,8: high finite (s=250, s+offset>=255);
+        # 4: NaN scale (s=255, r=4 fallback).
+        s_np[1, :] = 0
+        s_np[2, 1:] = 0
+        s_np[3, :] = 250
+        s_np[4, :] = 255
+        s_np[5, :] = 0
+        s_np[7, 0] = 0
+        s_np[8, :] = 250
+        s_np[9, :] = 0
+        s = mx.array(s_np)
+        operands = (w[None] if stacked else w, s[None] if stacked else s)
+        dot = fmt.dot(_layer(bits, *operands), k, n)
+        assert dot is not None
+        x_small = mx.full((k,), 2.0**-14, mx.float32)
+        got = testing.dot_rows(dot, operands, x_small, n, packs=(5, 0))
+        ref_codes = mx.dequantize(
+            w,
+            mx.full(s.shape, 127, mx.uint8),
+            bits=bits,
+            group_size=32,
+            mode=fmt.mode,
+            dtype=mx.float32,
+            stream=mx.cpu,
+        )
+        scale_f64 = np.where(
+            s_np == 255, np.nan, np.ldexp(1.0, s_np.astype(np.int32) - 127)
+        )
+        ref_w = np.array(ref_codes, dtype=np.float64) * np.repeat(scale_f64, 32, axis=1)
+        ref = ref_w @ np.array(x_small, dtype=np.float64)
+        got_np = np.array(got)
+        assert np.isnan(got_np[4])
+        finite_rows = (0, 1, 2, 3, 5, 6, 7, 8, 9)
+        for row in finite_rows:
+            np.testing.assert_allclose(
+                got_np[row], np.float32(ref[row]), rtol=1e-4, atol=2.0**-146
+            )
+        # Direct madd (dot_rows) matches decode+apply (shared_rows) bit-for-bit.
+        shared = testing.shared_rows(dot, operands, x_small[None], n, rps=4)[0]
+        for row in finite_rows:
+            assert np.array_equal(
+                np.array(got[row : row + 1].view(mx.uint32)),
+                np.array(shared[row : row + 1].view(mx.uint32)),
+            )

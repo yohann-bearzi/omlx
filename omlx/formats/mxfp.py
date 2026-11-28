@@ -2,7 +2,6 @@
 """DeepSeek V4.1 E4M3 and E2M1 weights with E8M0 per-group scales."""
 
 from functools import cache
-from math import gcd
 
 import mlx.core as mx
 
@@ -38,8 +37,8 @@ constant constexpr int HALF_WORD = 16 / BITS;
 _DOT = """
 // Shift the result back even when it is subnormal. Metal arithmetic would
 // flush that result; the discarded significand bits round to nearest even.
-inline float lower(float v, uint shift) {
-    if (!shift) return v;
+__attribute__((noinline))
+float lower_slow(float v, uint shift) {
     uint raw = as_type<uint>(v), mag = raw & 0x7fffffffu;
     if (mag >= 0x7f800000u) return v;
     int e = int(mag >> 23) - int(shift);
@@ -51,15 +50,31 @@ inline float lower(float v, uint shift) {
     return as_type<float>(sign | rounded);
 }
 
+inline float lower(float v, uint shift) {
+    return __builtin_expect(!shift, 1) ? v : lower_slow(v, shift);
+}
+
 // Eight raw E4M3 halves can sum to fourteen. Reserve four exponent bits
 // in load() so their partial dot stays finite for finite FP32 activations.
 constant constexpr int RESERVE = BITS == 8 ? 4 : 0;
 
 inline float scaled_dot(float v, uint s) {
     constexpr uint offset = SHIFT + RESERVE;
-    if (s + offset < 255u) return v * as_type<float>((s + offset) << 23);
+    if (__builtin_expect(s + offset < 255u, 1))
+        return v * as_type<float>((s + offset) << 23);
     float scale = as_type<float>(s == 255u ? 0x7fc00000u : s << 23);
     return (v * float(1u << offset)) * scale;
+}
+
+__attribute__((noinline))
+uint scan_row_lift(const device uchar* groups, int n_groups, uint limit) {
+    uint peak = groups[0];
+    if (peak >= limit) return 0;
+    for (int g = 1; g < n_groups; ++g) {
+        peak = max(peak, uint(groups[g]));
+        if (peak >= limit) return 0;
+    }
+    return limit - peak;
 }
 
 struct Dot {
@@ -70,19 +85,28 @@ struct Dot {
   template <int K> struct Lanes {
     static constant constexpr int VPT = __VPT__;
     static constant constexpr int BLOCK = 32 * VPT;
-    static_assert(K % 32 == 0 && (BITS == 8 || K % BLOCK == 0));
-    static constant constexpr uint ALIGN = __ALIGN__;
+    static_assert(K % 32 == 0);
     const device uint* w;
     const device uchar* s;
     const device uchar* first;
-    uint shifts[ALIGN];
-    uint available;
+    uint lifts;
     Lanes(Dot m, size_t row, uint lane)
       : w((const device uint*)m.codes + (row * K + lane * VPT) / (32 / BITS)),
         s(m.scales + row * (K / 32) + lane * VPT / 32),
-        first(m.scales + row * (K / 32)), available(ALIGN - uint(row % ALIGN)) {
-      for (uint r = 0; r < ALIGN; ++r) {
-        shifts[r] = row < __ROWS__ && r < available ? row_lift(r) : 0;
+        first(m.scales + row * (K / 32)), lifts(0) {
+      // Probe step 0's scales when K >= BLOCK (uniform across the simdgroup).
+      uint lo = 255u;
+      if constexpr (K >= BLOCK) {
+        for (uint r = 0; r < 4u; ++r)
+          if (row + r < __ROWS__) lo = min(lo, uint(s[r * (K / 32)]));
+        lo = metal::simd_min(lo);
+      } else {
+        for (uint r = 0; r < 4u; ++r)
+          if (row + r < __ROWS__) lo = min(lo, uint(first[r * (K / 32)]));
+      }
+      if (__builtin_expect(lo < LIMIT, 0)) {
+        for (uint r = 0; r < 4u; ++r)
+          if (row + r < __ROWS__) lifts |= row_lift(r) << (8 * r);
       }
     }
     static constant constexpr uint LIMIT =
@@ -90,16 +114,11 @@ struct Dot {
     uint row_lift(int r) const {
       // Scale a tiny row before reduction to keep its lane partials normal.
       // LIMIT leaves enough exponent bits for K maximum-magnitude codes.
-      const device uchar* groups = first + r * (K / 32);
-      uint peak = groups[0];
-      if (peak >= LIMIT) return 0;
-      for (int g = 1; g < K / 32; ++g) {
-        peak = max(peak, uint(groups[g]));
-        if (peak >= LIMIT) return 0;
-      }
-      return LIMIT - peak;
+      return scan_row_lift(first + r * (K / 32), K / 32, LIMIT);
     }
-    uint lift(int r) const { return uint(r) < available ? shifts[r] : row_lift(r); }
+    uint lift(int r) const {
+      return uint(r) < 4u ? ((lifts >> (8 * r)) & 0xffu) : row_lift(r);
+    }
     struct Row { const device uint* w; uint s; };
     Row row(int r) const {
       uint scale = s[r * (K / 32)];
@@ -132,7 +151,19 @@ struct Dot {
       return acc + scaled_dot(v, d.s);
     }
     __OMLX_READ_MADD__ {
-      return apply(acc, decode(r), xt, aux);
+      float v = 0;
+      __LOAD_WORDS__
+      for (int i = 0; i < VPT; i += 2 * HALF_WORD) {
+        uint word = __WORD__;
+        float wv[2 * HALF_WORD];
+        for (int j = 0; j < HALF_WORD; ++j) {
+          float2 p = pair(word >> (BITS * j));
+          wv[j] = p.x;
+          wv[j + HALF_WORD] = p.y;
+        }
+        for (int j = 0; j < 2 * HALF_WORD; ++j) v += xt[i + j] * wv[j];
+      }
+      return acc + scaled_dot(v, r.s);
     }
     float finish(int r, float v) const { return lower(v, lift(r)); }
   };
@@ -140,6 +171,19 @@ struct Dot {
 """
 
 _TILE = """
+__attribute__((noinline))
+float tile_slow(float w, uchar slow) {
+  if (slow == 2) return w * float(1u << SHIFT);
+  uint raw = as_type<uint>(w), mag = raw & 0x7fffffffu;
+  if (mag > 0x7f800000u) return w;
+  // At 2^-110 one ULP is 2^16 times the smallest FP32 subnormal.
+  constexpr float floor = 0x1p-110f;
+  uint normal = mag - (16u << 23);
+  uint sub = as_type<uint>(as_type<float>(mag) + floor) - as_type<uint>(floor);
+  return as_type<float>((raw & 0x80000000u) |
+                        (mag < as_type<uint>(floor) ? sub : normal));
+}
+
 struct Tile {
   static constant constexpr int CONTRACT = 1;
   const device uchar* codes;
@@ -149,7 +193,7 @@ struct Tile {
     static constant constexpr int RUN = 8, GROUP = 32;
     static_assert(K % GROUP == 0);
     using Codes = __CODES__;
-    struct P { float factor; bool low; };
+    struct P { float factor; uchar slow; };
     const device Codes* w;
     const device uchar* s;
     Runs(Tile m, size_t row)
@@ -157,23 +201,18 @@ struct Tile {
         s(m.scales + row * (K / GROUP)) {}
     P params(int g) const {
       uint e = s[g];
-      if (e < 10u) return {as_type<float>((e + 16u) << 23), true};
-      return {as_type<float>(e == 255u ? 0x7fc00000u : e << 23), false};
+      uchar slow = e < 10u ? 1 : (e >= 255u - SHIFT ? 2 : 0);
+      uint bits = e == 255u
+          ? 0x7fc00000u
+          : ((slow == 0 ? e + SHIFT : slow == 1 ? e + SHIFT + 16u : e) << 23);
+      return {as_type<float>(bits), slow};
     }
     Codes fetch(int run) const { return w[run]; }
     __OMLX_READ_WEIGHT__ {
       uint word = __WORD__;
       float v = pair(word >> (BITS * (i % HALF_WORD)))[(i / HALF_WORD) % 2];
-      float w = float(half(v) * half(1u << SHIFT)) * p.factor;
-      if (!p.low) return w;
-      uint raw = as_type<uint>(w), mag = raw & 0x7fffffffu;
-      if (mag > 0x7f800000u) return w;
-      // At 2^-110 one ULP is 2^16 times the smallest FP32 subnormal.
-      constexpr float floor = 0x1p-110f;
-      uint normal = mag - (16u << 23);
-      uint sub = as_type<uint>(as_type<float>(mag) + floor) - as_type<uint>(floor);
-      return as_type<float>((raw & 0x80000000u) |
-                            (mag < as_type<uint>(floor) ? sub : normal));
+      float w = v * p.factor;
+      return __builtin_expect(!p.slow, 1) ? w : tile_slow(w, p.slow);
     }
   };
 };
@@ -181,13 +220,9 @@ struct Tile {
 
 
 @cache
-def _dot(bits, vpt, align, rows):
-    key = f"mxfp{bits}_dot_v{vpt}_a{align}_n{rows}"
-    code = (
-        _DOT.replace("__VPT__", str(vpt))
-        .replace("__ROWS__", str(rows))
-        .replace("__ALIGN__", str(align))
-    )
+def _dot(bits, vpt, rows):
+    key = f"mxfp{bits}_dot_v{vpt}_n{rows}"
+    code = _DOT.replace("__VPT__", str(vpt)).replace("__ROWS__", str(rows))
     two_words = vpt * bits == 64
     code = code.replace(
         "__LOAD_WORDS__",
@@ -250,12 +285,13 @@ class _MxfpFormat(QuantFormat):
         )
 
     def dot(self, layer, k, n):
-        if (self.bits == 4 and k % 256) or not self._valid(layer, k, n):
+        if not self._valid(layer, k, n):
+            return None
+        if self.bits == 4 and k % 256 and layer["weight"].ndim == 2:
             return None
         return _dot(
             self.bits,
             16 if self.bits == 4 and k % 512 == 0 else 8,
-            gcd(n, 4),
             layer["scales"].size // (k // 32),
         )
 
