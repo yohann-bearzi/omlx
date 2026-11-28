@@ -568,7 +568,7 @@ def test_paired_weight_decoders_are_exact():
 def test_batched_moe_matches_single_token_moe(monkeypatch, shared_build, nb, fmt):
     """Without matrix tiles, each token of the batched MoE gets the single-token kernels'
     output, routing indices and weights bit for bit, also when tokens share experts: the
-    routed kernels then dispatch every token of a row block together (see _UP_NB)."""
+    routed kernels dispatch row blocks fastest (see _UP_ROUTED_NB)."""
     from omlx.patches.deepseek_v41 import decode_moe
 
     monkeypatch.setattr(decode_moe, "use_mma", lambda nb: False)
@@ -1066,3 +1066,20 @@ def test_cluster_decode_matches_single_process(tmp_path):
     # Ranks sum their partial outputs, and pipeline stages agree on batched
     # decode even when only one stage's layers support it.
     run_two_ranks(tmp_path, _CLUSTER_DECODE_RANK, Path(__file__).parent)
+
+
+@_NEEDS_OQH
+def test_fp16_oqh_moe():
+    model = build(fmt="oqh")
+    moe = model.layers[0].ffn
+    for role in ("w1", "w2", "w3"):
+        proj = getattr(moe.experts, role)
+        proj.rscale = proj.rscale.astype(mx.float16)
+    c = model._config
+    x = mx.array(np.random.default_rng(41).normal(size=(2, c.dim))).astype(mx.bfloat16)
+    assert decode_fused.DM.supported(moe, x[:1], c)
+    expected = mx.concatenate(
+        [decode_fused.DM.fused_decode_moe(moe, row[None, None], c)[0][0] for row in x]
+    )
+    got = decode_fused.DM.fused_decode_moe_nb(moe, x, c, mma=False)[0]
+    assert mx.array_equal(got, expected).item()

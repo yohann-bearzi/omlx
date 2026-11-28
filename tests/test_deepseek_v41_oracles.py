@@ -756,3 +756,100 @@ def test_gemv_mxfp8_matches_oracle(dtype):
         ref = oracle.mxfp8_gemv_each(x, weight, scales)
         assert got is not None and ref is not None
         assert _same(got, ref), f"mxfp8_gemv_each rows={rows} dtype={dtype}"
+
+
+@_GPU
+def test_single_up_threadgroup_by_generation(monkeypatch):
+    moe, cfg = _make_moe(
+        routed_mode="mxfp4",
+        routed_bits=4,
+        routed_gs=32,
+        shared_mode="mxfp8",
+        shared_bits=8,
+        shared_gs=32,
+    )
+    x = _act_quant_f32(1, cfg.dim, 123).astype(mx.bfloat16)[:, None]
+    plan = live_moe._plan(moe, cfg)
+    (up, tensors), down = plan.single
+    groups = []
+
+    def spy(**kw):
+        groups.append(kw["threadgroup"])
+        return up(**kw)
+
+    bound = replace(plan, single=((spy, tensors), down))
+    monkeypatch.setattr(live_moe, "_plan", lambda *_: bound)
+    expected = oracle.fused_decode_moe(moe, x, cfg)
+    for gen in (14, 15, 17):
+        monkeypatch.setattr(
+            live_moe, "gpu_generation", lambda gen=gen: gen, raising=False
+        )
+        got = live_moe.fused_decode_moe(moe, x, cfg)
+        assert all(_same(a, b) for a, b in zip(got, expected))
+    assert groups == [(256, 1, 1), (1024, 1, 1), (1024, 1, 1)]
+
+
+@_GPU
+def test_decode_moe_odd_group_split():
+    moe, cfg = _make_moe(
+        routed_mode="mxfp4",
+        routed_bits=4,
+        routed_gs=32,
+        shared_mode="mxfp8",
+        shared_bits=8,
+        shared_gs=32,
+        inter=288,
+    )
+    for part, word in ((moe.experts, 0x22222222), (moe.shared_experts, 0x38383838)):
+        for name in ("w1", "w2", "w3"):
+            p = getattr(part, name)
+            p.weight = mx.full(p.weight.shape, word, mx.uint32)
+            p.scales = mx.full(p.scales.shape, 120, mx.uint8)
+    rng = np.random.default_rng(415)
+    x = mx.array(rng.integers(-8, 9, (10, cfg.dim))).astype(mx.bfloat16)
+    assert live_moe.supported(moe, x[:1], cfg)
+    expected = mx.concatenate(
+        [live_moe.fused_decode_moe(moe, v[None, None], cfg)[0][0] for v in x]
+    )
+    assert mx.max(mx.abs(expected)).item() > 0
+    for b in (1, 2, 4, 8, 10):
+        for mma in (False, True):
+            got = live_moe.fused_decode_moe_nb(moe, x[:b], cfg, mma=mma)[0]
+            assert _same(got, expected[:b]), (b, mma)
+
+
+@_GPU
+def test_moe_declines_over_budget_tables():
+    class TableFormat(_DotOnlyMoEFormat):
+        def dot(self, layer, k, n):
+            table = formats.Table(f"t{layer.packed.ndim}", mx.float32, (1.0,) * 600)
+            return replace(super().dot(layer, k, n), tables=(table,))
+
+    moe, cfg = _make_moe(
+        routed_mode="mxfp4",
+        routed_bits=4,
+        routed_gs=32,
+        shared_mode="mxfp4",
+        shared_bits=4,
+        shared_gs=32,
+    )
+    fmt = TableFormat()
+    with testing.verified("deepseek_v41"):
+        for part, cls in (
+            (moe.experts, V41FormatSwitchLinear),
+            (moe.shared_experts, V41FormatLinear),
+        ):
+            p = part.w1
+            part.w1 = cls(fmt, 4, 32, cfg.dim, {"packed": p.weight, "gain": p.scales})
+    assert not live_moe.supported(moe, mx.zeros((1, cfg.dim), mx.bfloat16), cfg)
+
+
+@_GPU
+def test_moe_kernel_name_includes_faces(monkeypatch):
+    p = _quantized_proj((256, 512), "mxfp8", 8, 32, 985)
+    face = MXFP8.dot(p, 512, 256)
+    monkeypatch.setattr(mx.fast, "metal_kernel", lambda **kw: kw["name"])
+    name = live_moe._kernel.__wrapped__(
+        "down", (("R2", face), ("S2", face)), False, False
+    )
+    assert face.key in name

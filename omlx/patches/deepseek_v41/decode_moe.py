@@ -30,7 +30,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ... import formats
-from ...formats.kernels import Matrices, unrolled_tile_ok
+from ...formats.kernels import Matrices, gpu_generation, table_bytes, unrolled_tile_ok
 from ...formats.linear import _FormatLayer
 from ...oqh.modules import OqhSwitchLinear
 from ..module_cache import cached_per_module
@@ -720,20 +720,20 @@ _UP = r"""
             out_idx[j] = chosen[j];
             out_w[j] = scores[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
         }
-    float gate_dot[1], up_dot[1];
-    const uint row0 = threadgroup_position_in_grid.x * 32 + sg;
+    float gate_dot[RPS], up_dot[RPS];
+    const uint row0 = threadgroup_position_in_grid.x * 32 + sg * RPS;
     if (slot < uint(TOPK)) {
         const uint e = uint(chosen[slot]);
         v41_up<DIM>(R1, R3, size_t(e) * INTER + row0, R1_X, lane, gate_dot, up_dot);
     } else {
         v41_up<DIM>(S1, S3, row0, xq, lane, gate_dot, up_dot);
     }
-    if (lane == 0) {
-        float gate = float(bfloat16_t(gate_dot[0])), up = float(bfloat16_t(up_dot[0]));   // bf16 GEMM outputs
+    if (lane < RPS) {
+        float gate = float(bfloat16_t(gate_dot[lane])), up = float(bfloat16_t(up_dot[lane]));   // bf16 GEMM outputs
         if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
         float h = gate / (1.0f + metal::precise::exp(-gate)) * up;               // F.silu(gate) * up
         if (slot < uint(TOPK)) h = rw * h;                                       // weights * x
-        hblock[sg] = float(bfloat16_t(h));                            // x.to(dtype)
+        hblock[sg * RPS + lane] = float(bfloat16_t(h));                            // x.to(dtype)
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {   // act_quant over this 32-row block (the w2 input's quantization group)
@@ -1175,7 +1175,8 @@ def _kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
     if tile:
         header += _TILE_HEADER
     return mx.fast.metal_kernel(
-        name=f"v41_faces_moe_{kind}{'_u' if unrolled else ''}",
+        name=f"v41_faces_moe_{kind}{'_u' if unrolled else ''}_"
+        + "_".join(face.key for _, face in bindings),
         input_names=inputs,
         output_names=outputs,
         source="using T = bfloat16_t;\n" + matrices.declarations + source,
@@ -1220,9 +1221,9 @@ def _make_plan(moe, dim, inter):
                 faces.append((tiles, tile))
         for dest, face in faces:
             if not face.exact_for(mx.bfloat16):
-                if not isinstance(proj, QuantizedProjection) or face.dtypes != (
-                    mx.float16,
-                ):
+                if not (
+                    isinstance(proj, QuantizedProjection) or rotated
+                ) or face.dtypes != (mx.float16,):
                     return None
                 face = replace(face, type=face.type.replace("<T>", "<half>"))
             names = (formats.tensor_names(proj)[0], *face.tensors)
@@ -1230,6 +1231,12 @@ def _make_plan(moe, dim, inter):
 
     rotate_x, rotate_h = rotations[0], rotations[2]
     if rotate_x != rotations[1] or any(rotations[3:]):
+        return None
+
+    def fits(found, roles):
+        return table_bytes(*(found[role][0] for role in roles)) <= formats.TABLE_BYTES
+
+    if not fits(dots, _UP_ROLES) or not fits(dots, ("R2", "S2")):
         return None
 
     def bind(kind, roles, unrolled=False):
@@ -1253,7 +1260,7 @@ def _make_plan(moe, dim, inter):
         ),
         (
             (bind("up_s_nb_mma", ("S1", "S3")), bind("down_s_nb_mma", ("S2",)))
-            if len(tiles) == 3
+            if len(tiles) == 3 and fits(tiles, ("S1", "S3"))
             else ()
         ),
         max(dots[role][0].vpt for role in ("S1", "S3", "S2")),
@@ -1315,7 +1322,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
     """NB tokens at once. x: [NB, dim] bf16 (ffn_norm outputs). Returns [NB, dim] bf16; each
     token's result equals fused_decode_moe on that token alone, bit for bit without matrix
     tiles (mma=False) and within fp32 summation rounding with them (default: use_mma(NB)).
-    The shared expert uses its tile faces when all three projections provide them.
+    Matrix tiles give a token the same result for any NB.
     """
     nb = x.shape[0]
     plan = _plan(moe, config)
@@ -1425,6 +1432,7 @@ def fused_decode_moe(moe, x, config):
     scores, xq = _gate(moe, x.reshape(1, -1), config)
     e = moe.experts
     rot_x, rot_h = plan.rotate_x, plan.rotate_h
+    rps = 1 if gpu_generation() >= 15 else 4
     hq, idx, w, *hb = up_k(
         inputs=[
             scores,
@@ -1435,9 +1443,15 @@ def fused_decode_moe(moe, x, config):
             *up_inputs,
         ]
         + ([e.w1.rotate(x.reshape(1, -1))] if rot_x else []),
-        template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter)],
-        grid=(inter // 32 * 1024, topk + 1, 1),
-        threadgroup=(1024, 1, 1),
+        template=[
+            ("NE", ne),
+            ("TOPK", topk),
+            ("DIM", dim),
+            ("INTER", inter),
+            ("RPS", rps),
+        ],
+        grid=(inter // 32 * (1024 // rps), topk + 1, 1),
+        threadgroup=(1024 // rps, 1, 1),
         output_shapes=[((topk + 1) * inter,), (topk,), (topk,)]
         + [(topk * inter,)] * rot_h,
         output_dtypes=[mx.bfloat16, mx.int32, mx.float32] + [mx.bfloat16] * rot_h,
