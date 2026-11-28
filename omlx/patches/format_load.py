@@ -964,15 +964,16 @@ def _format_markers(value, path=(), in_quant=False):
             if not formats._mlx_runs(child):
                 yield (*path, key), child if child.strip() else "unknown"
         elif isinstance(child, (dict, list)):
-            yield from _format_markers(
-                child,
-                (*path, key),
-                (
-                    (not isinstance(child, dict) or "quant_method" not in child)
-                    if key in _QUANT_KEYS
+            next_in_quant = (
+                (not isinstance(child, dict) or "quant_method" not in child)
+                if key in _QUANT_KEYS
+                else (
+                    True
+                    if path == ("omlx_deepseek_v41",) and key == "quantized_modules"
                     else in_quant
-                ),
+                )
             )
+            yield from _format_markers(child, (*path, key), next_in_quant)
 
 
 def _format_declaration(config) -> tuple[str | None, str | None]:
@@ -990,6 +991,12 @@ def _format_declaration(config) -> tuple[str | None, str | None]:
             and relative[-1] == "mode"
             and len(relative) in (2, 3)
             and isinstance(relative[-2], str)
+        ) or (
+            len(path) == 4
+            and path[0] == "omlx_deepseek_v41"
+            and path[1] == "quantized_modules"
+            and path[3] == "mode"
+            and isinstance(path[2], str)
         ):
             implicit = implicit or mode
         elif misplaced is None:
@@ -1101,6 +1108,13 @@ def _checkpoint_modes(
     return tuple(sorted(found, key=lambda name: (name in formats._BUILTIN_MODES, name)))
 
 
+def _stock_modes(config: dict) -> frozenset[str]:
+    top, _ = _config_family(config)
+    if top == "deepseek_v41" or "omlx_deepseek_v41" in config:
+        return frozenset({"affine", "mxfp8", "mxfp4"})
+    return frozenset({"affine"})
+
+
 def _refuse_family(checkpoint: _Checkpoint, mode: str | None = None) -> None:
     """Two fail-closed positive allowlists, checked once at load before any
     weight is read or layer is built:
@@ -1134,7 +1148,7 @@ def _refuse_family(checkpoint: _Checkpoint, mode: str | None = None) -> None:
         # affine layer construction.
         if stock_allowed:
             checkpoint.verified = True
-            checkpoint.verified_modes = frozenset({"affine"})
+            checkpoint.verified_modes = _stock_modes(config)
         return
     formats.load()
     modes = _checkpoint_modes(config, mode, declared)
@@ -1272,7 +1286,7 @@ def _refuse_family(checkpoint: _Checkpoint, mode: str | None = None) -> None:
                 checkpoint,
             )
     admitted = frozenset(modes) | (
-        frozenset({"affine"}) if stock_allowed else frozenset()
+        _stock_modes(config) if stock_allowed else frozenset()
     )
     checkpoint.verified = True
     checkpoint.verified_modes = checkpoint.verified_modes | admitted

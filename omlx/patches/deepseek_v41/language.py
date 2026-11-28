@@ -48,8 +48,16 @@ from .kernels import (
 )
 from .mtp import DSparkMixin
 from .packed_attention import nax_packed_sparse_attention
-from .quantization import QuantizedProjection, pack_activation, quantize_activation
+from .quantization import (
+    QuantizedProjection,
+    V41FormatLinear,
+    V41FormatSwitchLinear,
+    pack_activation,
+    quantize_activation,
+)
 from .routing import combine_sorted_experts
+
+_QUANTIZED_PROJECTIONS = (QuantizedProjection, V41FormatLinear, V41FormatSwitchLinear)
 
 
 @mx.compile
@@ -367,7 +375,7 @@ class Attention(nn.Module):
         if pair is not None:
             return pair
         if all(
-            isinstance(p, QuantizedProjection) and p.quantize_input
+            isinstance(p, _QUANTIZED_PROJECTIONS) and p.quantize_input
             for p in (self.wq_a, self.wkv)
         ):
             quantized = quantize_activation(x)
@@ -514,7 +522,7 @@ class Expert(nn.Module):
     @property
     def quantizes_input(self):
         return all(
-            isinstance(p, QuantizedProjection) and p.quantize_input
+            isinstance(p, _QUANTIZED_PROJECTIONS) and p.quantize_input
             for p in (self.w1, self.w3)
         )
 
@@ -616,6 +624,17 @@ class Expert(nn.Module):
                 return module(value, indices, sorted_indices, block_plan)
             return module(value, indices, sorted_indices=sorted_indices)
 
+        def project_quantized(module, value):
+            if indices is None:
+                return module.project_quantized(value)
+            if isinstance(module, QuantizedProjection):
+                return module.project_quantized(
+                    value, indices, sorted_indices, block_plan
+                )
+            return module.project_quantized(
+                value, indices, sorted_indices=sorted_indices
+            )
+
         dtype = x.dtype
         pair = None
         if (
@@ -675,8 +694,8 @@ class Expert(nn.Module):
             gate = pair[..., : self.w1.output_dims]
             up = pair[..., self.w1.output_dims :]
         elif (
-            isinstance(self.w1, QuantizedProjection)
-            and isinstance(self.w3, QuantizedProjection)
+            isinstance(self.w1, _QUANTIZED_PROJECTIONS)
+            and isinstance(self.w3, _QUANTIZED_PROJECTIONS)
             and self.w1.quantize_input == self.w3.quantize_input
         ):
             inp = (
@@ -684,13 +703,13 @@ class Expert(nn.Module):
                 if self.w1.quantize_input and not input_quantized
                 else x
             )
-            gate = self.w1.project_quantized(inp, indices, sorted_indices, block_plan)
-            up = self.w3.project_quantized(inp, indices, sorted_indices, block_plan)
+            gate = project_quantized(self.w1, inp)
+            up = project_quantized(self.w3, inp)
         else:
             gate = project(self.w1, x)
             up = project(self.w3, x)
         if (
-            isinstance(self.w2, QuantizedProjection)
+            isinstance(self.w2, _QUANTIZED_PROJECTIONS)
             and self.w2.quantize_input
             and gate.size
             and gate.shape == up.shape
@@ -704,7 +723,7 @@ class Expert(nn.Module):
                 if pair is not None
                 else quantize_swiglu_activation(gate, up, weights, dtype, self._limit)
             )
-            return self.w2.project_quantized(y, indices, sorted_indices, block_plan)
+            return project_quantized(self.w2, y)
         gate, up = gate.astype(mx.float32), up.astype(mx.float32)
         if self._limit:
             gate = mx.minimum(gate, self._limit)

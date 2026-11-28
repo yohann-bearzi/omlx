@@ -13,7 +13,7 @@ import mlx.nn as nn
 
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
-from ...formats.linear import _FormatLayer
+from ...formats.linear import FormatLinear, FormatSwitchLinear, _FormatLayer
 from ..deepseek_v4.switch_layers import _AFFINE_NATIVE_MIN_ROUTES, QuantizedSwitchLinear
 from .a8 import dense_a8
 from .activation import pack_fp8_activation, quantize_fp8_activation
@@ -284,3 +284,59 @@ class QuantizedProjection(QuantizedSwitchLinear):
         return super().__call__(
             x, indices, sorted_indices=sorted_indices, block_plan=block_plan
         )
+
+
+class V41FormatLinear(FormatLinear):
+    """Format-backed dense projection with V4.1 activation quantization."""
+
+    def __init__(
+        self,
+        fmt,
+        bits,
+        group_size,
+        input_dims,
+        tensors,
+        bias=None,
+        *,
+        quantize_input=True,
+        **kwargs,
+    ):
+        super().__init__(fmt, bits, group_size, input_dims, tensors, bias, **kwargs)
+        object.__setattr__(self, "quantize_input", bool(quantize_input))
+
+    def project_quantized(self, x):
+        """Project an input whose activation quantization is already complete."""
+        return FormatLinear.__call__(self, x)
+
+    def __call__(self, x):
+        if self.quantize_input:
+            x = quantize_activation(x)
+        return FormatLinear.__call__(self, x)
+
+
+class V41FormatSwitchLinear(FormatSwitchLinear):
+    """Format-backed switched expert projection with V4.1 activation quantization."""
+
+    def __init__(
+        self,
+        fmt,
+        bits,
+        group_size,
+        input_dims,
+        tensors,
+        bias=None,
+        *,
+        quantize_input=True,
+        **kwargs,
+    ):
+        super().__init__(fmt, bits, group_size, input_dims, tensors, bias, **kwargs)
+        object.__setattr__(self, "quantize_input", bool(quantize_input))
+
+    def project_quantized(self, x, indices, sorted_indices=False):
+        """Project an input whose activation quantization is already complete."""
+        return FormatSwitchLinear.__call__(self, x, indices, sorted_indices)
+
+    def __call__(self, x, indices, sorted_indices=False, block_plan=None):
+        if self.quantize_input:
+            x = quantize_activation(x)
+        return FormatSwitchLinear.__call__(self, x, indices, sorted_indices)
