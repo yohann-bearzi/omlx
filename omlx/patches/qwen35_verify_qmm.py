@@ -79,10 +79,14 @@ import re
 import threading
 from functools import cache, partial, wraps
 
+import mlx.core as mx
 import mlx.nn as nn
 
+from omlx import formats
 from omlx.custom_kernels import nax_skinny_qmm
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.formats import kernels
+from omlx.formats.linear import _KEPT, FormatLinear, _TransformedFormatLinear
 
 from . import m1_verify_mma, m1_verify_qmv
 
@@ -498,7 +502,7 @@ def _operand_bits(pair: str, half: bool) -> str:
     return f"{pair} | 0x43004300u"
 
 
-def _sg8_source(mats: int, half: bool = False) -> str:
+def _sg8_source(mats: int, half: bool = False, *, siblings=()) -> str:
     pair = _operand_bits("R::pair(pack, j)", half)
     decl = "\n".join(
         f"    float2 out{m}[CT];\n"
@@ -547,7 +551,9 @@ def _sg8_source(mats: int, half: bool = False) -> str:
             float2 g2 = float2(T(sum_parts(part, 0, c, lane).x), T(sum_parts(part, 0, c, lane).y));
             float2 u2 = float2(T(sum_parts(part, 1, c, lane).x), T(sum_parts(part, 1, c, lane).y));
             float2 v = g2 / (1.0f + exp(-g2)) * u2;"""
-    return f"""
+    tile = "tile" if siblings else "int(threadgroup_position_in_grid.y)"
+    shared = f"threadgroup float2 part[{mats} * NSG * CT * 32];"
+    body = f"""
     uint tid = thread_position_in_threadgroup.x;
     uint sg = tid / 32;
     uint lane = tid % 32;
@@ -557,7 +563,7 @@ def _sg8_source(mats: int, half: bool = False) -> str:
     constexpr int GROUPS = K / GS;
     constexpr int PER = GROUPS / NSG;
     int g_begin = int(sg) * PER;
-    int nbase = int(threadgroup_position_in_grid.y) * 8 * CT;
+    int nbase = {tile} * 8 * CT;
     bool r0 = int(fn) < M;
     bool r1 = int(fn) + 1 < M;
     static_assert(M >= 1 && M <= 8 && GS >= 32 && GS % 32 == 0 &&
@@ -599,7 +605,7 @@ def _sg8_source(mats: int, half: bool = False) -> str:
 {fold}
         }}
     }}
-    threadgroup float2 part[{mats} * NSG * CT * 32];
+    {"" if siblings else shared}
 {parts}
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto sum_parts = [&](threadgroup float2* p, int m, int c, uint ln) {{
@@ -615,6 +621,26 @@ def _sg8_source(mats: int, half: bool = False) -> str:
         }}
     }}
 """
+
+    if not siblings:
+        return body
+    calls = []
+    start = 0
+    for i, width in enumerate(siblings):
+        end = start + width // 8
+        calls.append(
+            f"if (tile < {end}) project(m{i}, y{i}, "
+            f"metal::integral_constant<int, {width}>{{}}, tile - {start});"
+        )
+        start = end
+    return (
+        f"    {shared}\n"
+        "    auto project = [&](auto m0, device T* y, auto width, int tile) {\n"
+        "        constexpr int N = decltype(width)::value;\n"
+        + body
+        + "    };\n    int tile = int(threadgroup_position_in_grid.y);\n    "
+        + " else ".join(calls)
+    )
 
 
 _XSUM_ACCUM = (
@@ -677,28 +703,38 @@ def sg8_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> b
 @cache
 def _sg8_launch(faces, rows, k, n, group_size, dtype, summed, operand_dtypes=None):
     """Bind the Metal constants and launch dimensions for one input signature."""
-    import mlx.core as mx
-
-    from omlx.formats import kernels
-
-    nsg, ct = _sg8_geometry(k, n)
+    grouped = isinstance(n, tuple)
+    nsg, ct = (_SG8_GROUP_NSG, 1) if grouped else _sg8_geometry(k, n)
     half = dtype == mx.float16
     matrices = {f"m{i}": face for i, face in enumerate(faces)}
     inputs = ("x", *matrices)
-    source = _sg8_source(len(faces), half)
+    if grouped:
+        source = _sg8_source(1, half, siblings=n)
+        widths = n
+        outputs = tuple(f"y{i}" for i in range(len(n)))
+        size = "_".join(str(width) for width in n)
+        dims = f"K = {k:d}, M = {rows:d}"
+    else:
+        source = _sg8_source(len(faces), half)
+        widths = (n,)
+        outputs = ("y",)
+        size = str(n)
+        dims = f"K = {k:d}, N = {n:d}, M = {rows:d}"
     if summed:
         inputs += ("xs",)
         source = _with_group_sums(source)
     constants = (
-        f"    constexpr int K = {k:d}, N = {n:d}, M = {rows:d};\n"
+        f"    constexpr int {dims};\n"
         f"    constexpr int GS = {group_size:d}, NSG = {nsg:d}, CT = {ct:d};\n"
     )
-    name = f"omlx_codes_sg8_k{k:d}_n{n:d}_m{rows:d}_g{group_size:d}"
+    name = f"omlx_codes_sg8_k{k:d}_n{size}_m{rows:d}_g{group_size:d}"
     if summed:
         name += "_xs"
     if half:
         name += "_fp16"
-    kernel = kernels.face_kernel(name, inputs, matrices, ("y",), "", constants + source)
+    kernel = kernels.face_kernel(
+        name, inputs, matrices, outputs, "", constants + source
+    )
     recorded = [False]
 
     def launch(**call):
@@ -714,10 +750,10 @@ def _sg8_launch(faces, rows, k, n, group_size, dtype, summed, operand_dtypes=Non
     return partial(
         launch,
         template=[("T", dtype)],
-        grid=(32 * nsg, n // (8 * ct), 1),
+        grid=(32 * nsg, sum(widths) // (8 * ct), 1),
         threadgroup=(32 * nsg, 1, 1),
-        output_shapes=[(rows, n)],
-        output_dtypes=[dtype],
+        output_shapes=[(rows, width) for width in widths],
+        output_dtypes=[dtype] * len(widths),
     )
 
 
@@ -801,8 +837,93 @@ def _affine_swiglu_sg8_launch(
     return _sg8_launch(faces, rows, k, n, group_size, dtype, summed)
 
 
+@cache
+def _codes_graph(faces, rows, k, widths, group, dtype, summed, operand_dtypes):
+    kernel = _sg8_launch(faces, rows, k, widths, group, dtype, summed, operand_dtypes)
+    return mx.compile(lambda *inputs: tuple(kernel(inputs=inputs)))
+
+
+def _format_sg8_plan(linears, x, *, grouped, summed):
+    first = linears[0]
+    k, dtype = x.shape[-1], x.dtype
+    rows = x.size // k if k else 0
+    group = first.group_size
+    if not (
+        _SG8_MIN_ROWS <= rows <= 8
+        and group in (32, 64, 128)
+        and dtype in (mx.bfloat16, mx.float16)
+        and not isinstance(first, _TransformedFormatLinear)
+    ):
+        return None
+    kept = first.__dict__.get(_KEPT) or first._keep()
+    records = []
+    for layer in linears[1:]:
+        if not isinstance(layer, FormatLinear) or isinstance(
+            layer, _TransformedFormatLinear
+        ):
+            return None
+        records.append(layer.__dict__.get(_KEPT) or layer._keep())
+    summed = summed and group == _SUM_GROUP
+    slot = ("sg8", grouped, summed, rows, k, dtype)
+    signature = (records, tuple(layer.training for layer in linears))
+    cached = kept._slots.get(slot)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    widths = tuple(layer.output_dims for layer in linears)
+    nsg, ct = (_SG8_GROUP_NSG, 1) if grouped else _sg8_geometry(k, widths[0])
+    if k % (group * nsg):
+        return None
+    if grouped and max(widths) < _MIN_MMA_ROUTE_N:
+        return None
+    if not grouped and (widths[0] < _MIN_SG8_ROUTE_N or len(set(widths)) != 1):
+        return None
+    faces = []
+    operands = []
+    for layer, n in zip(linears, widths):
+        if (
+            "bias" in layer
+            or layer.input_dims != k
+            or layer.group_size != group
+            or n % (8 * ct)
+            or _m1_route(rows, k, n, layer.bits, group, dtype)
+        ):
+            return None
+        face = formats.codes(layer, k, n)
+        if face is None or not face.exact_for(dtype):
+            return None
+        faces.append(face)
+        operands.extend(layer[name] for name in (layer.fmt.codes_name, *face.tensors))
+    if kernels.table_bytes(*faces) > formats.TABLE_BYTES:
+        return None
+    types = tuple(a.dtype for a in operands) + ((mx.float32,) if summed else ())
+    graph = _codes_graph(
+        tuple(faces),
+        rows,
+        k,
+        widths if grouped else widths[0],
+        group,
+        dtype,
+        summed,
+        types,
+    )
+    bound = (graph, tuple(operands))
+    kept._slots[slot] = (signature, bound)
+    return bound
+
+
+def _format_sg8_call(x2, linears, sums, *, grouped):
+    summed = sums is not None and linears[0].group_size == _SUM_GROUP
+    plan = _format_sg8_plan(linears, x2, grouped=grouped, summed=summed)
+    if plan is None:
+        raise TypeError("sg8 requires eligible, untransformed Codes projections")
+    kernel, operands = plan
+    return kernel(x2, *operands, sums) if summed else kernel(x2, *operands)
+
+
 def vk_swiglu_sg8(x2, gate, up, sums=None):
     """silu(x gate^T) * (x up^T) over the same codes traversal in one launch."""
+    if isinstance(gate, FormatLinear):
+        return _format_sg8_call(x2, (gate, up), sums, grouped=False)[0]
     if not (
         isinstance(gate, nn.QuantizedLinear) and isinstance(up, nn.QuantizedLinear)
     ):
@@ -898,11 +1019,13 @@ def sg8_swiglu_eligible(gate, up, x) -> bool:
     """Gate and up share geometry and quantization, and rows fit sg8."""
     import mlx.nn as nn
 
+    if not _is_armed() or x.ndim != 3:
+        return False
+    if isinstance(gate, FormatLinear):
+        return _format_sg8_plan((gate, up), x, grouped=False, summed=False) is not None
     if not (
-        _is_armed()
-        and isinstance(gate, nn.QuantizedLinear)
+        isinstance(gate, nn.QuantizedLinear)
         and isinstance(up, nn.QuantizedLinear)
-        and x.ndim == 3
         and getattr(gate, "mode", "affine") == "affine"
         and getattr(up, "mode", "affine") == "affine"
         and "bias" not in gate
@@ -1269,6 +1392,8 @@ def sg8_group_eligible(linears, x) -> bool:
     rows = x.shape[0] * x.shape[1]
     K = x.shape[2]
     first = linears[0]
+    if isinstance(first, FormatLinear):
+        return _format_sg8_plan(linears, x, grouped=True, summed=False) is not None
     if any(
         isinstance(linear, nn.QuantizedLinear)
         and _m1_route(
@@ -1308,6 +1433,8 @@ def vk_group_sg8(x2, linears, sums=None):
     """Every projection of ``x2`` (M, K) in one launch; returns their outputs."""
     import mlx.core as mx
 
+    if linears and isinstance(linears[0], FormatLinear):
+        return _format_sg8_call(x2, linears, sums, grouped=True)
     ns_list = []
     bits_list = []
     args = [x2]
@@ -1423,6 +1550,15 @@ def _patch_verify_swiglu() -> None:
                 x.reshape(batch * length, K), gate, up, group_sums_for(x)
             )
             hidden = hidden.reshape(batch, length, -1)
+            if isinstance(down, FormatLinear) and down.group_size == _SUM_GROUP:
+                plan = _format_sg8_plan((down,), hidden, grouped=False, summed=True)
+                if plan is not None:
+                    sums = group_sums(hidden)
+                    register_group_sums(hidden, sums)
+                    kernel, operands = plan
+                    return kernel(hidden.reshape(batch * length, -1), *operands, sums)[
+                        0
+                    ].reshape(batch, length, down.output_dims)
             if (
                 isinstance(down, nn.QuantizedLinear)
                 and down.group_size == _SUM_GROUP

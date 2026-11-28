@@ -4,14 +4,19 @@
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from threading import Barrier
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
-from omlx.formats import affine, kernels
+from omlx.formats import affine, kernels, testing, transforms
+from omlx.formats.linear import FormatLinear
 from omlx.patches import qwen35_verify_qmm as live
 from tests.oracles import sg8 as oracle
+from tests.test_formats_codes import ByteFormat, _bits_equal, _byte_layer, _layer
+from tests.test_formats_tile_dense import _no_decode
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -261,3 +266,116 @@ def test_verify_swiglu_mixed_format_down_does_not_read_scales(tmp_path):
     with pytest.raises(TypeError):
         live.vk_group_sg8(x2, (gate, down))
     assert live.run_route(down, x2, "sg8") is None
+
+
+def test_sg8_group_codes_mixed_bits_with_n48(monkeypatch):
+    k = 5120
+    with testing.verified("qwen4_exp"):
+        toy, toy_affine = _byte_layer(k, 48, monkeypatch)
+        linears = (
+            _layer(10240, k, 4, 64, mx.bfloat16),
+            _layer(6144, k, 5, 64, mx.bfloat16),
+            _layer(48, k, 5, 64, mx.bfloat16),
+            toy,
+        )
+    x = mx.random.normal((1, 4, k), key=mx.random.key(210)).astype(mx.bfloat16)
+    live.set_verify_qmm_armed(True)
+    try:
+        assert live.sg8_group_eligible(linears, x)
+        x2 = x.reshape(4, k)
+        operands = [(a.weight, a.scales, a.biases) for a in linears[:-1]]
+        for sums in (None, oracle.group_sums(x2) + 1):
+            result = live.vk_group_sg8(x2, linears, sums)
+            assert len(result) == len(linears)
+            for out, layer, op in zip(result, linears, (*operands, toy_affine)):
+                expect = oracle.vk_qmm_sg8(
+                    x2, *op, group_size=64, bits=layer.bits, sums=sums
+                )
+                _bits_equal(out, expect)
+        live.set_verify_qmm_armed(True, row_exact=True)
+        assert not live.sg8_group_eligible(linears, x)
+    finally:
+        live.set_verify_qmm_armed(False)
+
+
+@pytest.mark.parametrize("rows", (4, 6, 8))
+def test_sg8_swiglu_codes_matches_reference_affine_and_toy_codes(monkeypatch, rows):
+    monkeypatch.setattr(FormatLinear, "_decoded", _no_decode)
+    k, n = 5120, 1024
+    with testing.verified("qwen4_exp"):
+        toy, toy_affine = _byte_layer(k, n, monkeypatch)
+        gate = _layer(n, k, 5, 64, mx.bfloat16)
+    x = mx.random.normal((1, rows, k), key=mx.random.key(42)).astype(mx.bfloat16)
+    live.set_verify_qmm_armed(True)
+    try:
+        assert live.sg8_swiglu_eligible(gate, toy, x)
+        x2 = x.reshape(rows, k)
+        fused = live.vk_swiglu_sg8(x2, gate, toy)
+        live.set_verify_qmm_armed(True, row_exact=True)
+        assert not live.sg8_swiglu_eligible(gate, toy, x)
+    finally:
+        live.set_verify_qmm_armed(False)
+    projections = []
+    stock = []
+    for op, bits in (((gate.weight, gate.scales, gate.biases), 5), (toy_affine, 4)):
+        w, s, b = op
+        weight = mx.dequantize(
+            w, s.astype(mx.float32), b.astype(mx.float32), group_size=64, bits=bits
+        )
+        projections.append(x2.astype(mx.float32) @ weight.T)
+        stock.append(
+            mx.quantized_matmul(
+                x2, w, s.astype(x.dtype), b.astype(x.dtype), group_size=64, bits=bits
+            )
+        )
+    ref = nn.silu(projections[0]) * projections[1]
+    base = nn.silu(stock[0]) * stock[1]
+    norm = mx.linalg.norm(ref)
+    measured = (mx.linalg.norm(fused.astype(mx.float32) - ref) / norm).item()
+    baseline = (mx.linalg.norm(base.astype(mx.float32) - ref) / norm).item()
+    assert measured <= 1.05 * baseline + 1e-6
+
+
+def test_sg8_codes_declines_transformed_format_linear(monkeypatch):
+    k, n = 512, 4096
+    with testing.verified("qwen4_exp"):
+        plain, _ = _byte_layer(k, n, monkeypatch)
+        monkeypatch.setattr(
+            ByteFormat,
+            "input_transform",
+            lambda self, layer: transforms.InputTransform(block=64, apply=mx.negative),
+        )
+        rotated, _ = _byte_layer(k, n, monkeypatch)
+    x = mx.ones((1, 4, k), mx.bfloat16)
+    live.set_verify_qmm_armed(True)
+    try:
+        assert live.sg8_swiglu_eligible(plain, plain, x)
+        assert live.sg8_group_eligible((plain, plain), x)
+        assert not live.sg8_swiglu_eligible(plain, rotated, x)
+        assert not live.sg8_group_eligible((rotated, plain), x)
+    finally:
+        live.set_verify_qmm_armed(False)
+
+
+def test_sg8_down_consumes_the_registered_group_sums(monkeypatch):
+    k, n = 512, 1024
+    with testing.verified("qwen4_exp"):
+        gate = _layer(n, k, 4, 64, mx.bfloat16)
+        down = _layer(n, n, 5, 64, mx.bfloat16)
+    x = mx.random.normal((1, 6, k), key=mx.random.key(13)).astype(mx.bfloat16)
+    hidden = live.vk_swiglu_sg8(x.reshape(6, k), gate, gate)
+    sums = oracle.group_sums(hidden) + 1
+    monkeypatch.setattr(live, "group_sums", lambda x: sums)
+    want = oracle.vk_qmm_sg8(
+        hidden, down.weight, down.scales, down.biases, group_size=64, bits=5, sums=sums
+    )
+    model = SimpleNamespace(gate_proj=gate, up_proj=gate, down_proj=down)
+    live._patch_verify_swiglu()
+    verifier = Qwen3_5BatchInvariantForward()
+    live.set_verify_qmm_armed(True)
+    try:
+        got = verifier._feed_forward(model, x)
+        _bits_equal(got.reshape(6, n), want)
+    finally:
+        live.clear_group_sums()
+        live.set_verify_qmm_armed(False)

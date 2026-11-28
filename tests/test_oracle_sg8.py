@@ -19,13 +19,14 @@ from tests.oracles import sg8 as oracle
 _GPU = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
 # Functions and constants still shared with the legacy implementation.
+# vk_group_sg8, like vk_swiglu_sg8, now reads codes faces and builds its
+# kernel under a lock; its outputs are compared bit for bit below.
 _FUNCTIONS = (
     "_operand_bits",
     "_with_group_sums",
     "_sg8_geometry",
     "group_sums",
     "_sg8_group_source",
-    "vk_group_sg8",
 )
 _CONSTANTS = (
     "_XSUM_ACCUM",

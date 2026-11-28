@@ -20,6 +20,7 @@ from omlx.formats import affine, kernels, linear, testing, tile_dense, tuning
 from omlx.formats.linear import FormatLinear
 from omlx.formats.mlx import traversal as mlx_traversal
 from omlx.patches import m5_gather_qmm_nax as nax
+from omlx.patches import qwen35_packed_linear
 from tests.test_formats_tables import tabled_tile
 from tests.test_formats_tile_dense import _no_decode, _one_expert
 from tests.test_formats_tile_prefill import (
@@ -80,7 +81,7 @@ def _dot(array: mx.array) -> str:
     return buf.getvalue()
 
 
-_DENSE_DIGEST = "73 c6661bdc1737938cd0aae10ef194a34bc8d37db090cd526f265ee6bbf5c98e84"
+_DENSE_DIGEST = "73 22fb8b736768ec68cd480bed58cf939fc78ef233de3462b06d4c77d1f892488f"
 
 
 def test_dense_skeleton_source_digest_is_pinned():
@@ -2007,3 +2008,17 @@ def test_m5_default_same_at_511_and_512():
     assert default(8, 321, 2048, 2048) == default(8, 512, 2048, 2048)
     assert default(8, 512, 1280, 2048) == default(8, 512, 2048, 2048)
     assert default(8, 512, 1216, 2048) != default(8, 512, 1280, 2048)
+
+
+@needs_nax
+def test_register_tile_matches_packed_linear_error_on_aligned_verify_rows():
+    k, n = 5120, 1024
+    stock, layer = _layer(n, k, 4, 64)
+    (packed,) = qwen35_packed_linear._pack([stock])
+    plan = tile_dense.build_plan(layer, tensor_units=True, chip="applegpu_g17s_c40")
+    policy = tuning.DenseTilePolicy("nax", 8, 16, 128, 8, 1, sched="register_fp32")
+    x = _x((4, k))
+    out = tile_dense._launch(
+        tile_dense._kernel(plan.face, policy), policy, x, plan.operands
+    )
+    _assert_c2(out, packed(x), x, stock)

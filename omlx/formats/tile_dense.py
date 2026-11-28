@@ -996,7 +996,7 @@ METAL_FUNC vec<T, N> load_activation(const device T* p) {
 // An eight-code run fills one lane of a 16 x BN x 32 cooperative operation.
 // All lanes apply the same K permutation to both operands. Eight SIMD groups
 // cover disjoint K blocks and reduce FP32 fragments before the output cast.
-template <typename T, int K, int BM, int BN, int BK, bool COMPENSATE, typename F>
+template <typename T, int K, int BM, int BN, int BK, bool COMPENSATE, typename W = T, typename F>
 METAL_FUNC void register_tile(
     const F w, const device T* x, device T* y, int rows, int n,
     threadgroup float4* partials, uint3 group, uint sg, uint lane) {
@@ -1007,9 +1007,9 @@ METAL_FUNC void register_tile(
       16, BN, 32, false, true, true,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
   mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-  auto a = op.template get_left_input_cooperative_tensor<T, T, float>();
-  auto b = op.template get_right_input_cooperative_tensor<T, T, float>();
-  auto residual = op.template get_right_input_cooperative_tensor<T, T, float>();
+  auto a = op.template get_left_input_cooperative_tensor<T, W, float>();
+  auto b = op.template get_right_input_cooperative_tensor<T, W, float>();
+  auto residual = op.template get_right_input_cooperative_tensor<T, W, float>();
   auto acc = op.template get_destination_cooperative_tensor<
       metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
   STEEL_PRAGMA_UNROLL
@@ -1051,7 +1051,7 @@ METAL_FUNC void register_tile(
             const short wr = 2 * j + h;
             const short slot = (i / 4 * tiles + j) * 8 + h * 4 + i % 4;
             const float weight = R::weight(params[wr][run * 8 / R::GROUP], codes[wr][run], i);
-            const T high = T(weight);
+            const W high = W(weight);
             b[slot] = high;
             if constexpr (COMPENSATE) residual[slot] = T(weight - float(high));
           }
@@ -1342,12 +1342,16 @@ _NAX_SOURCE = """
     for (int d = 0; d < x_ndim - 1; ++d) {
       rows *= x_shape[d];
     }
-    if constexpr (SCHED == 2) {
+    if constexpr (SCHED == 2 || SCHED == 4) {
       threadgroup float4 partials[8 * BM * (BN / 4)];
       if constexpr (omlx_tile_face<decltype(w), K>::value) {
         // Upstream's unaligned few-row matvec decodes weights in FP32.
         // Retain the rounding residual for that input layout.
-        if (BM == 8 && rows < 8 &&
+        if constexpr (SCHED == 4) {
+          omlx_nax_dense::register_tile<T, K, BM, BN, BK, false, float>(
+              w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
+              simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        } else if (BM == 8 && rows < 8 &&
             (!__builtin_is_aligned(x, 16) || !__builtin_is_aligned(w_weight, 16))) {
           omlx_nax_dense::register_tile<T, K, BM, BN, BK, true>(
               w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
@@ -3195,6 +3199,7 @@ def _nax_spec(policy, k, n, rows, dtype):
         "register": 2,
         "prefetch": 3,
         "packed_prefetch": 3,
+        "register_fp32": 4,
     }[policy.sched]
     if sched == 1 and (not aligned or k % bk or (bn // (16 * wn)) % 2):
         sched = 0
@@ -3204,7 +3209,7 @@ def _nax_spec(policy, k, n, rows, dtype):
         y = (n_rows + x - 1) // x * n_cols
     else:
         x, y = n_cols, n_rows
-    if sched in (2, 3):
+    if sched in (2, 3, 4):
         threads = 32 * wm
         grid, tg = (x * threads, y, split), (threads, 1, 1)
     else:

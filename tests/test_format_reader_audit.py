@@ -1525,6 +1525,10 @@ EXPECTED = {
         "QuantizedLinear",
         "isinstance QuantizedLinear",
     ),
+    ("omlx/patches/qwen35_verify_qmm.py", "_format_sg8_plan"): (
+        "read bits",
+        "read group_size",
+    ),
     ("omlx/patches/qwen35_verify_qmm.py", "_patch_verify_swiglu._feed_forward"): (
         "QuantizedLinear",
         "isinstance QuantizedLinear",

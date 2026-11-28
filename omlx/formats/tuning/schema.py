@@ -117,8 +117,9 @@ class DenseTilePolicy:
     @property
     def skeleton_variant(self) -> str | None:
         """The separately measured emitter used by this policy."""
+        if self.sched == "register_fp32":
+            return "register_fp32" if self.backend == "steel" else None
         if self.sched in (
-            "register_fp32",
             "packed_register_fp32",
             "packed_wide",
             "packed_prefetch",
@@ -197,7 +198,9 @@ class DenseTilePolicy:
                 and _elem_bytes(dtype) == 2
                 and kernels.table_bytes(face) <= _THREADGROUP_BYTES
             )
-        if self.sched in ("register_fp32", "packed_register_fp32"):
+        if self.sched == "packed_register_fp32" or (
+            self.sched == "register_fp32" and self.backend == "steel"
+        ):
             valid_wm = (
                 (1, 2, 4, 8, 16)
                 if self.sched == "packed_register_fp32"
@@ -228,6 +231,7 @@ class DenseTilePolicy:
             "packed_qmv_nax",
             "prefetch",
             "packed_prefetch",
+            "register_fp32",
         ):
             if (
                 self.backend != "nax"
@@ -256,7 +260,12 @@ class DenseTilePolicy:
                     + kernels.table_bytes(face)
                     <= _THREADGROUP_BYTES
                 )
-            if self.sched in ("register", "packed_register"):
+            if self.sched == "register_fp32" and str(dtype).split(".")[-1] not in (
+                "bf16",
+                "bfloat16",
+            ):
+                return False
+            if self.sched in ("register", "packed_register", "register_fp32"):
                 valid_wm = (4, 8) if self.sched == "packed_register" else (8,)
                 return (
                     self.bm in (8, 16)
@@ -380,6 +389,8 @@ class SortedGatherPolicy(DenseTilePolicy):
                 if self.compensated_bf16
                 else "steel_register_fp32"
             )
+        if self.backend == "nax" and self.sched == "register_fp32":
+            return "register_fp32"
         return super().skeleton_variant
 
     def is_legal(self, face, k, n, m, chip, dtype="bf16", *, tail=False) -> bool:
