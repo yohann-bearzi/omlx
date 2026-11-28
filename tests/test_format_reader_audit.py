@@ -1325,16 +1325,18 @@ EXPECTED = {
         "getattr bits",
         "getattr group_size",
     ),
-    ("omlx/patches/qwen35_ane_prefill.py", "_compile_gdn"): ("read scales",),
-    ("omlx/patches/qwen35_ane_prefill.py", "_compile_gdn.dense_logical_slice"): (
-        "read " "scales",
-    ),
     ("omlx/patches/qwen35_ane_prefill.py", "_compile_pair"): (
         "read bits",
         "read group_size",
+    ),
+    ("omlx/patches/qwen35_ane_prefill.py", "_dequantize_stock_cols"): (
+        "QuantizedLinear",
+        "isinstance QuantizedLinear",
         "read scales",
     ),
-    ("omlx/patches/qwen35_ane_prefill.py", "_compile_pair.dense_slice"): (
+    ("omlx/patches/qwen35_ane_prefill.py", "_dequantize_stock_rows"): (
+        "QuantizedLinear",
+        "isinstance QuantizedLinear",
         "read scales",
     ),
     ("omlx/patches/qwen35_ane_prefill.py", "_eligible_affine_linear"): (
@@ -1345,64 +1347,47 @@ EXPECTED = {
         "isinstance " "QuantizedLinear",
     ),
     ("omlx/patches/qwen35_ane_prefill.py", "_eligible_gdn"): (
+        "QuantizedLinear",
         "getattr scales",
+        "isinstance QuantizedLinear",
         "read bits",
     ),
     ("omlx/patches/qwen35_ane_prefill.py", "_eligible_pair"): (
+        "QuantizedLinear",
         "getattr bits",
         "getattr scales",
+        "isinstance QuantizedLinear",
         "read scales",
     ),
     ("omlx/patches/qwen35_ane_prefill.py", "_enable_dual_procedure_banks"): (
         "getattr " "bits",
     ),
-    ("omlx/patches/qwen35_ane_prefill.py", "_gate_up_gpu_suffix"): ("read scales",),
-    ("omlx/patches/qwen35_ane_prefill.py", "_pack_affine_gdn_suffix"): ("read scales",),
     ("omlx/patches/qwen35_ane_prefill.py", "_post_ane_linear"): ("getattr bits",),
-    ("omlx/patches/qwen35_ane_prefill.py", "_prepare_cpu_linear"): (
-        "getattr scales",
-        "read scales",
-    ),
+    ("omlx/patches/qwen35_ane_prefill.py", "_prepare_cpu_linear"): ("getattr scales",),
     ("omlx/patches/qwen35_ane_prefill.py", "_prepare_down_for_bank"): (
         "getattr scales",
-        "read scales",
-    ),
-    ("omlx/patches/qwen35_ane_prefill.py", "_prepare_down_for_bank.dense_rows"): (
-        "read " "scales",
     ),
     ("omlx/patches/qwen35_ane_prefill.py", "_prepare_fused_down_for_bank"): (
-        "getattr " "bits",
-        "getattr " "group_size",
-        "read " "scales",
-    ),
-    ("omlx/patches/qwen35_ane_prefill.py", "_prepare_fused_down_for_bank.dense_rows"): (
-        "read " "scales",
-    ),
-    ("omlx/patches/qwen35_ane_prefill.py", "_prepare_gdn_for_bank"): ("read scales",),
-    (
-        "omlx/patches/qwen35_ane_prefill.py",
-        "_prepare_gdn_for_bank.dense_logical_slice",
-    ): ("read " "scales",),
-    ("omlx/patches/qwen35_ane_prefill.py", "_prepare_gdn_runtime_state"): (
-        "read scales",
+        "getattr bits",
+        "getattr group_size",
     ),
     ("omlx/patches/qwen35_ane_prefill.py", "_prepare_pair_for_bank"): (
         "read bits",
         "read group_size",
-        "read scales",
-    ),
-    ("omlx/patches/qwen35_ane_prefill.py", "_prepare_pair_for_bank.dense_slice"): (
-        "read " "scales",
     ),
     ("omlx/patches/qwen35_ane_prefill.py", "_prepare_pair_runtime_state"): (
         "read bits",
-        "read " "group_size",
+        "read group_size",
+    ),
+    ("omlx/patches/qwen35_ane_prefill.py", "_stock_affine_tensors"): (
+        "QuantizedLinear",
+        "isinstance QuantizedLinear",
         "read scales",
     ),
     ("omlx/patches/qwen35_ane_prefill.py", "_tail_qmm_or_linear"): ("getattr bits",),
     ("omlx/patches/qwen35_ane_prefill.py", "_warm_cpu_sharing_path._warm_input"): (
-        "read " "bits",
-        "read " "scales",
+        "read bits",
+        "read scales",
     ),
     ("omlx/patches/qwen35_ane_prefill.py", "enable_qwen35_ane_prefill"): (
         "getattr " "scales",

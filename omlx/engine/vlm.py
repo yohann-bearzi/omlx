@@ -2503,6 +2503,8 @@ class VLMBatchedEngine(BaseEngine):
                     get_mlx_executor(),
                     _enable_ane_prefill,
                 )
+            except FormatRefusedError:
+                raise
             except Exception:
                 logger.warning("Qwen ANE prefill not enabled", exc_info=True)
 

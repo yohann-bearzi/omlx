@@ -751,6 +751,8 @@ class BatchedEngine(BaseEngine):
                     self._model, "_omlx_ane_gdn_prefill_count", 0
                 ):
                     ane_prefill_sequence_length = requested_ane_sequence_length
+            except FormatRefusedError:
+                raise
             except Exception:
                 logger.warning("Qwen ANE prefill not enabled", exc_info=True)
 

@@ -3516,3 +3516,85 @@ def test_tuner_floor_delegates_to_the_patch_rule():
     assert ane_tuning._min_viable_gdn_fraction(
         patch, gdn, 128
     ) == patch._min_viable_gdn_fraction(gdn, 128)
+
+
+def test_ane_prefill_refuses_plugin_format_linear_and_declines_affine_format_linear(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from omlx import formats
+    from omlx.formats import FormatRefusedError
+    from omlx.formats import testing as fmt_testing
+    from omlx.formats.linear import FormatLinear
+    from omlx.patches import format_load
+
+    class ToyAnePlugin(formats.QuantFormat):
+        mode = "toy_ane_plugin"
+        codes_name = "codes"
+        tensors = ("gain",)
+        bits = (4,)
+        group_sizes = (64,)
+
+        def layout(self, k_dim, n_dim, bits, group_size):
+            return {
+                "codes": ((n_dim, k_dim * bits // 32), mx.uint32),
+                "gain": ((n_dim, k_dim // group_size), None),
+            }
+
+        def decode(self, tensors, bits, group_size):
+            n_dim = int(tensors["codes"].shape[0])
+            k_dim = int(tensors["gain"].shape[1]) * group_size
+            return mx.zeros((n_dim, k_dim), dtype=mx.bfloat16)
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_exp",
+                "omlx_quant_formats": {"affine": {}, ToyAnePlugin.mode: {}},
+            }
+        )
+    )
+    w = mx.zeros((128, 256), dtype=mx.bfloat16)
+    wq, sc, bi = mx.quantize(w, group_size=64, bits=4)
+    mx.eval(wq, sc, bi)
+    with fmt_testing.verified("qwen4_exp"), format_load.loading(tmp_path):
+        plugin_lin = FormatLinear(ToyAnePlugin(), 4, 64, 256, {"codes": wq, "gain": sc})
+        affine_lin = FormatLinear(
+            "affine", 4, 64, 256, {"weight": wq, "scales": sc, "biases": bi}
+        )
+
+    class _PluginMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = plugin_lin
+            self.up_proj = affine_lin
+            self.down_proj = affine_lin
+
+    class _AffineFormatMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = affine_lin
+            self.up_proj = affine_lin
+            self.down_proj = affine_lin
+
+    class _PluginGDN(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.in_proj_qkv = plugin_lin
+            self.in_proj_z = affine_lin
+            self.in_proj_b = affine_lin
+            self.in_proj_a = affine_lin
+
+    monkeypatch.setattr(fast, "ane_available", lambda: True)
+    monkeypatch.setattr(ane_patch, "install_qwen35_ane_prefill_dispatch", lambda: True)
+
+    with pytest.raises(FormatRefusedError, match="toy_ane_plugin"):
+        ane_patch.enable_qwen35_ane_prefill(_PluginMLP())
+
+    with pytest.raises(FormatRefusedError, match="toy_ane_plugin"):
+        ane_patch.enable_qwen35_ane_prefill(_PluginGDN(), gdn=True)
+
+    affine_model = _AffineFormatMLP()
+    assert ane_patch.enable_qwen35_ane_prefill(affine_model) == 0
+    assert getattr(affine_model, "_omlx_ane_prefill_state", None) is None

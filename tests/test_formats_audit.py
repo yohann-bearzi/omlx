@@ -1980,6 +1980,34 @@ def test_zero_false_positives_on_ported_qwen4_exp():
     assert report.suppressed > 0
 
 
+QWEN35_DENSE_AUDIT_FILES = (
+    "omlx/patches/qwen35_packed_linear.py",
+    "omlx/patches/qwen35_verify_qmm.py",
+    "omlx/patches/qwen35_q4_mlp.py",
+    "omlx/patches/qwen35_oq_a8.py",
+    "omlx/patches/qwen35_ane_prefill.py",
+    "omlx/patches/qwen35_gdn_prework.py",
+    "omlx/patches/qwen35_gdn_verify_fused.py",
+    "omlx/patches/mlx_vlm_mtp/qwen35_moe_vlm_model.py",
+    "omlx/patches/mlx_vlm_mtp/qwen35_moe_vlm_runtime.py",
+    "omlx/patches/mlx_vlm_mtp/qwen35_verify_attention.py",
+    "omlx/patches/mlx_vlm_mtp/qwen35_verify_linear.py",
+    "omlx/patches/mlx_vlm_mtp/qwen35_vlm_model.py",
+    "omlx/patches/mlx_vlm_mtp/qwen35_vlm_runtime.py",
+    "omlx/patches/mlx_lm_mtp/qwen35_model.py",
+    "omlx/engine/vlm.py",
+)
+
+
+def test_qwen35_dense_files_have_zero_audit_findings():
+    paths = [REPO_ROOT / rel for rel in QWEN35_DENSE_AUDIT_FILES]
+    report = assert_no_unguarded_readers(paths, check_unused_pragmas=True)
+    assert report.ok
+    assert report.findings == ()
+    assert report.suppressed == 0
+    assert len(report.files_scanned) == len(QWEN35_DENSE_AUDIT_FILES)
+
+
 def test_catches_real_unported_misreaders():
     # Upstream refactors (0.7.4 vs 0.8.4) move the line numbers; these
     # (scope, rule, symbol) triples are identical on both trees.

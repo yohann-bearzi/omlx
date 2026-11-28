@@ -21,6 +21,9 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.activations import swiglu
 
+from omlx.formats import FormatRefusedError
+from omlx.formats.affine import AffineFormat
+from omlx.formats.linear import FormatLinear
 from omlx.patches import qwen35_packed_linear
 from omlx.utils import hardware, proc_memory
 
@@ -188,6 +191,102 @@ class _CombinedGDNState:
     a_outputs: int = 0
     cpu_weight: mx.array | None = None
     cpu_outputs: int = 0
+
+
+def _stock_affine_tensors(linear: Any) -> tuple[mx.array, mx.array, mx.array]:
+    if not isinstance(linear, nn.QuantizedLinear):
+        raise TypeError(
+            f"ANE prefill requires nn.QuantizedLinear, got {type(linear).__name__}"
+        )
+    return linear.weight, linear.scales, linear.biases
+
+
+def _dequantize_stock_rows(
+    linear: Any,
+    start: int,
+    stop: int,
+    *,
+    group_size: int,
+    bits: int,
+    dtype: mx.Dtype,
+) -> mx.array:
+    if not isinstance(linear, nn.QuantizedLinear):
+        raise TypeError(
+            f"ANE prefill requires nn.QuantizedLinear, got {type(linear).__name__}"
+        )
+    return mx.dequantize(
+        linear.weight[start:stop],
+        linear.scales[start:stop],
+        linear.biases[start:stop],
+        group_size=group_size,
+        bits=bits,
+    ).astype(dtype)
+
+
+def _dequantize_stock_cols(
+    linear: Any,
+    w_stop: int,
+    s_stop: int,
+    *,
+    group_size: int,
+    bits: int,
+    dtype: mx.Dtype,
+) -> mx.array:
+    if not isinstance(linear, nn.QuantizedLinear):
+        raise TypeError(
+            f"ANE prefill requires nn.QuantizedLinear, got {type(linear).__name__}"
+        )
+    return mx.dequantize(
+        linear.weight[:, :w_stop],
+        linear.scales[:, :s_stop],
+        linear.biases[:, :s_stop],
+        group_size=group_size,
+        bits=bits,
+    ).astype(dtype)
+
+
+def _state_tensors(
+    state: _CombinedMLPState | _CombinedGDNState | _AneDownState,
+) -> tuple[mx.array, mx.array, mx.array]:
+    if isinstance(state, FormatLinear):
+        raise TypeError(f"expected ANE state, got {type(state).__name__}")
+    return state.weight, state.scales, state.biases
+
+
+def _output_rows(linear: Any) -> int:
+    if isinstance(linear, FormatLinear):
+        return int(linear.output_dims)
+    return int(linear.weight.shape[0])
+
+
+def _refuse_non_affine_format_linears(model: Any, *, gdn: bool) -> None:
+    proj_names = (
+        (
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+            "in_proj_qkv",
+            "in_proj_z",
+            "in_proj_b",
+            "in_proj_a",
+        )
+        if gdn
+        else ("gate_proj", "up_proj", "down_proj")
+    )
+    modules = model.modules() if hasattr(model, "modules") else ()
+    for module in modules:
+        for name in proj_names:
+            linear = getattr(module, name, None)
+            if isinstance(linear, FormatLinear) and not (
+                type(getattr(linear, "fmt", None)) is AffineFormat
+                and getattr(linear, "mode", None) == "affine"
+            ):
+                mode = getattr(linear, "mode", None)
+                raise FormatRefusedError(
+                    f"ANE prefill does not support quant format {mode!r} "
+                    f"on {type(module).__name__}.{name}",
+                    mode=mode,
+                )
 
 
 def _target_verify(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
@@ -389,6 +488,12 @@ def _eligible_pair(mlp: Any) -> bool:
     gate = getattr(mlp, "gate_proj", None)
     up = getattr(mlp, "up_proj", None)
     down = getattr(mlp, "down_proj", None)
+    if not (
+        isinstance(gate, nn.QuantizedLinear)
+        and isinstance(up, nn.QuantizedLinear)
+        and isinstance(down, nn.QuantizedLinear)
+    ):
+        return False
     gate_dtype = getattr(getattr(gate, "scales", None), "dtype", None)
     gate_spec = _affine_spec(gate, gate_dtype, allowed_bits=(4, 5, 6, 8))
     up_spec = _affine_spec(up, gate_dtype, allowed_bits=(4, 5, 6, 8))
@@ -450,23 +555,25 @@ def _prepare_cpu_linear(
     if spec is None:
         return None
     bits, group_size = spec
-    output_dim = int(linear.weight.shape[0])
+    lin_w, lin_s, lin_b = _stock_affine_tensors(linear)
+    output_dim = int(lin_w.shape[0])
     cpu_outputs = (int(output_dim * fraction) // 64) * 64
     gpu_outputs = output_dim - cpu_outputs
     if cpu_outputs <= 0 or gpu_outputs <= 0 or gpu_outputs % 64:
         return None
     weight = mx.contiguous(
-        mx.dequantize(
-            linear.weight[:cpu_outputs],
-            linear.scales[:cpu_outputs],
-            linear.biases[:cpu_outputs],
+        _dequantize_stock_rows(
+            linear,
+            0,
+            cpu_outputs,
             group_size=group_size,
             bits=bits,
-        ).astype(mx.float16)
+            dtype=mx.float16,
+        )
     )
-    gpu_weight = mx.contiguous(linear.weight[cpu_outputs:])
-    gpu_scales = mx.contiguous(linear.scales[cpu_outputs:])
-    gpu_biases = mx.contiguous(linear.biases[cpu_outputs:])
+    gpu_weight = mx.contiguous(lin_w[cpu_outputs:])
+    gpu_scales = mx.contiguous(lin_s[cpu_outputs:])
+    gpu_biases = mx.contiguous(lin_b[cpu_outputs:])
     mx.eval(weight, gpu_weight, gpu_scales, gpu_biases)
     return _CpuLinearState(
         weight=weight,
@@ -495,7 +602,8 @@ def _prepare_down_for_bank(
     if spec is None:
         return None
     bits, group_size = spec
-    output_dim = int(linear.weight.shape[0])
+    lin_w, lin_s, lin_b = _stock_affine_tensors(linear)
+    output_dim = int(lin_w.shape[0])
     ane_outputs = (
         int(output_dim * config.ane_down_fraction) // 128
     ) * 128
@@ -521,13 +629,14 @@ def _prepare_down_for_bank(
 
     def dense_rows(start: int, stop: int) -> mx.array:
         return mx.contiguous(
-            mx.dequantize(
-                linear.weight[start:stop],
-                linear.scales[start:stop],
-                linear.biases[start:stop],
+            _dequantize_stock_rows(
+                linear,
+                start,
+                stop,
                 group_size=group_size,
                 bits=bits,
-            ).astype(mx.float32)
+                dtype=mx.float32,
+            )
         )
 
     dense0 = dense_rows(0, split)
@@ -535,17 +644,18 @@ def _prepare_down_for_bank(
     cpu_weight = None
     if cpu_outputs:
         cpu_weight = mx.contiguous(
-            mx.dequantize(
-                linear.weight[ane_outputs:gpu_start],
-                linear.scales[ane_outputs:gpu_start],
-                linear.biases[ane_outputs:gpu_start],
+            _dequantize_stock_rows(
+                linear,
+                ane_outputs,
+                gpu_start,
                 group_size=group_size,
                 bits=bits,
-            ).astype(mx.float16)
+                dtype=mx.float16,
+            )
         )
-    weight = mx.contiguous(linear.weight[gpu_start:])
-    scales = mx.contiguous(linear.scales[gpu_start:])
-    biases = mx.contiguous(linear.biases[gpu_start:])
+    weight = mx.contiguous(lin_w[gpu_start:])
+    scales = mx.contiguous(lin_s[gpu_start:])
+    biases = mx.contiguous(lin_b[gpu_start:])
     values = [dense0, dense1, weight, scales, biases]
     if cpu_weight is not None:
         values.append(cpu_weight)
@@ -571,21 +681,23 @@ def _gate_up_gpu_suffix(
     gate: Any, up: Any, gpu_start: int, config: _AnePrefillConfig
 ) -> tuple[mx.array, mx.array, mx.array, tuple[mx.array, mx.array, mx.array] | None]:
     """Return the GPU gate/up suffix rows and, for views, the separate up rows."""
+    gate_w, gate_s, gate_b = _stock_affine_tensors(gate)
+    up_w, up_s, up_b = _stock_affine_tensors(up)
     if config.gpu_suffix_views:
         return (
-            gate.weight[gpu_start:],
-            gate.scales[gpu_start:],
-            gate.biases[gpu_start:],
-            (up.weight[gpu_start:], up.scales[gpu_start:], up.biases[gpu_start:]),
+            gate_w[gpu_start:],
+            gate_s[gpu_start:],
+            gate_b[gpu_start:],
+            (up_w[gpu_start:], up_s[gpu_start:], up_b[gpu_start:]),
         )
     weight = mx.contiguous(
-        mx.concatenate((gate.weight[gpu_start:], up.weight[gpu_start:]), axis=0)
+        mx.concatenate((gate_w[gpu_start:], up_w[gpu_start:]), axis=0)
     )
     scales = mx.contiguous(
-        mx.concatenate((gate.scales[gpu_start:], up.scales[gpu_start:]), axis=0)
+        mx.concatenate((gate_s[gpu_start:], up_s[gpu_start:]), axis=0)
     )
     biases = mx.contiguous(
-        mx.concatenate((gate.biases[gpu_start:], up.biases[gpu_start:]), axis=0)
+        mx.concatenate((gate_b[gpu_start:], up_b[gpu_start:]), axis=0)
     )
     return weight, scales, biases, None
 
@@ -607,7 +719,9 @@ def _compile_pair(mlp: Any, config: _AnePrefillConfig) -> _CombinedMLPState | No
         cache = {}
         mlp._omlx_ane_prefill_cache = cache
 
-    output_dim = int(gate.weight.shape[0])
+    gate_w, gate_s, _ = _stock_affine_tensors(gate)
+    _, up_s, _ = _stock_affine_tensors(up)
+    output_dim = int(gate_w.shape[0])
     bits = int(gate.bits)
     group_size = int(gate.group_size)
     dual_ane = bool(
@@ -621,8 +735,8 @@ def _compile_pair(mlp: Any, config: _AnePrefillConfig) -> _CombinedMLPState | No
     ane_outputs = (int(output_dim * config.fraction) // alignment) * alignment
     cpu_enabled = bool(
         config.cpu_fraction > 0
-        and gate.scales.dtype == mx.float16
-        and up.scales.dtype == mx.float16
+        and gate_s.dtype == mx.float16
+        and up_s.dtype == mx.float16
         and fast.has_symbol(_cpu_gate_kernel_symbol(bits, dual=dual_ane))
     )
     cpu_outputs = (
@@ -654,13 +768,14 @@ def _compile_pair(mlp: Any, config: _AnePrefillConfig) -> _CombinedMLPState | No
             return mx.contiguous(
                 mx.concatenate(
                     [
-                        mx.dequantize(
-                            linear.weight[start:end],
-                            linear.scales[start:end],
-                            linear.biases[start:end],
+                        _dequantize_stock_rows(
+                            linear,
+                            start,
+                            end,
                             group_size=group_size,
                             bits=bits,
-                        ).astype(mx.float32)
+                            dtype=mx.float32,
+                        )
                         for linear in (gate, up)
                     ],
                     axis=0,
@@ -679,13 +794,14 @@ def _compile_pair(mlp: Any, config: _AnePrefillConfig) -> _CombinedMLPState | No
             cpu_weight = mx.contiguous(
                 mx.concatenate(
                     [
-                        mx.dequantize(
-                            linear.weight[ane_outputs:gpu_start],
-                            linear.scales[ane_outputs:gpu_start],
-                            linear.biases[ane_outputs:gpu_start],
+                        _dequantize_stock_rows(
+                            linear,
+                            ane_outputs,
+                            gpu_start,
                             group_size=group_size,
                             bits=bits,
-                        ).astype(mx.float16)
+                            dtype=mx.float16,
+                        )
                         for linear in (gate, up)
                     ],
                     axis=0,
@@ -747,7 +863,9 @@ def _prepare_pair_for_bank(
     up = getattr(mlp, "up_proj", None)
     if not _eligible_pair(mlp):
         return None
-    output_dim = int(gate.weight.shape[0])
+    gate_w, gate_s, _ = _stock_affine_tensors(gate)
+    _, up_s, _ = _stock_affine_tensors(up)
+    output_dim = int(gate_w.shape[0])
     bits = int(gate.bits)
     group_size = int(gate.group_size)
     dual_ane = bool(config.dual_ane)
@@ -759,8 +877,8 @@ def _prepare_pair_for_bank(
     ane_outputs = (int(output_dim * config.fraction) // alignment) * alignment
     cpu_enabled = bool(
         config.cpu_fraction > 0
-        and gate.scales.dtype == mx.float16
-        and up.scales.dtype == mx.float16
+        and gate_s.dtype == mx.float16
+        and up_s.dtype == mx.float16
         and fast.has_symbol(_cpu_gate_kernel_symbol(bits, dual=dual_ane))
     )
     cpu_outputs = (
@@ -775,13 +893,14 @@ def _prepare_pair_for_bank(
         return mx.contiguous(
             mx.concatenate(
                 [
-                    mx.dequantize(
-                        linear.weight[start:end],
-                        linear.scales[start:end],
-                        linear.biases[start:end],
+                    _dequantize_stock_rows(
+                        linear,
+                        start,
+                        end,
                         group_size=group_size,
                         bits=bits,
-                    ).astype(mx.float32)
+                        dtype=mx.float32,
+                    )
                     for linear in (gate, up)
                 ],
                 axis=0,
@@ -800,13 +919,14 @@ def _prepare_pair_for_bank(
         cpu_weight = mx.contiguous(
             mx.concatenate(
                 [
-                    mx.dequantize(
-                        linear.weight[ane_outputs:gpu_start],
-                        linear.scales[ane_outputs:gpu_start],
-                        linear.biases[ane_outputs:gpu_start],
+                    _dequantize_stock_rows(
+                        linear,
+                        ane_outputs,
+                        gpu_start,
                         group_size=group_size,
                         bits=bits,
-                    ).astype(mx.float16)
+                        dtype=mx.float16,
+                    )
                     for linear in (gate, up)
                 ],
                 axis=0,
@@ -869,15 +989,17 @@ def _prepare_pair_runtime_state(
     up = getattr(mlp, "up_proj", None)
     if not _eligible_pair(mlp):
         return None
-    output_dim = int(gate.weight.shape[0])
+    gate_w, gate_s, _ = _stock_affine_tensors(gate)
+    _, up_s, _ = _stock_affine_tensors(up)
+    output_dim = int(gate_w.shape[0])
     bits = int(gate.bits)
     group_size = int(gate.group_size)
     alignment = 128 if config.dual_ane else 64
     ane_outputs = (int(output_dim * config.fraction) // alignment) * alignment
     cpu_enabled = bool(
         config.cpu_fraction > 0
-        and gate.scales.dtype == mx.float16
-        and up.scales.dtype == mx.float16
+        and gate_s.dtype == mx.float16
+        and up_s.dtype == mx.float16
         and fast.has_symbol(
             _cpu_gate_kernel_symbol(bits, dual=bool(config.dual_ane))
         )
@@ -895,13 +1017,14 @@ def _prepare_pair_runtime_state(
         cpu_weight = mx.contiguous(
             mx.concatenate(
                 [
-                    mx.dequantize(
-                        linear.weight[ane_outputs:gpu_start],
-                        linear.scales[ane_outputs:gpu_start],
-                        linear.biases[ane_outputs:gpu_start],
+                    _dequantize_stock_rows(
+                        linear,
+                        ane_outputs,
+                        gpu_start,
                         group_size=group_size,
                         bits=bits,
-                    ).astype(mx.float16)
+                        dtype=mx.float16,
+                    )
                     for linear in (gate, up)
                 ],
                 axis=0,
@@ -954,7 +1077,7 @@ def _post_ane_linear(
     down or the small GDN b/a projections would give back part of the offload
     gain. Other quantizations retain the existing exact native route.
     """
-    if cpu_state is not None:
+    if cpu_state is not None and not isinstance(cpu_state, FormatLinear):
         from omlx.custom_kernels.quant_matmul import ane as fast
 
         return fast.cpu_fp16_affine_qmm_t(
@@ -994,10 +1117,11 @@ def _post_ane_down(
             cpu_threads=config.cpu_threads,
             cpu_shared_resource=config.cpu_shared_resource,
         )
+    state_w, state_s, state_b = _state_tensors(state)
     if (
         state.model is None
         or state.model1 is None
-        or state.scales.dtype != x.dtype
+        or state_s.dtype != x.dtype
     ):
         raise RuntimeError("ANE down-projection state is incomplete")
 
@@ -1007,9 +1131,9 @@ def _post_ane_down(
         return fast.ane_dual_cpu_fp16_affine_qmm_t(
             x,
             state.cpu_weight,
-            state.weight,
-            state.scales,
-            state.biases,
+            state_w,
+            state_s,
+            state_b,
             state.model,
             state.model1,
             state.bits,
@@ -1021,9 +1145,9 @@ def _post_ane_down(
         )
     return fast.ane_dual_affine_qmm_t(
         x,
-        state.weight,
-        state.scales,
-        state.biases,
+        state_w,
+        state_s,
+        state_b,
         state.model,
         state.model1,
         state.bits,
@@ -1041,15 +1165,22 @@ def _register_gdn_module(gdn: Any) -> None:
 
 def _eligible_gdn(gdn: Any) -> bool:
     qkv, z, b, a = _gdn_linears(gdn)
+    if not (
+        isinstance(qkv, nn.QuantizedLinear)
+        and isinstance(z, nn.QuantizedLinear)
+        and isinstance(b, nn.QuantizedLinear)
+        and isinstance(a, nn.QuantizedLinear)
+    ):
+        return False
     dtype = getattr(getattr(qkv, "scales", None), "dtype", None)
     specs = [_affine_spec(linear, dtype) for linear in (qkv, z, b, a)]
+    if not all(spec is not None for spec in specs):
+        return False
+    qkv_in = int(qkv.weight.shape[1]) * 32 // int(qkv.bits)
     return bool(
-        all(spec is not None for spec in specs)
-        and all(
-            int(linear.weight.shape[1]) * 32 // int(linear.bits)
-            == int(qkv.weight.shape[1]) * 32 // int(qkv.bits)
-            for linear in (qkv, z, b, a)
-        )
+        int(z.weight.shape[1]) * 32 // int(z.bits) == qkv_in
+        and int(b.weight.shape[1]) * 32 // int(b.bits) == qkv_in
+        and int(a.weight.shape[1]) * 32 // int(a.bits) == qkv_in
         and int(qkv.weight.shape[0]) % 64 == 0
         and int(z.weight.shape[0]) % 64 == 0
     )
@@ -1085,21 +1216,24 @@ def _pack_affine_gdn_suffix(
 ) -> tuple[mx.array, mx.array, mx.array, int, int] | None:
     if qkv_spec[0] != 6:
         return None
-    dtype = qkv.scales.dtype
+    qkv_w, qkv_s, qkv_b = _stock_affine_tensors(qkv)
+    dtype = qkv_s.dtype
     if _affine_spec(b, dtype) != qkv_spec or _affine_spec(a, dtype) != qkv_spec:
         return None
+    b_w, b_s, b_b = _stock_affine_tensors(b)
+    a_w, a_s, a_b = _stock_affine_tensors(a)
 
-    b_outputs = int(b.weight.shape[0])
-    a_outputs = int(a.weight.shape[0])
-    suffix_outputs = int(qkv.weight.shape[0]) - qkv_offset + b_outputs + a_outputs
+    b_outputs = int(b_w.shape[0])
+    a_outputs = int(a_w.shape[0])
+    suffix_outputs = int(qkv_w.shape[0]) - qkv_offset + b_outputs + a_outputs
     padding = (-suffix_outputs) % 128
-    weights = [qkv.weight[qkv_offset:], b.weight, a.weight]
-    scales = [qkv.scales[qkv_offset:], b.scales, a.scales]
-    biases = [qkv.biases[qkv_offset:], b.biases, a.biases]
+    weights = [qkv_w[qkv_offset:], b_w, a_w]
+    scales = [qkv_s[qkv_offset:], b_s, a_s]
+    biases = [qkv_b[qkv_offset:], b_b, a_b]
     if padding:
-        weights.append(mx.zeros((padding, qkv.weight.shape[1]), dtype=mx.uint32))
-        scales.append(mx.zeros((padding, qkv.scales.shape[1]), dtype=dtype))
-        biases.append(mx.zeros((padding, qkv.biases.shape[1]), dtype=dtype))
+        weights.append(mx.zeros((padding, qkv_w.shape[1]), dtype=mx.uint32))
+        scales.append(mx.zeros((padding, qkv_s.shape[1]), dtype=dtype))
+        biases.append(mx.zeros((padding, qkv_b.shape[1]), dtype=dtype))
     return (
         mx.contiguous(mx.concatenate(weights, axis=0)),
         mx.contiguous(mx.concatenate(scales, axis=0)),
@@ -1124,11 +1258,13 @@ def _compile_gdn(gdn: Any, config: _AneGDNConfig) -> _CombinedGDNState | None:
     # gate boundary. Recurrent q/k/v channels remain on the source-precision
     # GPU path (or the explicitly configured FP16 CPU path).
     logical = (z, qkv)
-    z_outputs = int(z.weight.shape[0])
-    qkv_outputs = int(qkv.weight.shape[0])
+    z_w, _, _ = _stock_affine_tensors(z)
+    qkv_w, qkv_s, qkv_b = _stock_affine_tensors(qkv)
+    z_outputs = int(z_w.shape[0])
+    qkv_outputs = int(qkv_w.shape[0])
     total_outputs = z_outputs + qkv_outputs
-    qkv_spec = _affine_spec(qkv, qkv.scales.dtype)
-    z_spec = _affine_spec(z, qkv.scales.dtype)
+    qkv_spec = _affine_spec(qkv, qkv_s.dtype)
+    z_spec = _affine_spec(z, qkv_s.dtype)
     if qkv_spec is None or z_spec is None:
         return None
     qkv_bits, qkv_group_size = qkv_spec
@@ -1142,7 +1278,7 @@ def _compile_gdn(gdn: Any, config: _AneGDNConfig) -> _CombinedGDNState | None:
     )
     cpu_enabled = bool(
         config.cpu_fraction > 0
-        and qkv.scales.dtype == mx.float16
+        and qkv_s.dtype == mx.float16
         and fast.has_symbol(_cpu_gdn_kernel_symbol(dual=dual_ane))
     )
     cpu_outputs = (
@@ -1166,9 +1302,9 @@ def _compile_gdn(gdn: Any, config: _AneGDNConfig) -> _CombinedGDNState | None:
         if gpu_outputs <= 0 or gpu_outputs % 64:
             return None
         gpu_offset = qkv_offset + cpu_outputs
-        weight = mx.contiguous(qkv.weight[gpu_offset:])
-        scales = mx.contiguous(qkv.scales[gpu_offset:])
-        biases = mx.contiguous(qkv.biases[gpu_offset:])
+        weight = mx.contiguous(qkv_w[gpu_offset:])
+        scales = mx.contiguous(qkv_s[gpu_offset:])
+        biases = mx.contiguous(qkv_b[gpu_offset:])
     else:
         weight, scales, biases, b_outputs, a_outputs = packed_suffix
     key = (
@@ -1196,22 +1332,24 @@ def _compile_gdn(gdn: Any, config: _AneGDNConfig) -> _CombinedGDNState | None:
             parts: list[mx.array] = []
             offset = 0
             for linear in logical:
-                outputs = int(linear.weight.shape[0])
+                lin_w, _, _ = _stock_affine_tensors(linear)
+                outputs = int(lin_w.shape[0])
                 lo = max(start - offset, 0)
                 hi = min(end - offset, outputs)
                 if lo < hi:
-                    spec = _affine_spec(linear, qkv.scales.dtype)
+                    spec = _affine_spec(linear, qkv_s.dtype)
                     if spec is None:
                         raise RuntimeError("Unsupported mixed GDN quantization")
                     bits, group_size = spec
                     parts.append(
-                        mx.dequantize(
-                            linear.weight[lo:hi],
-                            linear.scales[lo:hi],
-                            linear.biases[lo:hi],
+                        _dequantize_stock_rows(
+                            linear,
+                            lo,
+                            hi,
                             group_size=group_size,
                             bits=bits,
-                        ).astype(mx.float32)
+                            dtype=mx.float32,
+                        )
                     )
                 offset += outputs
             return mx.contiguous(mx.concatenate(parts, axis=0))
@@ -1228,13 +1366,14 @@ def _compile_gdn(gdn: Any, config: _AneGDNConfig) -> _CombinedGDNState | None:
         cpu_weight = None
         if cpu_outputs:
             cpu_weight = mx.contiguous(
-                mx.dequantize(
-                    qkv.weight[qkv_offset:gpu_offset],
-                    qkv.scales[qkv_offset:gpu_offset],
-                    qkv.biases[qkv_offset:gpu_offset],
+                _dequantize_stock_rows(
+                    qkv,
+                    qkv_offset,
+                    gpu_offset,
                     group_size=qkv_group_size,
                     bits=qkv_bits,
-                ).astype(mx.float16)
+                    dtype=mx.float16,
+                )
             )
         values = [dense0, weight, scales, biases]
         if cpu_weight is not None:
@@ -1281,8 +1420,8 @@ def _min_viable_gdn_fraction(gdn: Any, alignment: int) -> float | None:
     qkv, z, _, _ = _gdn_linears(gdn)
     if qkv is None or z is None:
         return None
-    z_outputs = int(z.weight.shape[0])
-    total_outputs = z_outputs + int(qkv.weight.shape[0])
+    z_outputs = _output_rows(z)
+    total_outputs = z_outputs + _output_rows(qkv)
     if total_outputs <= 0 or z_outputs <= 0 or z_outputs % alignment:
         return None
     ane_min = z_outputs
@@ -1315,8 +1454,8 @@ def _log_gdn_recurrent_safe_cap(
     if gdn is None:
         return
     qkv, z, _, _ = _gdn_linears(gdn)
-    z_outputs = int(z.weight.shape[0])
-    qkv_outputs = int(qkv.weight.shape[0])
+    z_outputs = _output_rows(z)
+    qkv_outputs = _output_rows(qkv)
     total_outputs = z_outputs + qkv_outputs
     alignment = 128 if dual_ane else 64
     requested_outputs = (
@@ -1371,11 +1510,13 @@ def _prepare_gdn_for_bank(
         return None
     qkv, z, b, a = _gdn_linears(gdn)
     logical = (z, qkv)
-    z_outputs = int(z.weight.shape[0])
-    qkv_outputs = int(qkv.weight.shape[0])
+    z_w, _, _ = _stock_affine_tensors(z)
+    qkv_w, qkv_s, qkv_b = _stock_affine_tensors(qkv)
+    z_outputs = int(z_w.shape[0])
+    qkv_outputs = int(qkv_w.shape[0])
     total_outputs = z_outputs + qkv_outputs
-    qkv_spec = _affine_spec(qkv, qkv.scales.dtype)
-    z_spec = _affine_spec(z, qkv.scales.dtype)
+    qkv_spec = _affine_spec(qkv, qkv_s.dtype)
+    z_spec = _affine_spec(z, qkv_s.dtype)
     if qkv_spec is None or z_spec is None:
         return None
     qkv_bits, qkv_group_size = qkv_spec
@@ -1391,7 +1532,7 @@ def _prepare_gdn_for_bank(
 
     cpu_enabled = bool(
         config.cpu_fraction > 0
-        and qkv.scales.dtype == mx.float16
+        and qkv_s.dtype == mx.float16
         and fast.has_symbol(_cpu_gdn_kernel_symbol(dual=dual_ane))
     )
     cpu_outputs = (
@@ -1413,9 +1554,9 @@ def _prepare_gdn_for_bank(
         if gpu_outputs <= 0 or gpu_outputs % 64:
             return None
         gpu_offset = qkv_offset + cpu_outputs
-        weight = mx.contiguous(qkv.weight[gpu_offset:])
-        scales = mx.contiguous(qkv.scales[gpu_offset:])
-        biases = mx.contiguous(qkv.biases[gpu_offset:])
+        weight = mx.contiguous(qkv_w[gpu_offset:])
+        scales = mx.contiguous(qkv_s[gpu_offset:])
+        biases = mx.contiguous(qkv_b[gpu_offset:])
     else:
         weight, scales, biases, b_outputs, a_outputs = packed_suffix
 
@@ -1423,22 +1564,24 @@ def _prepare_gdn_for_bank(
         parts: list[mx.array] = []
         offset = 0
         for linear in logical:
-            outputs = int(linear.weight.shape[0])
+            lin_w, _, _ = _stock_affine_tensors(linear)
+            outputs = int(lin_w.shape[0])
             lo = max(start - offset, 0)
             hi = min(end - offset, outputs)
             if lo < hi:
-                spec = _affine_spec(linear, qkv.scales.dtype)
+                spec = _affine_spec(linear, qkv_s.dtype)
                 if spec is None:
                     raise RuntimeError("Unsupported mixed GDN quantization")
                 bits, group_size = spec
                 parts.append(
-                    mx.dequantize(
-                        linear.weight[lo:hi],
-                        linear.scales[lo:hi],
-                        linear.biases[lo:hi],
+                    _dequantize_stock_rows(
+                        linear,
+                        lo,
+                        hi,
                         group_size=group_size,
                         bits=bits,
-                    ).astype(mx.float32)
+                        dtype=mx.float32,
+                    )
                 )
             offset += outputs
         return mx.contiguous(mx.concatenate(parts, axis=0))
@@ -1453,13 +1596,14 @@ def _prepare_gdn_for_bank(
     cpu_weight = None
     if cpu_outputs:
         cpu_weight = mx.contiguous(
-            mx.dequantize(
-                qkv.weight[qkv_offset : qkv_offset + cpu_outputs],
-                qkv.scales[qkv_offset : qkv_offset + cpu_outputs],
-                qkv.biases[qkv_offset : qkv_offset + cpu_outputs],
+            _dequantize_stock_rows(
+                qkv,
+                qkv_offset,
+                qkv_offset + cpu_outputs,
                 group_size=qkv_group_size,
                 bits=qkv_bits,
-            ).astype(mx.float16)
+                dtype=mx.float16,
+            )
         )
     values = [dense0, weight, scales, biases]
     if dense1 is not None:
@@ -1500,12 +1644,14 @@ def _prepare_gdn_runtime_state(
     if not _eligible_gdn(gdn):
         return None
     qkv, z, _, _ = _gdn_linears(gdn)
-    qkv_spec = _affine_spec(qkv, qkv.scales.dtype)
+    z_w, _, _ = _stock_affine_tensors(z)
+    qkv_w, qkv_s, qkv_b = _stock_affine_tensors(qkv)
+    qkv_spec = _affine_spec(qkv, qkv_s.dtype)
     if qkv_spec is None:
         return None
     bits, group_size = qkv_spec
-    z_outputs = int(z.weight.shape[0])
-    qkv_outputs = int(qkv.weight.shape[0])
+    z_outputs = int(z_w.shape[0])
+    qkv_outputs = int(qkv_w.shape[0])
     total_outputs = z_outputs + qkv_outputs
     alignment = 128 if config.dual_ane else 64
     ane_outputs = _recurrent_safe_gdn_ane_outputs(
@@ -1516,7 +1662,7 @@ def _prepare_gdn_runtime_state(
     )
     cpu_enabled = bool(
         config.cpu_fraction > 0
-        and qkv.scales.dtype == mx.float16
+        and qkv_s.dtype == mx.float16
         and fast.has_symbol(
             _cpu_gdn_kernel_symbol(dual=bool(config.dual_ane))
         )
@@ -1534,17 +1680,18 @@ def _prepare_gdn_runtime_state(
     cpu_weight = None
     if cpu_outputs:
         cpu_weight = mx.contiguous(
-            mx.dequantize(
-                qkv.weight[qkv_offset:gpu_offset],
-                qkv.scales[qkv_offset:gpu_offset],
-                qkv.biases[qkv_offset:gpu_offset],
+            _dequantize_stock_rows(
+                qkv,
+                qkv_offset,
+                gpu_offset,
                 group_size=group_size,
                 bits=bits,
-            ).astype(mx.float16)
+                dtype=mx.float16,
+            )
         )
-    weight = mx.contiguous(qkv.weight[gpu_offset:])
-    scales = mx.contiguous(qkv.scales[gpu_offset:])
-    biases = mx.contiguous(qkv.biases[gpu_offset:])
+    weight = mx.contiguous(qkv_w[gpu_offset:])
+    scales = mx.contiguous(qkv_s[gpu_offset:])
+    biases = mx.contiguous(qkv_b[gpu_offset:])
     values = [weight, scales, biases]
     if cpu_weight is not None:
         values.append(cpu_weight)
@@ -1599,7 +1746,10 @@ def _gdn_backend_exact(
                 "Disabling ANE GDN prefill after a runtime failure", exc_info=True
             )
             return None
-    if state is None or state.scales.dtype != x.dtype:
+    if state is None:
+        return None
+    state_w, state_s, state_b = _state_tensors(state)
+    if state_s.dtype != x.dtype:
         return None
     try:
         from omlx.custom_kernels.quant_matmul import ane as fast
@@ -1611,9 +1761,9 @@ def _gdn_backend_exact(
                 combined = fast.ane_dual_cpu_fp16_affine_qmm_t(
                     x,
                     state.cpu_weight,
-                    state.weight,
-                    state.scales,
-                    state.biases,
+                    state_w,
+                    state_s,
+                    state_b,
                     state.model,
                     state.model1,
                     state.bits,
@@ -1627,9 +1777,9 @@ def _gdn_backend_exact(
                 combined = fast.ane_cpu_fp16_affine_qmm_t(
                     x,
                     state.cpu_weight,
-                    state.weight,
-                    state.scales,
-                    state.biases,
+                    state_w,
+                    state_s,
+                    state_b,
                     state.model,
                     state.bits,
                     config.variant,
@@ -1641,9 +1791,9 @@ def _gdn_backend_exact(
         elif state.model1 is not None:
             combined = fast.ane_dual_affine_qmm_t(
                 x,
-                state.weight,
-                state.scales,
-                state.biases,
+                state_w,
+                state_s,
+                state_b,
                 state.model,
                 state.model1,
                 state.bits,
@@ -1653,9 +1803,9 @@ def _gdn_backend_exact(
         else:
             combined = fast.ane_affine_qmm_t(
                 x,
-                state.weight,
-                state.scales,
-                state.biases,
+                state_w,
+                state_s,
+                state_b,
                 state.model,
                 state.bits,
                 config.variant,
@@ -1835,7 +1985,8 @@ def _backend_exact(
             return None
     if state is None:
         return None
-    if state.scales.dtype != x.dtype or int(state.weight.shape[1]) * 32 != int(
+    state_w, state_s, state_b = _state_tensors(state)
+    if state_s.dtype != x.dtype or int(state_w.shape[1]) * 32 != int(
         x.shape[-1]
     ) * state.bits:
         return None
@@ -1849,9 +2000,9 @@ def _backend_exact(
                 activation = fast.ane_dual_cpu_fp16_q4_swiglu_t(
                     x,
                     state.cpu_weight,
-                    state.weight,
-                    state.scales,
-                    state.biases,
+                    state_w,
+                    state_s,
+                    state_b,
                     state.model,
                     state.model1,
                     config.variant,
@@ -1864,9 +2015,9 @@ def _backend_exact(
                 activation = fast.ane_dual_cpu_fp16_swiglu_t(
                     x,
                     state.cpu_weight,
-                    state.weight,
-                    state.scales,
-                    state.biases,
+                    state_w,
+                    state_s,
+                    state_b,
                     state.model,
                     state.model1,
                     state.bits,
@@ -1880,9 +2031,9 @@ def _backend_exact(
                 activation = fast.ane_cpu_fp16_q4_swiglu_t(
                     x,
                     state.cpu_weight,
-                    state.weight,
-                    state.scales,
-                    state.biases,
+                    state_w,
+                    state_s,
+                    state_b,
                     state.model,
                     config.variant,
                     state.group_size,
@@ -1894,9 +2045,9 @@ def _backend_exact(
                 activation = fast.ane_cpu_fp16_swiglu_t(
                     x,
                     state.cpu_weight,
-                    state.weight,
-                    state.scales,
-                    state.biases,
+                    state_w,
+                    state_s,
+                    state_b,
                     state.model,
                     state.bits,
                     config.variant,
@@ -1917,9 +2068,9 @@ def _backend_exact(
             if state.bits == 4:
                 activation = fast.ane_dual_q4_swiglu_t(
                     x,
-                    state.weight,
-                    state.scales,
-                    state.biases,
+                    state_w,
+                    state_s,
+                    state_b,
                     state.model,
                     state.model1,
                     config.variant,
@@ -1931,9 +2082,9 @@ def _backend_exact(
                     return None
                 activation = fast.ane_dual_affine_swiglu_t(
                     x,
-                    state.weight,
-                    state.scales,
-                    state.biases,
+                    state_w,
+                    state_s,
+                    state_b,
                     state.model,
                     state.model1,
                     state.bits,
@@ -1954,9 +2105,9 @@ def _backend_exact(
                 return None
             activation = fast.ane_affine_swiglu_t(
                 x,
-                state.weight,
-                state.scales,
-                state.biases,
+                state_w,
+                state_s,
+                state_b,
                 state.model,
                 state.bits,
                 config.variant,
@@ -1974,9 +2125,9 @@ def _backend_exact(
         if fast.has_symbol("ane_q4_swiglu_t"):
             activation = fast.ane_q4_swiglu_t(
                 x,
-                state.weight,
-                state.scales,
-                state.biases,
+                state_w,
+                state_s,
+                state_b,
                 state.model,
                 config.variant,
                 state.group_size,
@@ -1992,9 +2143,9 @@ def _backend_exact(
 
         combined = fast.ane_q4_affine_qmm_t(
             x,
-            state.weight,
-            state.scales,
-            state.biases,
+            state_w,
+            state_s,
+            state_b,
             state.model,
             config.variant,
             state.group_size,
@@ -2428,6 +2579,10 @@ def _warm_cpu_sharing_path(
     inputs: dict[int, mx.array] = {}
 
     def _warm_input(linear: Any) -> mx.array:
+        if isinstance(linear, FormatLinear):
+            raise TypeError(
+                f"ANE CPU sharing warmup does not support {type(linear).__name__}"
+            )
         dim = int(linear.weight.shape[1]) * 32 // int(linear.bits)
         x = inputs.get(dim)
         if x is None:
@@ -2907,7 +3062,10 @@ def _prepare_fused_down_for_bank(
         for linear in (gate, up, down)
     ):
         return None
-    hidden = int(gate.weight.shape[0])
+    gate_w, gate_s, gate_b = _stock_affine_tensors(gate)
+    up_w, up_s, up_b = _stock_affine_tensors(up)
+    down_w, down_s, down_b = _stock_affine_tensors(down)
+    hidden = int(gate_w.shape[0])
     per_ane = (int(hidden * config.ane_down_fraction) // 128) * 128
     total_ane = 2 * per_ane
     cpu_hidden = (int(hidden * config.cpu_fraction) // 128) * 128
@@ -2917,33 +3075,24 @@ def _prepare_fused_down_for_bank(
 
     def dense_rows(linear: Any, start: int, stop: int) -> mx.array:
         return mx.contiguous(
-            mx.dequantize(
-                linear.weight[start:stop],
-                linear.scales[start:stop],
-                linear.biases[start:stop],
+            _dequantize_stock_rows(
+                linear,
+                start,
+                stop,
                 group_size=128,
                 bits=4,
-            ).astype(mx.float32)
+                dtype=mx.float32,
+            )
         )
 
-    # Only columns [0:gpu_start] of the down matrix are ever consumed below
-    # (down0/down1/cpu_down_weight); the GPU portion reads down.weight
-    # directly, still quantized, at gate_up_weight/down_weight below.
-    # Dequantizing the full matrix wasted a ~(hidden - gpu_start)-column
-    # fp32 transient (~0.5GB/layer) that was computed and immediately
-    # discarded. gpu_start is a multiple of 128 (per_ane/cpu_hidden are
-    # both rounded down to 128 above), so slicing the packed axis at
-    # gpu_start // 8 (4-bit: 8 values/int32) and gpu_start // 128 (the
-    # quantization group_size) yields exactly the first gpu_start
-    # unpacked columns -- same values as before, just without the wasted
-    # suffix. See docs/qwen35-hardening-and-optimization.md C3.
-    dense_down = mx.dequantize(
-        down.weight[:, : gpu_start // 8],
-        down.scales[:, : gpu_start // 128],
-        down.biases[:, : gpu_start // 128],
+    dense_down = _dequantize_stock_cols(
+        down,
+        gpu_start // 8,
+        gpu_start // 128,
         group_size=128,
         bits=4,
-    ).astype(mx.float32)
+        dtype=mx.float32,
+    )
     gate0 = dense_rows(gate, 0, per_ane)
     up0 = dense_rows(up, 0, per_ane)
     down0 = mx.contiguous(dense_down[:, :per_ane])
@@ -2969,17 +3118,17 @@ def _prepare_fused_down_for_bank(
         model=None,
         model1=None,
         gate_up_weight=mx.contiguous(
-            mx.concatenate((gate.weight[gpu_start:], up.weight[gpu_start:]), axis=0)
+            mx.concatenate((gate_w[gpu_start:], up_w[gpu_start:]), axis=0)
         ),
         gate_up_scales=mx.contiguous(
-            mx.concatenate((gate.scales[gpu_start:], up.scales[gpu_start:]), axis=0)
+            mx.concatenate((gate_s[gpu_start:], up_s[gpu_start:]), axis=0)
         ),
         gate_up_biases=mx.contiguous(
-            mx.concatenate((gate.biases[gpu_start:], up.biases[gpu_start:]), axis=0)
+            mx.concatenate((gate_b[gpu_start:], up_b[gpu_start:]), axis=0)
         ),
-        down_weight=mx.contiguous(down.weight[:, gpu_start // 8 :]),
-        down_scales=mx.contiguous(down.scales[:, gpu_start // 128 :]),
-        down_biases=mx.contiguous(down.biases[:, gpu_start // 128 :]),
+        down_weight=mx.contiguous(down_w[:, gpu_start // 8 :]),
+        down_scales=mx.contiguous(down_s[:, gpu_start // 128 :]),
+        down_biases=mx.contiguous(down_b[:, gpu_start // 128 :]),
         cpu_gate_up_weight=cpu_gate_up_weight,
         cpu_down_weight=cpu_down_weight,
     )
@@ -3144,6 +3293,7 @@ def enable_qwen35_ane_prefill(
         raise ValueError(
             "ANE tail padding threshold must be zero or less than sequence_length"
         )
+    _refuse_non_affine_format_linears(model, gdn=bool(gdn and gdn_max_layers))
 
     try:
         from omlx.custom_kernels.quant_matmul import ane as fast
