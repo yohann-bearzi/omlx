@@ -248,3 +248,24 @@ def test_a_built_in_mxfp_runs_the_layer_a_record_builds(fmt, mode, bits):
     assert layer.mode == mode
     assert formats.dot(layer, k, n) is not None
     assert formats.tile(layer, k, n) is not None
+
+
+def test_a_built_in_mxfp4_without_a_dot_face_runs_its_decode():
+    # 256 does not divide K, so the layer keeps no MLX matmul to fall back
+    # on (that route passes MLX's biases, which its layout does not keep).
+    k, n = 288, 8
+    rng = np.random.default_rng(k)
+    codes = rng.integers(0, 16, (n, k), dtype=np.uint8)
+    codes = codes[:, ::2] | (codes[:, 1::2] << 4)
+    weight = mx.array(codes.view(np.uint32))
+    scales = mx.array(rng.integers(117, 129, (n, k // 32), dtype=np.uint8))
+    # A load registers the built-ins before it builds their layers.
+    assert formats.get("mxfp4") is MXFP4
+    with testing.verified("deepseek_v41"):
+        layer = FormatLinear(MXFP4, 4, 32, k, {"weight": weight, "scales": scales})
+    assert formats.dot(layer, k, n) is None
+    x = mx.random.normal((1, k)).astype(mx.float32)
+    decoded = mx.dequantize(weight, scales, bits=4, group_size=32, mode="mxfp4")
+    np.testing.assert_allclose(
+        np.array(layer(x)), np.array(x @ decoded.astype(x.dtype).T), rtol=1e-5
+    )

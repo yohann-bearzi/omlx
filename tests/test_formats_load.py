@@ -579,8 +579,9 @@ def test_mlx_s_modes_load_as_mlx_s_layers(toy):
     assert "global_scale" in inspect.signature(stack.to_quantized).parameters
 
 
+@pytest.mark.parametrize("mode,bits", [("mxfp4", 4), ("mxfp8", 8)])
 def test_an_unrecorded_mlx_mode_stays_mlx_s_in_a_ported_family(
-    toy, tmp_path, monkeypatch
+    toy, tmp_path, monkeypatch, mode, bits
 ):
     # The stock switch takes affine checkpoints alone: another of MLX's
     # built-in modes keeps MLX's layers in a family it has ported, and
@@ -588,9 +589,9 @@ def test_an_unrecorded_mlx_mode_stays_mlx_s_in_a_ported_family(
     monkeypatch.setattr(format_load, "PORTED", format_load.PORTED | {"llama"})
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
     with format_load.loading(tmp_path):
-        layer = nn.Linear(64, 16).to_quantized(group_size=32, bits=4, mode="mxfp4")
+        layer = nn.Linear(64, 16).to_quantized(group_size=32, bits=bits, mode=mode)
         switched = nn.Linear(64, 16).to_quantized(group_size=32, bits=4)
-    assert type(layer) is nn.QuantizedLinear and layer.mode == "mxfp4"
+    assert type(layer) is nn.QuantizedLinear and layer.mode == mode
     assert type(switched) is FormatLinear
 
 

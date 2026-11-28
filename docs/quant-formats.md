@@ -345,16 +345,19 @@ The built-in formats `mxfp8` (E4M3 codes, 8 bits) and `mxfp4` (E2M1 codes,
 (`(n, k // (32 // bits))`, `uint32`), `scales` one E8M0 byte per group of 32
 (`(n, k // 32)`, `uint8`), and `decode` is MLX's `mx.dequantize`. Their
 `Dot` face reads 8 lanes a step, or 16 for `mxfp4` when K is a multiple of
-512, and scales each lane's partial in FP32 by its group's E8M0 byte; their
-`Tile` face decodes a run of 8 codes with bit shifts and applies the
-group's scale, with no lookup table. `layout` returns None for a K that 32
-does not divide.
+512 (`mxfp4` has no `Dot` face for a K that 256 does not divide: its layer
+runs the decode), and scales each lane's partial in FP32 by its group's
+E8M0 byte; their `Tile` face decodes a run of 8 codes with bit shifts and
+applies the group's scale, with no lookup table. `layout` returns None for
+a K that 32 does not divide.
 
-Both are MLX's own modes, so the stock switch (`PORTED`) does not take
-their checkpoints: an unrecorded checkpoint of either loads as MLX's
-layers on every family, and such a layer keeps MLX's route (`formats.dot`
-and `formats.tile` give it no face). Their format layers come from a
-checkpoint that records the format, in a family verified with it.
+Both are MLX's own modes, so the stock switch does not take their stock
+checkpoints: an unrecorded checkpoint of either loads as MLX's layers in
+every family, and such a layer gets no face (`formats.dot` and
+`formats.tile` give it none). Their format layers come only from a
+checkpoint that records the format, in a family the stock switch has
+ported (`PORTED`); a record of either in any other family is refused at
+load.
 
 ### Future `CONTRACT >= 2` sketch (fused on-the-fly dot transform)
 

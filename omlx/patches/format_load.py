@@ -1009,9 +1009,10 @@ def _format_mode(config) -> str | None:
 
 
 # Stock-switch allowlist: the model families whose stock affine checkpoints
-# (and built-in affine format records) load through format layers instead
-# of MLX's own quantized layers. Checked once at load before any layer is
-# built; fail-closed on format-marked checkpoints of unlisted families.
+# (and built-in format records: affine, mxfp8, mxfp4) load through format
+# layers instead of MLX's own quantized layers. Checked once at load before
+# any layer is built; fail-closed on format-marked checkpoints of unlisted
+# families.
 PORTED: frozenset[str] = frozenset({"qwen4_exp"})
 
 # Plugin-format allowlist: the (model family, format mode) pairs verified
@@ -1104,7 +1105,8 @@ def _refuse_family(checkpoint: _Checkpoint, mode: str | None = None) -> None:
     """Two fail-closed positive allowlists, checked once at load before any
     weight is read or layer is built:
     - Stock switch (`PORTED`): families whose stock affine checkpoints (and
-      built-in affine layers) load through format layers.
+      built-in format records: affine, mxfp8, mxfp4) load through format
+      layers.
     - Plugin formats (`PLUGIN_ALLOWLIST` + `oq._unverified_family`): verified
       `(family, mode)` pairs allowed through plugin format layers.
     Specific refusals (sharded, untyped, model_file, MLX-mode plugin claim,
