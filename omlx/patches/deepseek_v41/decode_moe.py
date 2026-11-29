@@ -19,7 +19,7 @@ exports) add scale * sum(q x) + bias * sum(x) per group, the order MLX's qdot us
 
 Why this differs from upstream oMLX's decode MoE (language.MoE): same math, but gate, top-k,
 quantization, the seven expert GEMMs, SwiGLU and the combine run in three kernels with the
-selected experts' packed MXFP4 / MXFP8 / affine weights read in place (weight_format).
+selected experts' packed MXFP4 / MXFP8 / affine weights read in place through their format faces.
 """
 
 from dataclasses import dataclass, replace
@@ -36,15 +36,6 @@ from ...oqh.modules import OqhSwitchLinear
 from ..module_cache import cached_per_module
 from .quantization import QuantizedProjection, V41FormatLinear, V41FormatSwitchLinear
 
-_LEGACY_PREFIX = r"""
-#include <metal_simdgroup_matrix>
-inline float e8m0(uchar s) { return s == 0 ? 0x1p-127f : as_type<float>(uint(s) << 23); }
-inline float e4m3(uint code) {
-    const uint a = code & 127u, e = a >> 3, m = a & 7u;
-    const float v = e == 0 ? float(m) * 0x1p-9f : as_type<float>(((e + 120u) << 23) | (m << 20));
-    return (code & 128u) ? -v : v;
-}
-"""
 _ACT_HEADER = r"""// act_quant scale for an amax already floored at 1e-4 (kernel.py fast_round_scale).
 inline float act_scale(float amax) {
     const uint b = as_type<uint>(amax * (1.0f / 448.0f));
@@ -60,558 +51,8 @@ inline float round_e4m3(float v) {
     return v < 0.0f ? -q : q;
 }
 // One act_quant(inplace) element: x / s clamped, cast to fp8, times s, cast to bf16.
-inline V41Act act_quant_value(float x, float s) {
-    return V41Act(bfloat16_t(round_e4m3(clamp(x / s, -448.0f, 448.0f)) * s));
-}
-"""
-_LEGACY_ROWS = r"""// Exact FP8 E4M3 / FP4 E2M1 decode via fp16 bit patterns: shifting the code's exponent and
-// mantissa bits into an fp16 encoding gives value * 2^-8 (E4M3) or value * 2^-14 (E2M1) for
-// normal and subnormal codes alike. Products with act_quant-ed inputs (<= 4 significant bits,
-// magnitude >= 2^-31) are exact in fp32 either way, and multiplying the group partial by 2^8 /
-// 2^14 before the e8m0 scale is exact (no overflow or underflow at these magnitudes), so the
-// per-group partial equals the reference's partial * scale for the same summation order.
-// Codes are decoded two at a time: two codes 16 bits apart in a packed word become the two
-// fp16 halves of one half2 with the same 32-bit masks and shifts, half the integer work of
-// decoding them one by one (decode issue bounds these GEMVs: B=1..8 decode +4..9%).
-// v[j] = E2M1 code j (bits 4j..4j+3) of p, times 2^-14.
-inline void fp4_decode8(uint p, thread float* v) {
-    for (int j = 0; j < 4; ++j) {
-        const uint q = p >> (4 * j);
-        const float2 f = float2(as_type<half2>(((q & 0x00080008u) << 12) | ((q & 0x00070007u) << 9)));
-        v[j] = f.x; v[j + 4] = f.y;
-    }
-}
-// v[j] = E4M3 code j (bits 8j..8j+7) of p, times 2^-8.
-inline void fp8_decode4(uint p, thread float* v) {
-    const float2 f02 = float2(as_type<half2>(((p & 0x00800080u) << 8) | ((p & 0x007F007Fu) << 7)));
-    const uint q = p >> 8;
-    const float2 f13 = float2(as_type<half2>(((q & 0x00800080u) << 8) | ((q & 0x007F007Fu) << 7)));
-    v[0] = f02.x; v[1] = f13.x; v[2] = f02.y; v[3] = f13.y;
-}
-// ROWS rows of an MXFP8 matrix ([*, K] bytes as uint32, one e8m0 scale per 32) dotted with an
-// fp32 vector; each lane covers 8 contiguous values per step (MLX qmv_fast layout), x is
-// loaded once per step and reused for all ROWS rows. fp32 accumulation order is free.
-// The last step may cover fewer lanes (a tensor-parallel 1152-wide down projection).
-template <int K, int ROWS, typename W, typename S, typename X>
-inline void fp8_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
-    static_assert(K % 32 == 0, "K must be a multiple of the 32-wide scale groups");
-    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
-    for (uint k = lane * 8; k < uint(K); k += 256) {
-        float xv[8];
-        for (int i = 0; i < 8; ++i) xv[i] = x[k + i];
-        for (int r = 0; r < ROWS; ++r) {
-            const auto wr = w + size_t(row0 + r) * (K / 4) + k / 4;
-            const uint p0 = wr[0], p1 = wr[1];
-            float a = 0.0f;
-            float wv[8];
-            fp8_decode4(p0, wv); fp8_decode4(p1, wv + 4);
-            for (int j = 0; j < 8; ++j) a += wv[j] * xv[j];
-            acc[r] += (a * 256.0f) * e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
-        }
-    }
-    for (int r = 0; r < ROWS; ++r) acc[r] = simd_sum(acc[r]);
-}
-// fp8_rows for NB activation vectors (x + b * XS) sharing each weight load: the per-vector
-// arithmetic is fp8_rows' (same lane split, same in-group order), so each vector's result
-// is the single-vector result. acc[r * NB + b]. The ROWS weight groups are decoded once per
-// step and each vector's 8 values are loaded once and applied to all ROWS rows: loading x
-// per (row, vector) made the activation loads 4x the needed ones, which bound the kernel
-// from NB = 4 up (wo_b at NB = 8: 35 GB/s).
-template <int K, int ROWS, int NB, typename W, typename S, typename X>
-inline void fp8_rows_nb(W w, S s, uint row0, X x, uint XS, uint lane, thread float* acc) {
-    static_assert(K % 32 == 0, "K must be a multiple of the 32-wide scale groups");
-    for (int i = 0; i < ROWS * NB; ++i) acc[i] = 0.0f;
-    for (uint k = lane * 8; k < uint(K); k += 256) {
-        float wv[ROWS][8], sc[ROWS];
-        for (int r = 0; r < ROWS; ++r) {
-            const auto wr = w + size_t(row0 + r) * (K / 4) + k / 4;
-            const uint p0 = wr[0], p1 = wr[1];
-            fp8_decode4(p0, wv[r]); fp8_decode4(p1, wv[r] + 4);
-            sc[r] = e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
-        }
-        for (int b = 0; b < NB; ++b) {
-            const auto xb = x + size_t(b) * XS + k;
-            float xv[8];
-            for (int j = 0; j < 8; ++j) xv[j] = float(xb[j]);
-            for (int r = 0; r < ROWS; ++r) {
-                float a = 0.0f;
-                for (int j = 0; j < 8; ++j) a += wv[r][j] * xv[j];
-                acc[r * NB + b] += (a * 256.0f) * sc[r];
-            }
-        }
-    }
-    for (int i = 0; i < ROWS * NB; ++i) acc[i] = simd_sum(acc[i]);
-}
-// fp8_rows_nb on simdgroup matrices, for batches (NB >= 2): rows r0..r0+7 of an MXFP8 matrix
-// against NB <= 8 activation vectors (x + b * XS; vectors >= NB read as 0), written to
-// tile[row * 8 + vector] in threadgroup memory. Per 32-wide scale group a lane loads 8
-// contiguous weight bytes and float4 slices of two vectors feeding 4 MMAs (k-columns
-// base + 4c + j); the group sum is scaled by the row's e8m0 scale and accumulated, and the KS
-// simdgroups splitting K are summed in order. Why this is correct: every product is the
-// same exact fp8 x act_quant product as in fp8_rows; only the fp32 summation order differs,
-// which the reference leaves free (tensor-core order). Versus fp8_rows_nb it is not bitwise
-// equal: on real 1017 weights both match bf16(exact float64 dot) on >= 99.9% of outputs and
-// stay far inside the fp32 accumulation bound K * 2^-24 * sum|w x| (mma_accuracy.py).
-// It has threadgroup barriers: every simdgroup of the threadgroup must call it.
-template <int K, int KS, int NB, typename W, typename S, typename X>
-inline void fp8_mma8(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
-                     threadgroup float* red, threadgroup float* tile) {
-    constexpr int G = K / 32;
-    static_assert(K % 32 == 0 && G % KS == 0, "K split must cover whole scale groups");
-    constexpr int GPS = G / KS;
-    const uint fm = ((lane >> 2) & 4) + ((lane >> 1) & 3);
-    const uint fn = (((lane >> 2) & 2) << 1) + ((lane & 1) << 1);
-    simdgroup_matrix<float, 8, 8> acc, part, a, b;
-    acc.thread_elements()[0] = 0.0f; acc.thread_elements()[1] = 0.0f;
-    const device uchar* wrow = reinterpret_cast<const device uchar*>(w + size_t(r0 + fm) * (K / 4));
-    const auto srow = s + size_t(r0 + fm) * G;
-    const bool v0 = int(fn) < NB, v1 = int(fn + 1) < NB;
-    const auto x0 = x + size_t(v0 ? fn : 0) * XS;
-    const auto x1 = x + size_t(v1 ? fn + 1 : 0) * XS;
-    for (int g = int(ks) * GPS; g < int(ks + 1) * GPS; ++g) {
-        const uint base = uint(g) * 32;
-        const uint2 wb = *reinterpret_cast<const device uint2*>(wrow + base + 4 * fn);
-        const float4 xa = v0 ? float4(x0[base + 4 * fm], x0[base + 4 * fm + 1], x0[base + 4 * fm + 2], x0[base + 4 * fm + 3]) : float4(0.0f);
-        const float4 xb = v1 ? float4(x1[base + 4 * fm], x1[base + 4 * fm + 1], x1[base + 4 * fm + 2], x1[base + 4 * fm + 3]) : float4(0.0f);
-        part.thread_elements()[0] = 0.0f; part.thread_elements()[1] = 0.0f;
-        float wx[4], wy[4];
-        fp8_decode4(wb.x, wx); fp8_decode4(wb.y, wy);
-        for (int j = 0; j < 4; ++j) {
-            a.thread_elements()[0] = wx[j];
-            a.thread_elements()[1] = wy[j];
-            b.thread_elements()[0] = xa[j];
-            b.thread_elements()[1] = xb[j];
-            simdgroup_multiply_accumulate(part, a, b, part);
-        }
-        const float sc = e8m0(srow[g]) * 256.0f;
-        acc.thread_elements()[0] += part.thread_elements()[0] * sc;
-        acc.thread_elements()[1] += part.thread_elements()[1] * sc;
-    }
-    red[ks * 64 + fm * 8 + fn] = acc.thread_elements()[0];
-    red[ks * 64 + fm * 8 + fn + 1] = acc.thread_elements()[1];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (ks == 0) {
-        for (int e = 0; e < 2; ++e) {
-            float t = 0.0f;
-            for (int q = 0; q < KS; ++q) t += red[q * 64 + fm * 8 + fn + e];
-            tile[fm * 8 + fn + e] = t;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-// Same for MXFP4 (8 values per uint32): 16 contiguous values per lane per step when K allows
-// (K % 512 == 0), else 8 (e.g. the 2304-wide expert down projection).
-template <int K, int ROWS, typename W, typename S, typename X>
-inline void fp4_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
-    constexpr int NW = (K % 512 == 0) ? 2 : 1;      // uint32 words per lane per step
-    static_assert(K % 32 == 0, "K must be a multiple of the 32-wide scale groups");
-    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
-    for (uint k = lane * 8 * NW; k < uint(K); k += 256 * NW) {
-        float xv[8 * NW];
-        for (int i = 0; i < 8 * NW; ++i) xv[i] = x[k + i];
-        for (int r = 0; r < ROWS; ++r) {
-            const auto wr = w + size_t(row0 + r) * (K / 8) + k / 8;
-            float a = 0.0f;
-            for (int q = 0; q < NW; ++q) {
-                float wv[8];
-                fp4_decode8(wr[q], wv);
-                for (int j = 0; j < 8; ++j) a += wv[j] * xv[8 * q + j];
-            }
-            acc[r] += (a * 16384.0f) * e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
-        }
-    }
-    for (int r = 0; r < ROWS; ++r) acc[r] = simd_sum(acc[r]);
-}
-// oQh rows (w = rscale * (q - center), MLX code packing) read as affine rows of one group: the
-// row scale, and bias -center * scale.
-template <int BITS, typename S>
-struct oqh_bias {
-    S s;
-    float operator[](size_t g) const { return -0.5f * float((1 << BITS) - 1) * float(s[g]); }
-};
-template <int BITS, typename S>
-inline oqh_bias<BITS, S> oqh_biases(S s) { return {s}; }
-// Affine weights (MLX layout, as oQ exports store them) at 3 or 5 bits, read like MLX's qdot: x is
-// pre-scaled per term so each code is multiplied masked in place; a code that straddles a byte
-// gives two terms. A lane covers 16 contiguous values: aff_x16 gives their terms' x and their sum,
-// aff_w16 one row's masked codes. Their dot is order-fixed (explicit fma), so the one- and
-// multi-vector helpers give a vector the same value.
-template <int BITS>
-constexpr int aff_terms16() {
-    static_assert(BITS == 3 || BITS == 5, "other widths are read by aff8_rows");
-    return BITS == 3 ? 20 : 24;
-}
-template <int BITS, typename X>
-inline float aff_x16(X x, thread float* t) {
-    float xv[16], sum = 0.0f;
-    for (int i = 0; i < 16; ++i) { xv[i] = float(x[i]); sum += xv[i]; }
-    if (BITS == 3) {
-        for (int i = 0, o = 0; i < 16; i += 8, o += 10) {
-            t[o] = xv[i]; t[o + 1] = xv[i + 1] / 8.0f; t[o + 2] = xv[i + 2] / 64.0f; t[o + 3] = xv[i + 2] * 4.0f;
-            t[o + 4] = xv[i + 3] / 2.0f; t[o + 5] = xv[i + 4] / 16.0f; t[o + 6] = xv[i + 5] / 128.0f; t[o + 7] = xv[i + 5] * 2.0f;
-            t[o + 8] = xv[i + 6] / 4.0f; t[o + 9] = xv[i + 7] / 32.0f;
-        }
-    } else {
-        for (int i = 0, o = 0; i < 16; i += 8, o += 12) {
-            t[o] = xv[i]; t[o + 1] = xv[i + 1] / 32.0f; t[o + 2] = xv[i + 1] * 8.0f; t[o + 3] = xv[i + 2] / 4.0f;
-            t[o + 4] = xv[i + 3] / 128.0f; t[o + 5] = xv[i + 3] * 2.0f; t[o + 6] = xv[i + 4] / 16.0f; t[o + 7] = xv[i + 4] * 16.0f;
-            t[o + 8] = xv[i + 5] / 2.0f; t[o + 9] = xv[i + 6] / 64.0f; t[o + 10] = xv[i + 6] * 4.0f; t[o + 11] = xv[i + 7] / 8.0f;
-        }
-    }
-    return sum;
-}
-template <int BITS>
-inline void aff_w16(const device uchar* p, thread float* m) {
-    if (BITS == 3) {
-        for (int i = 0; i < 2; ++i) {
-            const uint b0 = p[3 * i], b1 = p[3 * i + 1], b2 = p[3 * i + 2];
-            thread float* o = m + 10 * i;
-            o[0] = float(b0 & 0x07u); o[1] = float(b0 & 0x38u); o[2] = float(b0 & 0xc0u); o[3] = float(b1 & 0x01u);
-            o[4] = float(b1 & 0x0eu); o[5] = float(b1 & 0x70u); o[6] = float(b1 & 0x80u); o[7] = float(b2 & 0x03u);
-            o[8] = float(b2 & 0x1cu); o[9] = float(b2 & 0xe0u);
-        }
-    } else {
-        for (int i = 0; i < 2; ++i) {
-            const device uchar* q = p + 5 * i;
-            thread float* o = m + 12 * i;
-            o[0] = float(q[0] & 0x1fu); o[1] = float(q[0] & 0xe0u); o[2] = float(q[1] & 0x03u); o[3] = float(q[1] & 0x7cu);
-            o[4] = float(q[1] & 0x80u); o[5] = float(q[2] & 0x0fu); o[6] = float(q[2] & 0xf0u); o[7] = float(q[3] & 0x01u);
-            o[8] = float(q[3] & 0x3eu); o[9] = float(q[3] & 0xc0u); o[10] = float(q[4] & 0x07u); o[11] = float(q[4] & 0xf8u);
-        }
-    }
-}
-// ROWS rows of an affine matrix (MLX layout: K * BITS / 32 uint32 words per row, a scale and
-// bias per GS values) dotted with an fp32 vector: scale * sum(q x) + bias * sum(x) per lane slice.
-template <int K, int ROWS, int BITS, int GS, typename W, typename S, typename B, typename X>
-inline void aff16_rows(W w, S s, B b, uint row0, X x, uint lane, thread float* acc) {
-    static_assert(K % GS == 0 && GS % 16 == 0, "K must be a multiple of whole 16-value groups");
-    constexpr int NT = aff_terms16<BITS>();
-    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
-    for (uint k = lane * 16; k < uint(K); k += 512) {
-        float t[NT];
-        const float xs = aff_x16<BITS>(x + k, t);
-        for (int r = 0; r < ROWS; ++r) {
-            float m[NT];
-            aff_w16<BITS>(reinterpret_cast<const device uchar*>(w + size_t(row0 + r) * (K * BITS / 32)) + k * BITS / 8, m);
-            float a = 0.0f;
-            for (int i = 0; i < NT; ++i) a = fma(m[i], t[i], a);
-            const size_t g = size_t(row0 + r) * (K / GS) + k / GS;
-            acc[r] = fma(float(s[g]), a, fma(float(b[g]), xs, acc[r]));
-        }
-    }
-    for (int r = 0; r < ROWS; ++r) acc[r] = simd_sum(acc[r]);
-}
-// aff16_rows for NB vectors (x + v * XS) sharing each row's masked codes.
-template <int K, int ROWS, int NB, int BITS, int GS, typename W, typename S, typename B, typename X>
-inline void aff16_rows_nb(W w, S s, B b, uint row0, X x, uint XS, uint lane, thread float* acc) {
-    static_assert(K % GS == 0 && GS % 16 == 0, "K must be a multiple of whole 16-value groups");
-    constexpr int NT = aff_terms16<BITS>();
-    for (int i = 0; i < ROWS * NB; ++i) acc[i] = 0.0f;
-    for (uint k = lane * 16; k < uint(K); k += 512) {
-        float m[ROWS][NT], sc[ROWS], bi[ROWS];
-        for (int r = 0; r < ROWS; ++r) {
-            aff_w16<BITS>(reinterpret_cast<const device uchar*>(w + size_t(row0 + r) * (K * BITS / 32)) + k * BITS / 8, m[r]);
-            const size_t g = size_t(row0 + r) * (K / GS) + k / GS;
-            sc[r] = float(s[g]);
-            bi[r] = float(b[g]);
-        }
-        for (int v = 0; v < NB; ++v) {
-            float t[NT];
-            const float xs = aff_x16<BITS>(x + size_t(v) * XS + k, t);
-            for (int r = 0; r < ROWS; ++r) {
-                float a = 0.0f;
-                for (int i = 0; i < NT; ++i) a = fma(m[r][i], t[i], a);
-                acc[r * NB + v] = fma(sc[r], a, fma(bi[r], xs, acc[r * NB + v]));
-            }
-        }
-    }
-    for (int i = 0; i < ROWS * NB; ++i) acc[i] = simd_sum(acc[i]);
-}
-// Affine weights read with shifts, 8 contiguous values per lane per step (rows at 6 or 8 bits,
-// matrix tiles at every width). q[j] = code of value j of the 8 values starting at byte p.
-template <int BITS>
-inline void affine_codes8(const device uchar* p, thread float* q) {
-    constexpr uint MASK = (1u << BITS) - 1u;
-    if (BITS == 8) {
-        const uint2 v = *reinterpret_cast<const device uint2*>(p);
-        for (int j = 0; j < 4; ++j) { q[j] = float((v.x >> (8 * j)) & MASK); q[j + 4] = float((v.y >> (8 * j)) & MASK); }
-    } else if (BITS == 4) {
-        const uint v = *reinterpret_cast<const device uint*>(p);
-        for (int j = 0; j < 8; ++j) q[j] = float((v >> (4 * j)) & MASK);
-    } else if (BITS == 2) {
-        const uint v = *reinterpret_cast<const device ushort*>(p);
-        for (int j = 0; j < 8; ++j) q[j] = float((v >> (2 * j)) & MASK);
-    } else if (BITS == 6) {   // 6 bytes
-        const device ushort* h = reinterpret_cast<const device ushort*>(p);
-        const uint lo = uint(h[0]) | (uint(h[1]) << 16), hi = h[2];
-        for (int j = 0; j < 5; ++j) q[j] = float((lo >> (6 * j)) & MASK);
-        q[5] = float(((lo >> 30) | (hi << 2)) & MASK);
-        q[6] = float((hi >> 4) & MASK);
-        q[7] = float((hi >> 10) & MASK);
-    } else {   // 3 or 5 bits: 3 or 5 bytes, byte aligned
-        uint lo = 0, hi = 0;
-        for (int i = 0; i < min(BITS, 4); ++i) lo |= uint(p[i]) << (8 * i);
-        if (BITS > 4) hi = p[4];
-        for (int j = 0; j < 8; ++j) {
-            const int bit = BITS * j;
-            const uint v = bit + BITS <= 32 ? lo >> bit : bit >= 32 ? hi >> (bit - 32) : (lo >> bit) | (hi << (32 - bit));
-            q[j] = float(v & MASK);
-        }
-    }
-}
-// The codes one lane reads per step in aff8_rows / aff8_rows_nb: 16 at 2 bits (one uint32), else 8.
-template <int BITS>
-constexpr int aff_lane_codes() { return BITS == 2 ? 16 : 8; }
-// 2- and 4-bit codes are masked in place, as MLX's qdot does: q[j] = code j * 2^e(j), against x
-// pre-scaled by aff_unit<BITS>(j) = 2^-e(j). Power-of-two scaling is exact, so q[j] * x[j] = code * x.
-// At 2 bits one half2 takes codes j and j + 8 in its 10-bit mantissas; codes 5..7 are shifted down first.
-template <int BITS>
-inline int aff_exp(int j) { const int p = j % 8; return BITS == 2 ? 2 * (p < 5 ? p : p - 5) : BITS * j; }
-template <int BITS>
-inline float aff_unit(int j) { return (BITS == 2 || BITS == 4) ? as_type<float>(uint(127 - aff_exp<BITS>(j)) << 23) : 1.0f; }
-template <int BITS>
-inline void affine_codes_lane(const device uchar* p, thread float* q) {
-    constexpr uint MASK = (1u << BITS) - 1u;
-    if (BITS == 2) {
-        const uint v = *reinterpret_cast<const device uint*>(p);
-        for (int t = 0; t < 8; ++t) {
-            const uint src = t < 5 ? v : v >> 10;
-            const half2 h = as_type<half2>((src & (0x00030003u << aff_exp<2>(t))) | 0x64006400u) - half2(1024.0h);
-            q[t] = float(h.x);
-            q[t + 8] = float(h.y);
-        }
-    } else if (BITS == 4) {
-        const uint v = *reinterpret_cast<const device uint*>(p);
-        for (int j = 0; j < aff_lane_codes<BITS>(); ++j) q[j] = float(v & (MASK << (BITS * j)));
-    } else {
-        affine_codes8<BITS>(p, q);
-    }
-}
-template <int K, int ROWS, int BITS, int GS, typename W, typename S, typename B, typename X>
-inline void aff8_rows(W w, S s, B b, uint row0, X x, uint lane, thread float* acc) {
-    constexpr int N = aff_lane_codes<BITS>();
-    static_assert(K % GS == 0 && GS % N == 0, "K must be a multiple of whole lane steps");
-    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
-    for (uint k = lane * N; k < uint(K); k += 32 * N) {
-        float xv[N], xs = 0.0f;
-        for (int i = 0; i < N; ++i) { xv[i] = float(x[k + i]); xs += xv[i]; }
-        for (int i = 0; i < N; ++i) xv[i] *= aff_unit<BITS>(i);
-        for (int r = 0; r < ROWS; ++r) {
-            const auto wr = reinterpret_cast<const device uchar*>(w + size_t(row0 + r) * (K * BITS / 32)) + k * BITS / 8;
-            float q[N];
-            affine_codes_lane<BITS>(wr, q);
-            float a = 0.0f;
-            for (int j = 0; j < N; ++j) a = fma(q[j], xv[j], a);
-            const size_t g = size_t(row0 + r) * (K / GS) + k / GS;
-            acc[r] = fma(float(s[g]), a, fma(float(b[g]), xs, acc[r]));
-        }
-    }
-    for (int r = 0; r < ROWS; ++r) acc[r] = simd_sum(acc[r]);
-}
-// aff8_rows for NB vectors sharing each weight decode; per vector the arithmetic is aff8_rows'.
-template <int K, int ROWS, int NB, int BITS, int GS, typename W, typename S, typename B, typename X>
-inline void aff8_rows_nb(W w, S s, B b, uint row0, X x, uint XS, uint lane, thread float* acc) {
-    constexpr int N = aff_lane_codes<BITS>();
-    static_assert(K % GS == 0 && GS % N == 0, "K must be a multiple of whole lane steps");
-    for (int i = 0; i < ROWS * NB; ++i) acc[i] = 0.0f;
-    for (uint k = lane * N; k < uint(K); k += 32 * N) {
-        float q[ROWS][N], sc[ROWS], bi[ROWS];
-        for (int r = 0; r < ROWS; ++r) {
-            const auto wr = reinterpret_cast<const device uchar*>(w + size_t(row0 + r) * (K * BITS / 32)) + k * BITS / 8;
-            affine_codes_lane<BITS>(wr, q[r]);
-            const size_t g = size_t(row0 + r) * (K / GS) + k / GS;
-            sc[r] = float(s[g]);
-            bi[r] = float(b[g]);
-        }
-        for (int v = 0; v < NB; ++v) {
-            const auto xb = x + size_t(v) * XS + k;
-            float xv[N], xs = 0.0f;
-            for (int i = 0; i < N; ++i) { xv[i] = float(xb[i]); xs += xv[i]; }
-            for (int i = 0; i < N; ++i) xv[i] *= aff_unit<BITS>(i);
-            for (int r = 0; r < ROWS; ++r) {
-                float a = 0.0f;
-                for (int j = 0; j < N; ++j) a = fma(q[r][j], xv[j], a);
-                acc[r * NB + v] = fma(sc[r], a, fma(bi[r], xs, acc[r * NB + v]));
-            }
-        }
-    }
-    for (int i = 0; i < ROWS * NB; ++i) acc[i] = simd_sum(acc[i]);
-}
-// fp8_mma8 for affine weights: rows r0..r0+7 against NB <= 8 vectors on simdgroup matrices, with
-// fp8_mma8's k mapping (column c of a 32-value sub-block is k = base + 4c + j for MMA j), so a lane
-// decodes 8 contiguous codes of its row. Per GS-group: scale * sum(q x) (MMA) + bias * sum(x). A
-// vector's result does not depend on NB, so one-token decode and verify blocks agree bitwise.
-template <int K, int KS, int NB, int BITS, int GS, typename W, typename S, typename B, typename X>
-inline void aff_mma8(W w, S s, B b, uint r0, X x, uint XS, uint lane, uint ks,
-                     threadgroup float* red, threadgroup float* tile) {
-    constexpr int G = K / GS;
-    static_assert(GS % 32 == 0 && G % KS == 0, "K split must cover whole groups");
-    constexpr int GPS = G / KS;
-    const uint fm = ((lane >> 2) & 4) + ((lane >> 1) & 3);
-    const uint fn = (((lane >> 2) & 2) << 1) + ((lane & 1) << 1);
-    simdgroup_matrix<float, 8, 8> part, a, bm;
-    float acc0 = 0.0f, acc1 = 0.0f;
-    const device uchar* wrow = reinterpret_cast<const device uchar*>(w + size_t(r0 + fm) * (K * BITS / 32));
-    const bool v0 = int(fn) < NB, v1 = int(fn + 1) < NB;
-    const auto x0 = x + size_t(v0 ? fn : 0) * XS;
-    const auto x1 = x + size_t(v1 ? fn + 1 : 0) * XS;
-    for (int g = int(ks) * GPS; g < int(ks + 1) * GPS; ++g) {
-        part.thread_elements()[0] = 0.0f; part.thread_elements()[1] = 0.0f;
-        float xs0 = 0.0f, xs1 = 0.0f;
-        for (int sb = 0; sb < GS / 32; ++sb) {
-            const uint base = uint(g) * GS + uint(sb) * 32;
-            float q[8], xa[4], xb[4];
-            affine_codes8<BITS>(wrow + (base + 4 * fn) * BITS / 8, q);
-            for (int j = 0; j < 4; ++j) {
-                xa[j] = v0 ? float(x0[base + 4 * fm + j]) : 0.0f;
-                xb[j] = v1 ? float(x1[base + 4 * fm + j]) : 0.0f;
-                xs0 += xa[j]; xs1 += xb[j];
-            }
-            for (int j = 0; j < 4; ++j) {
-                a.thread_elements()[0] = q[j];
-                a.thread_elements()[1] = q[j + 4];
-                bm.thread_elements()[0] = xa[j];
-                bm.thread_elements()[1] = xb[j];
-                simdgroup_multiply_accumulate(part, a, bm, part);
-            }
-        }
-        xs0 += simd_shuffle_xor(xs0, 2u); xs0 += simd_shuffle_xor(xs0, 4u); xs0 += simd_shuffle_xor(xs0, 16u);
-        xs1 += simd_shuffle_xor(xs1, 2u); xs1 += simd_shuffle_xor(xs1, 4u); xs1 += simd_shuffle_xor(xs1, 16u);
-        const size_t gi = size_t(r0 + fm) * G + g;
-        const float sc = float(s[gi]), bi = float(b[gi]);
-        acc0 = fma(sc, part.thread_elements()[0], fma(bi, xs0, acc0));
-        acc1 = fma(sc, part.thread_elements()[1], fma(bi, xs1, acc1));
-    }
-    red[ks * 64 + fm * 8 + fn] = acc0;
-    red[ks * 64 + fm * 8 + fn + 1] = acc1;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (ks == 0) {
-        for (int e = 0; e < 2; ++e) {
-            float t = 0.0f;
-            for (int q = 0; q < KS; ++q) t += red[q * 64 + fm * 8 + fn + e];
-            tile[fm * 8 + fn + e] = t;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-// fp8_mma8 / aff_mma8 for 9..16 vectors: each weight fragment is decoded once and multiplied
-// into two column tiles (vectors 0..7 -> tile0, 8..15 -> tile1). Each tile keeps the 8-vector
-// helper's per-vector arithmetic, so a vector gets the same value as from fp8_mma8 / aff_mma8.
-// red holds 2 * KS * 64 floats. Every simdgroup of the threadgroup must call it.
-template <int K, int KS, int NB, typename W, typename S, typename X>
-inline void fp8_mma16(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
-                      threadgroup float* red, threadgroup float* tile0, threadgroup float* tile1) {
-    constexpr int G = K / 32;
-    static_assert(K % 32 == 0 && G % KS == 0 && NB > 8 && NB <= 16, "K split must cover whole scale groups");
-    constexpr int GPS = G / KS;
-    const uint fm = ((lane >> 2) & 4) + ((lane >> 1) & 3);
-    const uint fn = (((lane >> 2) & 2) << 1) + ((lane & 1) << 1);
-    simdgroup_matrix<float, 8, 8> part0, part1, a, b0, b1;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const device uchar* wrow = reinterpret_cast<const device uchar*>(w + size_t(r0 + fm) * (K / 4));
-    const auto srow = s + size_t(r0 + fm) * G;
-    const bool v2 = int(fn + 8) < NB, v3 = int(fn + 9) < NB;
-    const auto x0 = x + size_t(fn) * XS, x1 = x + size_t(fn + 1) * XS;
-    const auto x2 = x + size_t(v2 ? fn + 8 : 0) * XS, x3 = x + size_t(v3 ? fn + 9 : 0) * XS;
-    for (int g = int(ks) * GPS; g < int(ks + 1) * GPS; ++g) {
-        const uint base = uint(g) * 32;
-        const uint2 wb = *reinterpret_cast<const device uint2*>(wrow + base + 4 * fn);
-        const uint xo = base + 4 * fm;
-        const float4 xa = float4(x0[xo], x0[xo + 1], x0[xo + 2], x0[xo + 3]);
-        const float4 xb = float4(x1[xo], x1[xo + 1], x1[xo + 2], x1[xo + 3]);
-        const float4 xc = v2 ? float4(x2[xo], x2[xo + 1], x2[xo + 2], x2[xo + 3]) : float4(0.0f);
-        const float4 xd = v3 ? float4(x3[xo], x3[xo + 1], x3[xo + 2], x3[xo + 3]) : float4(0.0f);
-        part0.thread_elements()[0] = 0.0f; part0.thread_elements()[1] = 0.0f;
-        part1.thread_elements()[0] = 0.0f; part1.thread_elements()[1] = 0.0f;
-        float wx[4], wy[4];
-        fp8_decode4(wb.x, wx); fp8_decode4(wb.y, wy);
-        for (int j = 0; j < 4; ++j) {
-            a.thread_elements()[0] = wx[j];
-            a.thread_elements()[1] = wy[j];
-            b0.thread_elements()[0] = xa[j];
-            b0.thread_elements()[1] = xb[j];
-            b1.thread_elements()[0] = xc[j];
-            b1.thread_elements()[1] = xd[j];
-            simdgroup_multiply_accumulate(part0, a, b0, part0);
-            simdgroup_multiply_accumulate(part1, a, b1, part1);
-        }
-        const float sc = e8m0(srow[g]) * 256.0f;
-        acc[0] += part0.thread_elements()[0] * sc;
-        acc[1] += part0.thread_elements()[1] * sc;
-        acc[2] += part1.thread_elements()[0] * sc;
-        acc[3] += part1.thread_elements()[1] * sc;
-    }
-    for (int e = 0; e < 4; ++e) red[(e / 2) * (KS * 64) + ks * 64 + fm * 8 + fn + e % 2] = acc[e];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (ks == 0) {
-        for (int e = 0; e < 4; ++e) {
-            float t = 0.0f;
-            for (int q = 0; q < KS; ++q) t += red[(e / 2) * (KS * 64) + q * 64 + fm * 8 + fn + e % 2];
-            (e < 2 ? tile0 : tile1)[fm * 8 + fn + e % 2] = t;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-template <int K, int KS, int NB, int BITS, int GS, typename W, typename S, typename B, typename X>
-inline void aff_mma16(W w, S s, B b, uint r0, X x, uint XS, uint lane, uint ks,
-                      threadgroup float* red, threadgroup float* tile0, threadgroup float* tile1) {
-    constexpr int G = K / GS;
-    static_assert(GS % 32 == 0 && G % KS == 0 && NB > 8 && NB <= 16, "K split must cover whole groups");
-    constexpr int GPS = G / KS;
-    const uint fm = ((lane >> 2) & 4) + ((lane >> 1) & 3);
-    const uint fn = (((lane >> 2) & 2) << 1) + ((lane & 1) << 1);
-    simdgroup_matrix<float, 8, 8> part0, part1, a, b0, b1;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const device uchar* wrow = reinterpret_cast<const device uchar*>(w + size_t(r0 + fm) * (K * BITS / 32));
-    const bool v2 = int(fn + 8) < NB, v3 = int(fn + 9) < NB;
-    const auto x0 = x + size_t(fn) * XS, x1 = x + size_t(fn + 1) * XS;
-    const auto x2 = x + size_t(v2 ? fn + 8 : 0) * XS, x3 = x + size_t(v3 ? fn + 9 : 0) * XS;
-    for (int g = int(ks) * GPS; g < int(ks + 1) * GPS; ++g) {
-        part0.thread_elements()[0] = 0.0f; part0.thread_elements()[1] = 0.0f;
-        part1.thread_elements()[0] = 0.0f; part1.thread_elements()[1] = 0.0f;
-        float xs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int sb = 0; sb < GS / 32; ++sb) {
-            const uint base = uint(g) * GS + uint(sb) * 32;
-            float q[8], xa[4], xb[4], xc[4], xd[4];
-            affine_codes8<BITS>(wrow + (base + 4 * fn) * BITS / 8, q);
-            for (int j = 0; j < 4; ++j) {
-                xa[j] = float(x0[base + 4 * fm + j]);
-                xb[j] = float(x1[base + 4 * fm + j]);
-                xc[j] = v2 ? float(x2[base + 4 * fm + j]) : 0.0f;
-                xd[j] = v3 ? float(x3[base + 4 * fm + j]) : 0.0f;
-                xs[0] += xa[j]; xs[1] += xb[j]; xs[2] += xc[j]; xs[3] += xd[j];
-            }
-            for (int j = 0; j < 4; ++j) {
-                a.thread_elements()[0] = q[j];
-                a.thread_elements()[1] = q[j + 4];
-                b0.thread_elements()[0] = xa[j];
-                b0.thread_elements()[1] = xb[j];
-                b1.thread_elements()[0] = xc[j];
-                b1.thread_elements()[1] = xd[j];
-                simdgroup_multiply_accumulate(part0, a, b0, part0);
-                simdgroup_multiply_accumulate(part1, a, b1, part1);
-            }
-        }
-        for (int e = 0; e < 4; ++e) {
-            xs[e] += simd_shuffle_xor(xs[e], 2u); xs[e] += simd_shuffle_xor(xs[e], 4u); xs[e] += simd_shuffle_xor(xs[e], 16u);
-        }
-        const size_t gi = size_t(r0 + fm) * G + g;
-        const float sc = float(s[gi]), bi = float(b[gi]);
-        acc[0] = fma(sc, part0.thread_elements()[0], fma(bi, xs[0], acc[0]));
-        acc[1] = fma(sc, part0.thread_elements()[1], fma(bi, xs[1], acc[1]));
-        acc[2] = fma(sc, part1.thread_elements()[0], fma(bi, xs[2], acc[2]));
-        acc[3] = fma(sc, part1.thread_elements()[1], fma(bi, xs[3], acc[3]));
-    }
-    for (int e = 0; e < 4; ++e) red[(e / 2) * (KS * 64) + ks * 64 + fm * 8 + fn + e % 2] = acc[e];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (ks == 0) {
-        for (int e = 0; e < 4; ++e) {
-            float t = 0.0f;
-            for (int q = 0; q < KS; ++q) t += red[(e / 2) * (KS * 64) + q * 64 + fm * 8 + fn + e % 2];
-            (e < 2 ? tile0 : tile1)[fm * 8 + fn + e % 2] = t;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+inline bfloat16_t act_quant_value(float x, float s) {
+    return bfloat16_t(bfloat16_t(round_e4m3(clamp(x / s, -448.0f, 448.0f)) * s));
 }
 """
 _TOPK_HEADER = r"""// Top-k of scores + bias with ties to the lower index (any tie order is spec-conformant).
@@ -643,14 +84,6 @@ inline void topk_select(const device float* scores, const device float* bias, th
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 """
-
-_HEADER = (
-    _LEGACY_PREFIX
-    + _ACT_HEADER.replace("V41Act", "float")
-    + _LEGACY_ROWS
-    + _TOPK_HEADER
-)
-_ACT_HEADER = _ACT_HEADER.replace("V41Act", "bfloat16_t")
 
 # M1: gate scores of NB tokens + act_quant(x) shared by all experts. KS simdgroups split one
 # expert row (8 consecutive dims per lane and step, one 16-byte weight load for all NB
@@ -780,8 +213,9 @@ _UP_ROUTED_NB = r"""
     threadgroup float hblock[32];
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    const uint ys = threadgroup_position_in_grid.y, rb = threadgroup_position_in_grid.x;
-    const uint row0 = rb * 32 + sg * 4;
+    const uint2 group = threadgroup_position_in_grid.xy;
+    const uint ys = RPS == 2 ? group.x : group.y, rb = RPS == 2 ? group.y : group.x;
+    const uint row0 = rb * 32 + sg * RPS;
     const uint b = ys / TOPK, slot = ys % TOPK;
     const device float* sc_b = scores + b * NE;
     topk_select<NE, TOPK>(sc_b, bias, chosen, tid);
@@ -794,14 +228,14 @@ _UP_ROUTED_NB = r"""
             out_w[b * TOPK + j] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
         }
     const uint e = uint(chosen[slot]);
-    float g4[4], u4[4];
-    v41_up<DIM>(R1, R3, size_t(e) * INTER + row0, R1_X + b * DIM, lane, g4, u4);
-    if (lane < 4) {
-        float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
+    float gate_out[RPS], up_out[RPS];
+    v41_up<DIM>(R1, R3, size_t(e) * INTER + row0, R1_X + b * DIM, lane, gate_out, up_out);
+    if (lane < RPS) {
+        float gate = float(bfloat16_t(gate_out[lane])), up = float(bfloat16_t(up_out[lane]));
         if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
         float h = gate / (1.0f + metal::precise::exp(-gate)) * up;
         h = rw * h;
-        hblock[sg * 4 + lane] = float(bfloat16_t(h));
+        hblock[sg * RPS + lane] = float(bfloat16_t(h));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
@@ -918,110 +352,11 @@ _DOWN_S_NB_MMA = r"""
 """
 
 
-# Batched FP8 GEMVs run on simdgroup matrices from MMA_MIN_BATCH vectors: a request's result
-# then agrees with decoding it alone within fp32 summation rounding (see fp8_mma8), an order
-# the reference leaves free. Fewer vectors run the fp8_rows_nb kernels, bit for bit per
-# request: below 4 most of each 8-wide matrix tile is padding and they are faster
-# (BatchGenerator decode, M3 Ultra, 1017 weights: B=2 -8%, B=4 +4%, B=8 +31% on matrices).
 MMA_MIN_BATCH = 4
-
-MXFP8 = ("mxfp8", 8, 32)
-MXFP4 = ("mxfp4", 4, 32)
 
 
 def use_mma(nb):
     return nb >= MMA_MIN_BATCH
-
-
-def weight_format(p):
-    """(mode, bits, group_size) of a projection the fused kernels read, or None: MXFP8 /
-    MXFP4 with group 32, or affine (oQ exports) with bf16 / fp16 scales and biases."""
-    if (
-        p is None
-        or isinstance(p, _FormatLayer)
-        or not getattr(p, "quantize_input", True)
-    ):
-        return None
-    mode = getattr(p, "mode", None)
-    if "rscale" in p and "oqh_signs" in p:
-        ok = p.bits in (2, 3, 4, 5, 6, 8) and p.rscale.dtype in (
-            mx.bfloat16,
-            mx.float16,
-        )
-        return ("oqh", p.bits, 0) if ok else None  # one group per row
-    if mode in ("mxfp8", "mxfp4"):
-        fmt = MXFP8 if mode == "mxfp8" else MXFP4
-        return fmt if p.group_size == 32 and "biases" not in p else None
-    if (
-        mode == "affine"
-        and p.bits in (2, 3, 4, 5, 6, 8)
-        and p.group_size in (32, 64, 128)
-        and "biases" in p
-        and p.scales.dtype in (mx.bfloat16, mx.float16)
-        and p.biases.dtype == p.scales.dtype
-    ):
-        return ("affine", p.bits, p.group_size)
-    return None
-
-
-def format_macros(roles):
-    """Per-role weight access for the kernel sources: <role>_WPR(K) uint32 words and
-    <role>_SPR(K) scales per row, <role>_ROWS / <role>_ROWS_NB / <role>_MMA8 the row dot
-    products (one vector, NB vectors, NB vectors on simdgroup matrices)."""
-    roles, lines = list(roles), []
-    for role, (mode, bits, gs) in roles:
-        if mode == "affine":
-            # Masked terms for 3 and 5 bits (codes straddle bytes), shifts otherwise.
-            helper = "aff16" if bits in (3, 5) else "aff8"
-            wpr, spr = f"((K_) * {bits} / 32)", f"((K_) / {gs})"
-            rows = f"{helper}_rows<K_, R_, {bits}, {gs}>(w_, s_, b_, r0_, x_, l_, acc_)"
-            nb = f"{helper}_rows_nb<K_, R_, NB_, {bits}, {gs}>(w_, s_, b_, r0_, x_, xs_, l_, acc_)"
-            mma = f"aff_mma8<K_, KS_, NB_, {bits}, {gs}>(w_, s_, b_, r0_, x_, xs_, l_, ks_, red_, tile_)"
-            mma16 = f"aff_mma16<K_, KS_, NB_, {bits}, {gs}>(w_, s_, b_, r0_, x_, xs_, l_, ks_, red_, t0_, t1_)"
-        elif mode == "mxfp8":
-            wpr, spr = "((K_) / 4)", "((K_) / 32)"
-            rows = "fp8_rows<K_, R_>(w_, s_, r0_, x_, l_, acc_)"
-            nb = "fp8_rows_nb<K_, R_, NB_>(w_, s_, r0_, x_, xs_, l_, acc_)"
-            mma = "fp8_mma8<K_, KS_, NB_>(w_, s_, r0_, x_, xs_, l_, ks_, red_, tile_)"
-            mma16 = (
-                "fp8_mma16<K_, KS_, NB_>(w_, s_, r0_, x_, xs_, l_, ks_, red_, t0_, t1_)"
-            )
-        elif mode == "oqh":
-            helper = "aff16" if bits in (3, 5) else "aff8"
-            wpr, spr = f"((K_) * {bits} / 32)", "1"
-            rows = f"{helper}_rows<K_, R_, {bits}, K_>(w_, s_, oqh_biases<{bits}>(s_), r0_, x_, l_, acc_)"
-            nb = 'static_assert(false, "oQh only as routed experts")'
-            mma = mma16 = nb
-        else:
-            wpr, spr = "((K_) / 8)", "((K_) / 32)"
-            rows = "fp4_rows<K_, R_>(w_, s_, r0_, x_, l_, acc_)"
-            nb = 'static_assert(false, "no MXFP4 multi-vector rows")'
-            mma = 'static_assert(false, "no MXFP4 matrix rows")'
-            mma16 = mma
-        lines += [
-            f"#define {role}_WPR(K_) {wpr}",
-            f"#define {role}_SPR(K_) {spr}",
-            f"#define {role}_ROWS(K_, R_, w_, s_, b_, r0_, x_, l_, acc_) {rows}",
-            f"#define {role}_ROWS_NB(K_, R_, NB_, w_, s_, b_, r0_, x_, xs_, l_, acc_) {nb}",
-            f"#define {role}_MMA8(K_, KS_, NB_, w_, s_, b_, r0_, x_, xs_, l_, ks_, red_, tile_) {mma}",
-            f"#define {role}_MMA16(K_, KS_, NB_, w_, s_, b_, r0_, x_, xs_, l_, ks_, red_, t0_, t1_) {mma16}",
-            f"#define {role}_OQH {int(mode == 'oqh')}",
-        ]
-    # oQh routed experts read their inputs rotated: xr for w1 / w3, hr for w2.
-    oqh = {role: mode == "oqh" for role, (mode, _, _) in roles}
-    lines += [
-        f"#define R1_X {'xr' if oqh.get('R1') else 'xq'}",
-        f"#define R2_H {'hr' if oqh.get('R2') else 'hq'}",
-    ]
-    return "\n".join(lines) + "\n"
-
-
-def format_tag(formats):
-    return "_".join(f"{m[0]}{b}g{g}" for m, b, g in formats)
-
-
-def _biases(p):
-    return p.biases if "biases" in p else _const((0,) * 8)
 
 
 _ROWS_HEADER = r"""
@@ -1049,7 +384,7 @@ METAL_FUNC void v41_up(A a, B b, size_t row, const device X* x, uint lane,
 
 _TILE_HEADER = r"""
 #include <metal_simdgroup_matrix>
-template <int K, int NB, typename F, typename X>
+template <int K, int NB, int KS = 2, int STRIDE = K, bool GROUPED = false, typename F, typename X>
 METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint ks,
                          threadgroup float* red, threadgroup float* t0, threadgroup float* t1) {
     if constexpr (omlx_tile_face<F, K>::value) {
@@ -1062,7 +397,8 @@ METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint 
         simdgroup_matrix<float, 8, 8> acc[CT], a, b;
         for (int c = 0; c < CT; ++c)
             for (int e = 0; e < 2; ++e) acc[c].thread_elements()[e] = 0;
-        for (uint block = ks * (K / 32) / 2; block < (ks + 1) * (K / 32) / 2; ++block) {
+        V41_K_LOOP
+        for (uint block = ks * (K / 32) / KS; block < (ks + 1) * (K / 32) / KS; ++block) {
             const uint k = 32 * block, run = k / 8 + fn / 2;
             auto p = r.params((8 * run) / R::GROUP);
             auto q = r.fetch(run);
@@ -1075,34 +411,58 @@ METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint 
             for (int c = 0; c < CT; ++c)
                 for (int e = 0; e < 2; ++e) {
                     uint v = 8 * c + fn + e;
-                    const device X* xp = x + v * K + k + 4 * fm;
+                    const device X* xp = x + (v < NB ? v : 0) * STRIDE + k + 4 * fm;
                     xv[c][e] = v < NB ? float4(xp[0], xp[1], xp[2], xp[3]) : float4(0.0f);
                 }
+            simdgroup_matrix<float, 8, 8> part[CT];
+            for (int c = 0; c < CT; ++c)
+                for (int e = 0; e < 2; ++e)
+                    part[c].thread_elements()[e] = GROUPED ? 0.0f : acc[c].thread_elements()[e];
             for (int j = 0; j < 4; ++j) {
                 a.thread_elements()[0] = w0[j];
                 a.thread_elements()[1] = w1[j];
                 for (int c = 0; c < CT; ++c) {
                     b.thread_elements()[0] = xv[c][0][j];
                     b.thread_elements()[1] = xv[c][1][j];
-                    simdgroup_multiply_accumulate(acc[c], a, b, acc[c]);
+                    simdgroup_multiply_accumulate(part[c], a, b, part[c]);
                 }
             }
-        }
-        for (int c = 0; c < CT; ++c)
-            for (int e = 0; e < 2; ++e)
-                red[(c*2 + ks)*64 + fm*8 + fn + e] = acc[c].thread_elements()[e];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (ks == 0) {
             for (int c = 0; c < CT; ++c)
                 for (int e = 0; e < 2; ++e) {
-                    uint i = fm*8 + fn + e;
-                    (c ? t1 : t0)[i] = red[c*128+i] + red[c*128+64+i];
+                    const float v = part[c].thread_elements()[e];
+                    acc[c].thread_elements()[e] = GROUPED ? acc[c].thread_elements()[e] + v : v;
                 }
+        }
+        for (int c = 0; c < CT; ++c)
+            for (int e = 0; e < 2; ++e) {
+                uint i = fm * 8 + fn + e;
+                if constexpr (KS == 1)
+                    (c ? t1 : t0)[i] = acc[c].thread_elements()[e];
+                else red[(c * KS + ks) * 64 + i] = acc[c].thread_elements()[e];
+            }
+        if constexpr (KS > 1) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (ks == 0)
+                for (int c = 0; c < CT; ++c)
+                    for (int e = 0; e < 2; ++e) {
+                        uint i = fm * 8 + fn + e;
+                        float sum = red[c * KS * 64 + i];
+                        for (int j = 1; j < KS; ++j) sum += red[(c * KS + j) * 64 + i];
+                        (c ? t1 : t0)[i] = sum;
+                    }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 """
+
+
+@cache
+def tile_header():
+    """Build the SIMD-group matrix loop for the active GPU."""
+    unroll = "#pragma clang loop unroll_count(4)\n" if gpu_generation() == 15 else ""
+    return _TILE_HEADER.replace("        V41_K_LOOP\n", unroll)
+
 
 _ROLES = ("R1", "R3", "R2", "S1", "S3", "S2")
 _UP_ROLES = ("R1", "R3", "S1", "S3")
@@ -1113,6 +473,7 @@ _PLAN_LOCK = Lock()
 class _Plan:
     single: tuple
     routed: tuple
+    routed_rows: int
     rows: tuple
     rows_unrolled: tuple
     tiles: tuple
@@ -1173,7 +534,7 @@ def _kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
     if routed_up or kind in ("down", "down_r_nb"):
         header += _ROWS_HEADER
     if tile:
-        header += _TILE_HEADER
+        header += tile_header()
     return mx.fast.metal_kernel(
         name=f"v41_faces_moe_{kind}{'_u' if unrolled else ''}_"
         + "_".join(face.key for _, face in bindings),
@@ -1182,6 +543,52 @@ def _kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
         source="using T = bfloat16_t;\n" + matrices.declarations + source,
         header=header,
     )
+
+
+def projection_faces(proj, k, n, *, with_tile=True, dtype=mx.bfloat16):
+    """Bind a projection's Dot and optional Tile to their packed operands."""
+    if isinstance(proj, (V41FormatLinear, V41FormatSwitchLinear)):
+        if "bias" in proj or formats.input_transform(proj):
+            return None, None
+        reader = proj
+    elif isinstance(proj, (QuantizedProjection, OqhSwitchLinear)):
+        reader = nn.Module()
+        dict.update(reader, proj)
+        if isinstance(proj, OqhSwitchLinear):
+            reader.fmt = formats.get("oqh")
+            reader.group_size = 0
+        else:
+            reader.fmt = formats.get(proj.mode)
+            reader.group_size = proj.group_size
+        reader.bits = proj.bits
+    else:
+        return None, None
+
+    def bind(face):
+        if face is None:
+            return None
+        if not face.exact_for(dtype):
+            if reader is proj or face.dtypes != (mx.float16,):
+                return None
+            face = replace(face, type=face.type.replace("<T>", "<half>"))
+        names = (formats.tensor_names(proj)[0], *face.tensors)
+        return face, tuple(proj[name] for name in names)
+
+    return bind(formats.dot(reader, k, n)), (
+        bind(formats.tile(reader, k, n)) if with_tile else None
+    )
+
+
+def dense_faces(proj, dtype=mx.bfloat16):
+    """Return the format faces and operands of a dense V4.1 projection."""
+    with _PLAN_LOCK:
+        return cached_per_module(
+            proj,
+            "_omlx_v41_projection_faces",
+            lambda p: projection_faces(p, p.input_dims, p.output_dims, dtype=dtype),
+            flags=(dtype,),
+            depth=0,
+        )
 
 
 def _make_plan(moe, dim, inter):
@@ -1193,41 +600,19 @@ def _make_plan(moe, dim, inter):
         k, n = (inter, dim) if role.endswith("2") else (dim, inter)
         rotated = isinstance(proj, OqhSwitchLinear)
         rotations.append(rotated)
-        if isinstance(proj, (V41FormatLinear, V41FormatSwitchLinear)):
-            if (
-                not proj.quantize_input
-                or "bias" in proj
-                or formats.input_transform(proj)
-            ):
-                return None
-            reader = proj
-        elif isinstance(proj, QuantizedProjection) or rotated:
-            desc = weight_format(proj)
-            if desc is None:
-                return None
-            reader = nn.Module()
-            dict.update(reader, proj)
-            reader.fmt = formats.get(desc[0])
-            reader.bits, reader.group_size = desc[1:]
-        else:
+        if not rotated and not (
+            isinstance(
+                proj, (V41FormatLinear, V41FormatSwitchLinear, QuantizedProjection)
+            )
+            and proj.quantize_input
+        ):
             return None
-        dot = formats.dot(reader, k, n)
-        if dot is None or (role.startswith("S") and not dot.vpt):
+        dot, tile = projection_faces(proj, k, n, with_tile=role.startswith("S"))
+        if dot is None or (role.startswith("S") and not dot[0].vpt):
             return None
-        faces = [(dots, dot)]
-        if role.startswith("S"):
-            tile = formats.tile(reader, k, n)
-            if tile is not None:
-                faces.append((tiles, tile))
-        for dest, face in faces:
-            if not face.exact_for(mx.bfloat16):
-                if not (
-                    isinstance(proj, QuantizedProjection) or rotated
-                ) or face.dtypes != (mx.float16,):
-                    return None
-                face = replace(face, type=face.type.replace("<T>", "<half>"))
-            names = (formats.tensor_names(proj)[0], *face.tensors)
-            dest[role] = (face, tuple(proj[name] for name in names))
+        dots[role] = dot
+        if tile is not None:
+            tiles[role] = tile
 
     rotate_x, rotate_h = rotations[0], rotations[2]
     if rotate_x != rotations[1] or any(rotations[3:]):
@@ -1253,6 +638,7 @@ def _make_plan(moe, dim, inter):
     return _Plan(
         (bind("up", _UP_ROLES), bind("down", ("R2", "S2"))),
         (bind("up_r_nb", ("R1", "R3")), bind("down_r_nb", ("R2",))),
+        2 if gpu_generation() == 15 else 4,
         (bind("up_s_nb", ("S1", "S3")), bind("down_s_nb", ("S2",))),
         (
             bind("up_s_nb", ("S1", "S3"), unrolled=True),
@@ -1347,6 +733,10 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
     e = moe.experts
     rot_x, rot_h = plan.rotate_x, plan.rotate_h
     limit = _const((config.swiglu_limit,))
+    rps = plan.routed_rows
+    threads = 32 * 32 // rps
+    row_blocks, slots = inter // 32, nb * topk
+    grid_x, grid_y = (slots, row_blocks) if rps == 2 else (row_blocks, slots)
     hq, idx, w, *hb = up_r(
         inputs=[
             scores,
@@ -1363,9 +753,10 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
             ("DIM", dim),
             ("INTER", inter),
             ("NB", nb),
+            ("RPS", rps),
         ],
-        grid=(inter // 32 * 256, nb * topk, 1),
-        threadgroup=(256, 1, 1),
+        grid=(grid_x * threads, grid_y, 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[(nb * topk * inter,), (nb * topk,), (nb * topk,)]
         + [(nb * topk * inter,)] * rot_h,
         output_dtypes=[mx.bfloat16, mx.int32, mx.float32] + [mx.bfloat16] * rot_h,

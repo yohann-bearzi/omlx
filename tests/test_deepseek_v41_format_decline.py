@@ -120,8 +120,8 @@ def test_decode_and_engram_readers_decline_format_layers():
         n_activated_experts=2,
     )
 
-    assert decode_moe.weight_format(lin) is None
-    assert decode_moe.weight_format(sw) is None
+    assert decode_moe.projection_faces(lin, 64, 64) == (None, None)
+    assert decode_moe.projection_faces(sw, 64, 64) == (None, None)
     moe = language.MoE(cfg)
     moe.experts.w1 = _make_format_switch(4, 64, 256)
     moe.experts.w3 = _make_format_switch(4, 64, 256)

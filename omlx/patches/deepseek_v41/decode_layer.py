@@ -20,10 +20,11 @@ from functools import cache
 
 import mlx.core as mx
 
-from .decode_moe import _HEADER as _MOE_HEADER
-from .decode_moe import format_macros, format_tag
+from ...formats.kernels import Matrices, unrolled_tile_ok
+from .decode_moe import _ACT_HEADER, tile_header
+from .packed_attention import _READ
 
-_HEADER = _MOE_HEADER + r"""
+_HEADER = _ACT_HEADER + r"""
 // E4M3FN code of a value already on the E4M3 grid (|v| <= 448).
 inline uchar e4m3_code(float q) {
     const uint b = as_type<uint>(q);
@@ -173,17 +174,17 @@ _MIX_FINAL = r"""
     xq[d] = act_quant_value(xb, s);
 """
 
-# K3/K9: MXFP8 GEMV for one or two matrices sharing an input, one simdgroup per row.
+# K3/K9: four output rows per simdgroup.
 _GEMV_FP8 = r"""
     const uint lane = thread_index_in_simdgroup;
     const uint row0 = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * 4;
     if (row0 >= uint(NA + NB)) return;
     float acc[4];
     if (row0 >= uint(NA)) {
-        B_ROWS(K, 4, wb, sb, bb, row0 - NA, x, lane, acc);
+        qmv_rows<float, K, 4, 0>(B, row0 - NA, B, row0 - NA, x, lane, acc);
         if (lane < 4) yb[row0 - NA + lane] = bfloat16_t(acc[lane]);
     } else {
-        A_ROWS(K, 4, wa, sa, ba, row0, x, lane, acc);
+        qmv_rows<float, K, 4, 0>(A, row0, A, row0, x, lane, acc);
         if (lane < 4) ya[row0 + lane] = bfloat16_t(acc[lane]);
     }
 """
@@ -246,7 +247,7 @@ _WQB_ROPE = r"""
     const uint row0 = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * 4;
     if (row0 >= uint(N)) return;
     float acc[4];
-    W_ROWS(K, 4, w, sc, bi, row0, x, lane, acc);
+    qmv_rows<float, K, 4, 0>(W, row0, W, row0, x, lane, acc);
     if (lane < 2) {
         // rows (row0 + 2*lane, +1) form one RoPE pair; GEMM output is bf16 first
         float a = float(bfloat16_t(acc[2 * lane])), b = float(bfloat16_t(acc[2 * lane + 1]));
@@ -271,7 +272,7 @@ _WOA = r"""
     const uint row0 = threadgroup_position_in_grid.x * 32 + sg * 4;    // 8 simdgroups x 4 rows
     const uint g = row0 / R;
     float acc[4];
-    fp8_rows<K, 4>(w, sc, row0, x + g * K, lane, acc);
+    qmv_rows<float, K, 4, 0>(W, row0, W, row0, x + g * K, lane, acc);
     if (lane < 4) yb[sg * 4 + lane] = float(bfloat16_t(acc[lane]));    // bf16 einsum output
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
@@ -283,6 +284,20 @@ _WOA = r"""
 
 
 _KV_RUN = r"""
+inline void fp4_decode8(uint p, thread float* v) {
+    for (int j = 0; j < 4; ++j) {
+        const uint q = p >> (4 * j);
+        const float2 f = float2(as_type<half2>(((q & 0x00080008u) << 12) | ((q & 0x00070007u) << 9)));
+        v[j] = f.x; v[j + 4] = f.y;
+    }
+}
+// v[j] = E4M3 code j (bits 8j..8j+7) of p, times 2^-8.
+inline void fp8_decode4(uint p, thread float* v) {
+    const float2 f02 = float2(as_type<half2>(((p & 0x00800080u) << 8) | ((p & 0x007F007Fu) << 7)));
+    const uint q = p >> 8;
+    const float2 f13 = float2(as_type<half2>(((q & 0x00800080u) << 8) | ((q & 0x007F007Fu) << 7)));
+    v[0] = f02.x; v[1] = f13.x; v[2] = f02.y; v[3] = f13.y;
+}
 // N consecutive decoded values of one packed KV row from dim d0 (d0 % N == 0; N = 2, 4 or a
 // multiple of 8): the read_kv values (exact products), read with vector loads and decoded through
 // fp16 bit patterns (fp8_decode4 / fp4_decode8 give the code value times 2^-8 / 2^-14).
@@ -474,19 +489,17 @@ _O_MERGE = r"""
 """
 
 # ---- batched decode (B requests, one token each) ------------------------------------------
-# Shared-weight GEMVs: each simdgroup decodes its 4 weight rows once and applies them to all
-# NB activation vectors (fp8_rows_nb), so a step reads the weights once instead of B times.
 _GEMV_FP8_NB = r"""
     const uint lane = thread_index_in_simdgroup;
     const uint row0 = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * 4;
     if (row0 >= uint(NA + NB_ROWS)) return;
     float acc[4 * NB];
     if (row0 >= uint(NA)) {
-        B_ROWS_NB(K, 4, NB, wb, sb, bb, row0 - NA, x, uint(K), lane, acc);
-        if (lane < 4) for (int b = 0; b < NB; ++b) yb[b * NB_ROWS + row0 - NA + lane] = bfloat16_t(acc[lane * NB + b]);
+        qmv_shared<float, K, NB, 4, B_VPT, false>(B, row0 - NA, 4, x, lane, acc);
+        if (lane < 4) for (int b = 0; b < NB; ++b) yb[b * NB_ROWS + row0 - NA + lane] = bfloat16_t(acc[b * 4 + lane]);
     } else {
-        A_ROWS_NB(K, 4, NB, wa, sa, ba, row0, x, uint(K), lane, acc);
-        if (lane < 4) for (int b = 0; b < NB; ++b) ya[b * NA + row0 + lane] = bfloat16_t(acc[lane * NB + b]);
+        qmv_shared<float, K, NB, 4, A_VPT, false>(A, row0, 4, x, lane, acc);
+        if (lane < 4) for (int b = 0; b < NB; ++b) ya[b * NA + row0 + lane] = bfloat16_t(acc[b * 4 + lane]);
     }
 """
 _WQB_ROPE_NB = r"""
@@ -494,10 +507,10 @@ _WQB_ROPE_NB = r"""
     const uint row0 = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * 4;
     if (row0 >= uint(N)) return;
     float acc[4 * NB];
-    W_ROWS_NB(K, 4, NB, w, sc, bi, row0, x, uint(K), lane, acc);
+    qmv_shared<float, K, NB, 4, W_VPT, false>(W, row0, 4, x, lane, acc);
     if (lane < 2 * NB) {
         const uint b = lane / 2, pr = lane % 2;      // request b, RoPE pair (row0 + 2 pr, +1)
-        float a = float(bfloat16_t(acc[(2 * pr) * NB + b])), c = float(bfloat16_t(acc[(2 * pr + 1) * NB + b]));
+        float a = float(bfloat16_t(acc[b * 4 + 2 * pr])), c = float(bfloat16_t(acc[b * 4 + 2 * pr + 1]));
         const uint d = (row0 + 2 * pr) % HD;
         if (d >= uint(HD - RD)) {
             const uint p = (d - (HD - RD)) / 2;
@@ -515,8 +528,8 @@ _WOA_NB = r"""
     const uint row0 = threadgroup_position_in_grid.x * 32 + sg * 4;    // 8 simdgroups x 4 rows
     const uint g = row0 / R;
     float acc[4 * NB];
-    fp8_rows_nb<K, 4, NB>(w, sc, row0, x + g * K, uint(G * K), lane, acc);
-    if (lane < 4) for (int b = 0; b < NB; ++b) yb[b][sg * 4 + lane] = float(bfloat16_t(acc[lane * NB + b]));
+    qmv_shared<float, K, NB, 4, W_VPT, false>(W, row0, 4, x + g * K, lane, acc);
+    if (lane < 4) for (int b = 0; b < NB; ++b) yb[b][sg * 4 + lane] = float(bfloat16_t(acc[b * 4 + lane]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint v = sg; v < uint(NB); v += 8) {
         const float y = yb[v][lane];
@@ -525,21 +538,66 @@ _WOA_NB = r"""
     }
 """
 
-# Batched projections on simdgroup matrices (fp8_mma8; used from decode_moe.MMA_MIN_BATCH
-# vectors). Epilogues are the fp8_rows_nb kernels' own.
+_FOUR_ROW_TILE = r"""
+template <int K, int NB, int KS = 2, int STRIDE = K, bool GROUPED = false, typename F, typename X>
+METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint ks,
+                         threadgroup float* red, threadgroup float* t0, threadgroup float*) {
+    static_assert(NB == 4 && K % 32 == 0);
+    if constexpr (omlx_tile_face<F, K>::value) {
+        using R=typename F::template Runs<K>;
+        constexpr uint LANES=4, PER=32/LANES;
+        uint sub=lane%LANES, rd=lane/LANES;
+        uint start=(ks*(K/32)/KS)*4, stop=((ks+1)*(K/32)/KS)*4;
+        for (int chunk=0;chunk<8;chunk+=PER) {
+            R cursor(matrix,row+chunk+rd);
+            float acc[4]={};
+            for (uint run=start+sub;run<stop;run+=LANES) {
+                auto p=cursor.params(run*8/R::GROUP);
+                auto codes=cursor.fetch(run);
+                float4 w0,w1;
+                for (int j=0;j<4;++j) {
+                    w0[j]=R::weight(p,codes,j);
+                    w1[j]=R::weight(p,codes,j+4);
+                }
+                for (int v=0;v<4;++v) {
+                    auto xp=x+v*STRIDE+run*8;
+                    acc[v]+=dot(w0,float4(xp[0],xp[1],xp[2],xp[3]))+
+                            dot(w1,float4(xp[4],xp[5],xp[6],xp[7]));
+                }
+            }
+            for (int v=0;v<4;++v) {
+                for (int d=LANES/2;d>0;d/=2) acc[v]+=simd_shuffle_down(acc[v],d);
+                uint idx=(chunk+rd)*8+v;
+                if (!sub) {
+                    if constexpr (KS==1) t0[idx]=acc[v];
+                    else red[ks*64+idx]=acc[v];
+                }
+            }
+        }
+        if constexpr (KS>1) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!ks) {
+                uint idx=(lane/4)*8+lane%4;
+                float v=red[idx];
+                for (int z=1;z<KS;++z) v+=red[z*64+idx];
+                t0[idx]=v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    }
+}
+"""
+
+
 _GEMV_FP8_MMA = r"""
-    constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;   // column tiles of <= 8 vectors
+    constexpr int CT = (NB + 7) / 8;
     threadgroup float red[CT * KS * 64], tile[CT][64];
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_index_in_threadgroup;
     const uint r0 = threadgroup_position_in_grid.x * 8;
     const bool in_b = r0 >= uint(NA);                      // uniform per threadgroup
-    if (CT > 1) {   // vectors 8..NB-1 in a second tile from the same weight fragments
-        if (in_b) B_MMA16(K, KS, NB16, wb, sb, bb, r0 - NA, x, uint(K), lane, sg, red, tile[0], tile[CT - 1]);
-        else A_MMA16(K, KS, NB16, wa, sa, ba, r0, x, uint(K), lane, sg, red, tile[0], tile[CT - 1]);
-    } else {
-        if (in_b) B_MMA8(K, KS, NB0, wb, sb, bb, r0 - NA, x, uint(K), lane, sg, red, tile[0]);
-        else A_MMA8(K, KS, NB0, wa, sa, ba, r0, x, uint(K), lane, sg, red, tile[0]);
-    }
+    if (in_b) v41_tile<K, NB, KS, K, true>(B, r0 - NA, x, lane, sg, red, tile[0], tile[CT-1]);
+    else v41_tile<K, NB, KS, K, true>(A, r0, x, lane, sg, red, tile[0], tile[CT-1]);
     for (uint i = tid; i < uint(8 * NB); i += KS * 32) {
         const uint r = i % 8, b = i / 8;
         const float v = tile[b / 8][r * 8 + b % 8];
@@ -548,12 +606,11 @@ _GEMV_FP8_MMA = r"""
     }
 """
 _WQB_ROPE_MMA = r"""
-    constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;   // column tiles of <= 8 vectors
+    constexpr int CT = (NB + 7) / 8;
     threadgroup float red[CT * KS * 64], tile[CT][64];
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_index_in_threadgroup;
     const uint r0 = threadgroup_position_in_grid.x * 8;
-    if (CT > 1) W_MMA16(K, KS, NB16, w, sc, bi, r0, x, uint(K), lane, sg, red, tile[0], tile[CT - 1]);
-    else W_MMA8(K, KS, NB0, w, sc, bi, r0, x, uint(K), lane, sg, red, tile[0]);
+    v41_tile<K, NB, KS>(W, r0, x, lane, sg, red, tile[0], tile[CT-1]);
     for (uint i = tid; i < uint(4 * NB); i += KS * 32) {
         const uint pr = i % 4, b = i / 4;                 // request b, RoPE pair (r0 + 2 pr, +1)
         const threadgroup float* tb = tile[b / 8];
@@ -570,16 +627,13 @@ _WQB_ROPE_MMA = r"""
     }
 """
 _WOA_MMA = r"""
-    constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;   // column tiles of <= 8 vectors
+    constexpr int CT = (NB + 7) / 8;
     // 32 rows (one act_quant group) per threadgroup: 4 row tiles x KS K-splits
     threadgroup float red[4][CT * KS * 64], tl[CT][4][64], yb[NB][32];
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_index_in_threadgroup;
     const uint t = sg / KS, ks = sg % KS, row32 = threadgroup_position_in_grid.x * 32;
     const uint g = row32 / R;
-    if (CT > 1)
-        fp8_mma16<K, KS, NB16>(w, sc, row32 + t * 8, x + g * K, uint(G * K), lane, ks, red[t], tl[0][t], tl[CT - 1][t]);
-    else
-        fp8_mma8<K, KS, NB0>(w, sc, row32 + t * 8, x + g * K, uint(G * K), lane, ks, red[t], tl[0][t]);
+    v41_tile<K, NB, KS, G * K>(W, row32 + t * 8, x + g * K, lane, ks, red[t], tl[0][t], tl[CT-1][t]);
     for (uint i = tid; i < uint(32 * NB); i += 4 * KS * 32) {
         const uint r = i % 32, b = i / 32;
         yb[b][r] = float(bfloat16_t(tl[b / 8][r / 8][(r % 8) * 8 + b % 8]));
@@ -652,32 +706,88 @@ _BATCHED_STRIDES = {
 
 
 @cache
-def kernel(name, formats=()):
-    """The decode kernel ``name``; kernels that read attention projections take their
-    weight formats (decode_moe.weight_format) for the roles A, B (gemv pair) or W (wq_b)."""
+def kernel(name, bindings=(), rows=1, input_groups=1):
+    """Build a decode kernel with its projection roles bound to format faces."""
     specs = {
-        "mix_partial": (["res", "fn", "sub", "post", "comb", "pre_in"], ["partial", "hout", "xpre"], _MIX_PARTIAL),
-        "mix_final": (["partial", "y", "norm_w", "scale", "base", "eps", "hc_eps"], ["mix_out", "xn", "xq"], _MIX_FINAL),
-        "gemv_fp8": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8),
-        "attn_mid": (["qa", "kv", "qnw", "kvnw", "cosv", "sinv", "eps"], ["qr", "qrq", "packed"], _ATTN_MID),
-        "wqb_rope": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE),
-        "woa": (["x", "w", "sc"], ["yq"], _WOA),
+        "mix_partial": (
+            ["res", "fn", "sub", "post", "comb", "pre_in"],
+            ["partial", "hout", "xpre"],
+            _MIX_PARTIAL,
+        ),
+        "mix_final": (
+            ["partial", "y", "norm_w", "scale", "base", "eps", "hc_eps"],
+            ["mix_out", "xn", "xq"],
+            _MIX_FINAL,
+        ),
+        "gemv_fp8": (["x", "A", "B"], ["ya", "yb"], _GEMV_FP8),
+        "attn_mid": (
+            ["qa", "kv", "qnw", "kvnw", "cosv", "sinv", "eps"],
+            ["qr", "qrq", "packed"],
+            _ATTN_MID,
+        ),
+        "wqb_rope": (["x", "W", "cosv", "sinv"], ["y"], _WQB_ROPE),
+        "woa": (["x", "W"], ["yq"], _WOA),
         "hc_post": (["sub", "res", "post", "comb"], ["out"], _HC_POST),
-        "attn_scores": (["q", "window", "pooled", "wi", "ci", "meta", "scalep"], ["S", "BMAX"], _ATTN_SCORES),
-        "attn_pv": (["window", "pooled", "wi", "ci", "meta", "S", "BMAX"], ["PV", "DEN"], _ATTN_PV),
-        "o_merge": (["PV", "DEN", "BMAX", "sink", "meta", "cosv", "sinv"], ["oq"], _O_MERGE),
-        "gemv_fp8_nb": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_NB),
-        "wqb_rope_nb": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_NB),
-        "woa_nb": (["x", "w", "sc"], ["yq"], _WOA_NB),
-        "gemv_fp8_mma": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_MMA),
-        "wqb_rope_mma": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_MMA),
-        "woa_mma": (["x", "w", "sc"], ["yq"], _WOA_MMA),
-        "attn_scores_bq": (["q_all", "window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "scalep"],
-                           ["S_all", "BMAX_all"], _ATTN_SCORES_B),
-        "attn_pv_bq": (["window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "S_all", "BMAX_all"],
-                       ["PV_all", "DEN_all"], _ATTN_PV_B),
-        "o_merge_bq": (["PV_all", "DEN_all", "BMAX_all", "sink", "meta_all", "cosv_all", "sinv_all"],
-                       ["oq_all"], _O_MERGE_B),
+        "attn_scores": (
+            ["q", "window", "pooled", "wi", "ci", "meta", "scalep"],
+            ["S", "BMAX"],
+            _ATTN_SCORES,
+        ),
+        "attn_pv": (
+            ["window", "pooled", "wi", "ci", "meta", "S", "BMAX"],
+            ["PV", "DEN"],
+            _ATTN_PV,
+        ),
+        "o_merge": (
+            ["PV", "DEN", "BMAX", "sink", "meta", "cosv", "sinv"],
+            ["oq"],
+            _O_MERGE,
+        ),
+        "gemv_fp8_nb": (["x", "A", "B"], ["ya", "yb"], _GEMV_FP8_NB),
+        "wqb_rope_nb": (["x", "W", "cosv", "sinv"], ["y"], _WQB_ROPE_NB),
+        "woa_nb": (["x", "W"], ["yq"], _WOA_NB),
+        "gemv_fp8_mma": (["x", "A", "B"], ["ya", "yb"], _GEMV_FP8_MMA),
+        "wqb_rope_mma": (["x", "W", "cosv", "sinv"], ["y"], _WQB_ROPE_MMA),
+        "woa_mma": (["x", "W"], ["yq"], _WOA_MMA),
+        "attn_scores_bq": (
+            [
+                "q_all",
+                "window_all",
+                "pooled_all",
+                "wi_all",
+                "ci_all",
+                "meta_all",
+                "scalep",
+            ],
+            ["S_all", "BMAX_all"],
+            _ATTN_SCORES_B,
+        ),
+        "attn_pv_bq": (
+            [
+                "window_all",
+                "pooled_all",
+                "wi_all",
+                "ci_all",
+                "meta_all",
+                "S_all",
+                "BMAX_all",
+            ],
+            ["PV_all", "DEN_all"],
+            _ATTN_PV_B,
+        ),
+        "o_merge_bq": (
+            [
+                "PV_all",
+                "DEN_all",
+                "BMAX_all",
+                "sink",
+                "meta_all",
+                "cosv_all",
+                "sinv_all",
+            ],
+            ["oq_all"],
+            _O_MERGE_B,
+        ),
     }
     batched = name.endswith("_b") and name[:-2] in _BATCHED_STRIDES
     base = name[:-2] if batched else name
@@ -691,13 +801,33 @@ def kernel(name, formats=()):
         source = prelude + source
     header = _HEADER
     if base.startswith("attn_"):
-        from .packed_attention import _READ
-
         header = _READ + "\n#include <metal_simdgroup_matrix>\n" + _HEADER + _KV_RUN
     full = "v41_decode_" + name
-    if formats:
-        roles = ("W",) if base.startswith("wqb") else ("A", "B")
-        header = format_macros(zip(roles, formats)) + header
-        full += "_" + format_tag(formats)
+    if bindings:
+        shared = name.endswith("_nb")
+        unrolled = shared and unrolled_tile_ok(
+            max(face.vpt for _, face in bindings), 4, rows
+        )
+        matrices = Matrices(unrolled=unrolled, shared_input_groups=input_groups)
+        if shared and not unrolled:
+            full += "_rolled"
+        bound = dict(bindings)
+        names = []
+        for role in inputs:
+            if role in bound:
+                face = bound[role]
+                names.extend(matrices.add(role, face, shared=shared))
+                if shared:
+                    source = source.replace(role + "_VPT", str(face.vpt))
+            else:
+                names.append(role)
+        inputs = names
+        header = matrices.header + (_ACT_HEADER if name.startswith("woa") else "")
+        if name.endswith("_mma"):
+            header += _FOUR_ROW_TILE if rows == 4 else tile_header()
+            if rows == 4:
+                full += "_tile4"
+        source = "using T = bfloat16_t;\n" + matrices.declarations + source
+        full += "_" + "_".join(face.key for _, face in bindings)
     return mx.fast.metal_kernel(name=full, input_names=inputs,
                                 output_names=outputs, source=source, header=header)

@@ -850,6 +850,34 @@ def test_the_shared_rows_skeleton_gives_each_vector_its_rows(k, rows, rps):
 
 
 @metal
+def test_shared_rows_read_one_group_from_each_vector():
+    k = 384
+    operands, xs, want = _vectors(6, k)
+    matrices = kernels.Matrices(shared_input_groups=3)
+    weights = matrices.add("m", _toy("grouped_inputs"), shared=True)
+    project = mx.fast.metal_kernel(
+        name="omlx_test_shared_grouped_inputs",
+        input_names=["x", *weights],
+        output_names=["y"],
+        header=matrices.header,
+        source=matrices.declarations + """
+    float acc[2];
+    qmv_shared<float, K, 2, 1, 8, false>(m, 0, 1, x + K, thread_index_in_simdgroup, acc);
+    if (!thread_index_in_simdgroup) { y[0] = acc[0]; y[1] = acc[1]; }
+""",
+    )
+    got = project(
+        inputs=[xs, *operands],
+        template=[("K", k)],
+        grid=(32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(2,)],
+        output_dtypes=[mx.float32],
+    )[0]
+    assert mx.array_equal(got, want[1::3, 0]).item()
+
+
+@metal
 def test_an_unrolled_shared_rows_skeleton_gives_the_same_rows():
     operands, xs, want = _vectors(4, 512)
     face = _toy("unrolled")

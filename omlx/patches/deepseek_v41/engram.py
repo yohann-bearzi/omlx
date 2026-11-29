@@ -7,9 +7,9 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from ...formats.linear import _FormatLayer
-from .gemv import mxfp8_gemv_each
-from .quantization import QuantizedProjection, quantize_activation
+from .decode_moe import dense_faces
+from .gemv import project_rows
+from .quantization import QuantizedProjection, V41FormatLinear, quantize_activation
 from .storage import DECODE_ROWS, dedupe_tuple_ids
 
 
@@ -137,16 +137,21 @@ class NgramHash:
 
 # Inputs of up to this many rows (batched decode, MTP verify) are projected row by row.
 def _project_each(p, flat):
-    """p applied to each row of flat ([count, k]) on its own, with one weight read for all
-    rows (mxfp8_gemv_each), or None if p is not an MXFP8 projection."""
-    if isinstance(p, _FormatLayer) or not (
-        isinstance(p, QuantizedProjection) and p.mode == "mxfp8" and p.group_size == 32
+    """Project each Engram row independently while sharing reads of the weights."""
+    if not isinstance(p, (QuantizedProjection, V41FormatLinear)):
+        return None
+    dot, _ = dense_faces(p, flat.dtype)
+    if (
+        dot is None
+        or not dot[0].vpt
+        or p.output_dims % 2
+        or mx.default_device() != mx.gpu
     ):
         return None
     x = quantize_activation(flat) if p.quantize_input else flat
-    parts = [mxfp8_gemv_each(x[i : i + 8], p.weight, p.scales) for i in range(0, x.shape[0], 8)]
-    if any(part is None for part in parts):
-        return None
+    parts = [
+        project_rows(x[i : i + 8], *dot, p.output_dims) for i in range(0, x.shape[0], 8)
+    ]
     return parts[0] if len(parts) == 1 else mx.concatenate(parts, 0)
 
 

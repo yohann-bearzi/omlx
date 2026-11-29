@@ -507,13 +507,13 @@ METAL_FUNC void omlx_qmv_shared(
     result[j] = 0;
   }
   for (int k = 0; k < WHOLE; k += L::BLOCK) {
-    omlx_shared_block<K, ROWS, RPS, PARTIAL>(a, valid, x, result);
+    omlx_shared_block<OMLX_INPUT_STRIDE, ROWS, RPS, PARTIAL>(a, valid, x, result);
     a.step();
     x += L::BLOCK;
   }
   if constexpr (LAST > 0) {
     if (simd_lid < uint(LAST)) {
-      omlx_shared_block<K, ROWS, RPS, PARTIAL>(a, valid, x, result);
+      omlx_shared_block<OMLX_INPUT_STRIDE, ROWS, RPS, PARTIAL>(a, valid, x, result);
     }
   }
   OMLX_SHARED_UNROLL
@@ -637,13 +637,19 @@ def unrolled_tile_ok(vpt: int, rps: int, rows_per_group: int) -> bool:
     )
 
 
-def _qmv_shared(unrolled: bool) -> str:
+@cache
+def _qmv_shared(unrolled: bool, input_groups: int = 1) -> str:
     # Pragma-unroll all three block loops (wins -0.37-0.67% at ROWS==4 on both
     # Macs and emits bit-identical AGX code at 2..6-bit ROWS==2), while keeping
     # the pack-fold strictly for ROWS==3 where pragma loses +0.65-0.90% on M5.
     block = _SHARED_UNROLLED if unrolled else _SHARED_LOOPED
     unroll = '_Pragma("clang loop unroll(full)")' if unrolled else ""
-    return (block + _QMV_SHARED).replace("OMLX_SHARED_UNROLL", unroll)
+    stride = "K" if input_groups == 1 else f"{input_groups:d} * K"
+    return (
+        (block + _QMV_SHARED)
+        .replace("OMLX_INPUT_STRIDE", stride)
+        .replace("OMLX_SHARED_UNROLL", unroll)
+    )
 
 
 # The shared-rows skeleton, rolled and unrolled, as a kernel carries it.
@@ -1579,10 +1585,17 @@ static_assert(metal::is_same_v<decltype(type::pair(metal::declval<Pack>(), 0)), 
 class Matrices:
     """The matrices a kernel reads, each under the name its body uses."""
 
-    def __init__(self, unrolled: bool = False, unroll_pairs: bool = False) -> None:
+    def __init__(
+        self,
+        unrolled: bool = False,
+        unroll_pairs: bool = False,
+        *,
+        shared_input_groups: int = 1,
+    ) -> None:
         """``unrolled``: the shared-rows skeleton's loops are unrolled in full,
         where a kernel's arrays then live in registers. ``unroll_pairs``: the
-        rows skeleton's K loop takes the two-at-a-time pragma."""
+        rows skeleton's K loop takes the two-at-a-time pragma. The distance
+        between shared input vectors is shared_input_groups times K."""
         self._faces: dict[str, Dot | Tile | Codes] = {}
         self._names: set[str] = set()
         self._tables = Tables()
@@ -1592,6 +1605,7 @@ class Matrices:
         self._pair: set[Dot] = set()
         self._unrolled = unrolled
         self._unroll_pairs = unroll_pairs
+        self._shared_input_groups = shared_input_groups
 
     def add(
         self,
@@ -1700,7 +1714,11 @@ class Matrices:
         for piece, line, wanted in (
             (_ROWS_SKELETONS[self._unroll_pairs], _ROWS_LINE, rows),
             (_TILE_FACE, _TILE_LINE, tiles),
-            (_SHARED_SKELETONS[self._unrolled], _SHARED_LINE, bool(self._shared)),
+            (
+                _qmv_shared(self._unrolled, self._shared_input_groups),
+                _SHARED_LINE,
+                bool(self._shared),
+            ),
             (_QMV_PAIR_ROWS, _PAIR_LINE, bool(self._pair)),
         ):
             if wanted:

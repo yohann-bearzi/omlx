@@ -563,6 +563,10 @@ PATH_DECISIONS = {
 }
 
 SCOPE_DECISIONS = {
+    ("omlx/patches/deepseek_v41/decode_moe.py", "projection_faces"): (
+        FACE,
+        "tests/test_deepseek_v41_fused_decode.py::test_block_faces",
+    ),
     ("omlx/patches/qwen35_oq_a8.py", "_is_q8_linear"): (
         A8FACE,
         "tests/test_qwen35_oq_a8.py::test_q8_stock_affine_format_mtp_head_not_tagged",
@@ -1017,6 +1021,10 @@ EXPECTED = {
     ("omlx/patches/deepseek_v41/a8.py", "tag_dense_a8"): ("read bits", "read scales"),
     ("omlx/patches/deepseek_v41/decode_fused.py", "_woa_mxfp8"): (
         "quantize-call " "quantize",
+    ),
+    ("omlx/patches/deepseek_v41/decode_moe.py", "projection_faces"): (
+        "read bits",
+        "read group_size",
     ),
     ("omlx/patches/deepseek_v41/language.py", "Expert.__call__.gather"): (
         "read bits",

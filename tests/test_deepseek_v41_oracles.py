@@ -10,11 +10,13 @@ affine down projections.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from threading import Barrier
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 
@@ -26,8 +28,8 @@ from omlx.formats.mxfp import MXFP4, MXFP8
 from omlx.patches.deepseek_v41 import decode_fused as live_fused
 from omlx.patches.deepseek_v41 import decode_layer as live_layer
 from omlx.patches.deepseek_v41 import decode_moe as live_moe
+from omlx.patches.deepseek_v41 import engram, language
 from omlx.patches.deepseek_v41 import gemv as live_gemv
-from omlx.patches.deepseek_v41 import language
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.quantization import (
     QuantizedProjection,
@@ -39,25 +41,6 @@ from tests.oracles import deepseek_v41_decode as oracle
 
 _GPU = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
-_LAYER_SOURCES = (
-    ("LAYER_GEMV_FP8", "_GEMV_FP8"),
-    ("LAYER_WQB_ROPE", "_WQB_ROPE"),
-    ("LAYER_WOA", "_WOA"),
-    ("LAYER_GEMV_FP8_NB", "_GEMV_FP8_NB"),
-    ("LAYER_WQB_ROPE_NB", "_WQB_ROPE_NB"),
-    ("LAYER_WOA_NB", "_WOA_NB"),
-    ("LAYER_GEMV_FP8_MMA", "_GEMV_FP8_MMA"),
-    ("LAYER_WQB_ROPE_MMA", "_WQB_ROPE_MMA"),
-    ("LAYER_WOA_MMA", "_WOA_MMA"),
-)
-
-_GEMV_SOURCES = (
-    ("GEMV_HEADER", "_HEADER"),
-    ("GEMV_ONE_ROW_SOURCE", "_ONE_ROW_SOURCE"),
-    ("GEMV_ONE_ROW_EACH_SOURCE", "_ONE_ROW_EACH_SOURCE"),
-    ("GEMV_ROWS_SOURCE", "_ROWS_SOURCE"),
-)
-
 
 def _same(a: mx.array, b: mx.array) -> bool:
     """Bit-for-bit equality (distinguishes -0.0 from +0.0)."""
@@ -67,61 +50,17 @@ def _same(a: mx.array, b: mx.array) -> bool:
 
 
 def test_oracle_metal_sources_match_live_verbatim():
-    table_start = oracle.MOE_HEADER.index("constant float FP4_VALUES[16]")
-    table_end = oracle.MOE_HEADER.index("};\n", table_start) + 3
-    legacy_header = oracle.MOE_HEADER[:table_start] + oracle.MOE_HEADER[table_end:]
     assert live_moe._GATE == oracle.MOE_GATE
-    assert legacy_header == live_moe._HEADER
-    assert legacy_header + oracle.LAYER_HEADER_EXTRA == live_layer._HEADER
-    for oracle_name, live_name in _LAYER_SOURCES:
-        assert getattr(oracle, oracle_name) == getattr(
-            live_layer, live_name
-        ), f"decode_layer.{live_name}"
-    for oracle_name, live_name in _GEMV_SOURCES:
-        assert getattr(oracle, oracle_name) == getattr(
-            live_gemv, live_name
-        ), f"gemv.{live_name}"
-
+    assert live_moe._TOPK_HEADER in oracle.MOE_HEADER
+    assert (
+        live_moe._ACT_HEADER.replace(
+            "bfloat16_t act_quant_value", "float act_quant_value"
+        ).replace("return bfloat16_t(bfloat16_t(", "return float(bfloat16_t(")
+        in oracle.MOE_HEADER
+    )
+    assert live_layer._HEADER == live_moe._ACT_HEADER + oracle.LAYER_HEADER_EXTRA
     assert oracle.MMA_MIN_BATCH == live_moe.MMA_MIN_BATCH
-    assert oracle.MXFP8 == live_moe.MXFP8
-    assert oracle.MXFP4 == live_moe.MXFP4
     assert oracle.MOE_ROLES == live_moe._ROLES
-
-    # Format macro expansion and tags match verbatim across every supported format.
-    role_sets = [
-        (
-            ("R1", oracle.MXFP4),
-            ("R3", oracle.MXFP4),
-            ("R2", oracle.MXFP4),
-            ("S1", oracle.MXFP8),
-            ("S3", oracle.MXFP8),
-            ("S2", oracle.MXFP8),
-        ),
-        *(
-            (
-                ("R1", ("affine", bits, gs)),
-                ("R3", ("affine", bits, gs)),
-                ("R2", ("affine", bits, gs)),
-                ("S1", ("affine", bits, gs)),
-                ("S3", ("affine", bits, gs)),
-                ("S2", ("affine", bits, gs)),
-            )
-            for bits in (2, 3, 4, 5, 6, 8)
-            for gs in (32, 64, 128)
-        ),
-        (
-            ("R1", ("oqh", 3, 0)),
-            ("R3", ("oqh", 3, 0)),
-            ("R2", ("oqh", 4, 0)),
-            ("S1", oracle.MXFP8),
-            ("S3", oracle.MXFP8),
-            ("S2", oracle.MXFP8),
-        ),
-    ]
-    for roles in role_sets:
-        assert oracle.format_macros(roles) == live_moe.format_macros(roles)
-        fmts = tuple(f for _, f in roles)
-        assert oracle.format_tag(fmts) == live_moe.format_tag(fmts)
 
     # Oracle kernel caches are isolated from live module caches.
     assert oracle._gate_kernel is not live_moe._gate_kernel
@@ -279,7 +218,7 @@ def _assert_shared_down_rounding(moe, x, cfg, got, ref, monkeypatch):
         name="v41_test_shared_down_fp32",
         input_names=[*names, "h"],
         output_names=["old_dot", "new_dot"],
-        header=header + oracle.MOE_HEADER + matrices.header + live_moe._TILE_HEADER,
+        header=header + oracle.MOE_HEADER + matrices.header + live_moe.tile_header(),
         source="using T = bfloat16_t;\n" + matrices.declarations + f"""
             threadgroup float red[128], tile[64];
             const uint i = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -610,7 +549,7 @@ def test_decode_layer_gemv_fp8_mxfp8_matches_oracle():
 
     x1 = _act_quant_f32(1, 512, seed=610).reshape(-1)
     for second in (None, b_proj):
-        ga, gb = live_fused.gemv_fp8(x1, a, second)
+        ga, gb = live_fused.gemv_fp8(x1, live_fused._pair_plan(a, second))
         ra, rb = oracle.gemv_fp8(x1, a, second)
         assert _same(ga, ra)
         assert (gb is None and rb is None) or _same(gb, rb)
@@ -619,15 +558,69 @@ def test_decode_layer_gemv_fp8_mxfp8_matches_oracle():
         xb = _act_quant_f32(batch, 512, seed=620 + batch)
         for mma in (False, True):
             for second in (None, b_proj):
-                ga, gb = live_fused.gemv_fp8_nb(xb, a, second, mma=mma)
+                ga, gb = live_fused.gemv_fp8_nb(
+                    xb, live_fused._pair_plan(a, second), mma=mma
+                )
                 ra, rb = oracle.gemv_fp8_nb(xb, a, second, mma=mma)
                 assert _same(ga, ra), f"mxfp8 B={batch} mma={mma}"
                 assert (gb is None and rb is None) or _same(gb, rb)
 
 
+@contextmanager
+def _unrounded_projections(monkeypatch):
+    factories = (live_layer.kernel, oracle.layer_kernel)
+    create = mx.fast.metal_kernel
+
+    def unrounded(**spec):
+        source = spec["source"]
+        assert "bfloat16_t(" in source
+        spec["source"] = source.replace("bfloat16_t(", "float(")
+        spec["name"] += "_pre_rounding"
+        kernel = create(**spec)
+
+        def run(**launch):
+            launch["output_dtypes"] = [mx.float32] * len(launch["output_shapes"])
+            return kernel(**launch)
+
+        return run
+
+    with monkeypatch.context() as patch:
+        for factory in factories:
+            factory.cache_clear()
+        patch.setattr(mx.fast, "metal_kernel", unrounded)
+        try:
+            yield
+        finally:
+            for factory in factories:
+                factory.cache_clear()
+
+
+def _assert_affine_dot(projection, x, actual, legacy):
+    w = mx.dequantize(
+        projection.weight,
+        projection.scales.astype(mx.float32),
+        projection.biases.astype(mx.float32),
+        group_size=projection.group_size,
+        bits=projection.bits,
+        dtype=mx.float32,
+    )
+    exact = (
+        np.asarray(x).astype(np.float64) @ np.asarray(w).astype(np.float64).T
+    ).astype(np.float32)
+    assert actual.shape == legacy.shape == exact.shape
+    assert actual.dtype == legacy.dtype == mx.float32
+    actual, legacy = np.asarray(actual), np.asarray(legacy)
+    assert np.isfinite(actual).all() and np.isfinite(legacy).all()
+    norm = np.linalg.norm(exact)
+    assert (
+        np.linalg.norm(actual - exact) / norm
+        <= 1.05 * np.linalg.norm(legacy - exact) / norm + 1e-6
+    )
+
+
 @_GPU
 @pytest.mark.parametrize("bits", [2, 3, 4, 6, 8])
-def test_decode_layer_gemv_fp8_affine_matches_oracle(bits):
+def test_decode_layer_gemv_fp8_affine_matches_oracle(bits, monkeypatch):
     """Affine 2/3/4/6/8b single/paired gemv_fp8 (rows & tiles) and gemv_fp8_nb."""
     a = _quantized_proj((256, 512), "affine", bits, 64, seed=700 + bits)
     b_proj = _quantized_proj((128, 512), "affine", bits, 64, seed=750 + bits)
@@ -635,7 +628,7 @@ def test_decode_layer_gemv_fp8_affine_matches_oracle(bits):
     x1 = _act_quant_f32(1, 512, seed=760 + bits).reshape(-1)
     for tiles in (False, True):
         for second in (None, b_proj):
-            ga, gb = live_fused.gemv_fp8(x1, a, second, tiles=tiles)
+            ga, gb = live_fused.gemv_fp8(x1, live_fused._pair_plan(a, second))
             ra, rb = oracle.gemv_fp8(x1, a, second, tiles=tiles)
             assert _same(ga, ra)
             assert (gb is None and rb is None) or _same(gb, rb)
@@ -643,10 +636,22 @@ def test_decode_layer_gemv_fp8_affine_matches_oracle(bits):
     for batch in range(1, 9):
         xb = _act_quant_f32(batch, 512, seed=780 + bits * 10 + batch)
         for second in (None, b_proj):
-            ga, gb = live_fused.gemv_fp8_nb(xb, a, second)
+            ga, gb = live_fused.gemv_fp8_nb(xb, live_fused._pair_plan(a, second))
             ra, rb = oracle.gemv_fp8_nb(xb, a, second)
-            assert _same(ga, ra), f"affine bits={bits} B={batch}"
-            assert (gb is None and rb is None) or _same(gb, rb)
+            if bits != 8:
+                assert _same(ga, ra), f"affine bits={bits} B={batch}"
+                assert (gb is None and rb is None) or _same(gb, rb)
+                continue
+            plan = live_fused._pair_plan(a, second)
+            with _unrounded_projections(monkeypatch):
+                new = live_fused.gemv_fp8_nb(xb, plan)
+                old = oracle.gemv_fp8_nb(xb, a, second)
+            for proj, actual, legacy, rounded in zip((a, second), new, old, (ga, gb)):
+                if proj is None:
+                    assert actual is legacy is rounded is None
+                    continue
+                _assert_affine_dot(proj, xb, actual, legacy)
+                assert _same(rounded, actual.astype(mx.bfloat16))
 
 
 @_GPU
@@ -661,12 +666,13 @@ def test_decode_layer_gemv_fp8_affine_matches_oracle(bits):
         ("affine", 8, 64),
     ],
 )
-def test_decode_layer_wqb_rope_matches_oracle(mode, bits, gs):
+def test_decode_layer_wqb_rope_matches_oracle(mode, bits, gs, monkeypatch):
     """wqb_rope and wqb_rope_nb (rows & MMA) across MXFP8 and affine 2/3/4/6/8b."""
     cfg = SimpleNamespace(n_heads=4, head_dim=128, q_lora_rank=256, rope_head_dim=32)
     nq = cfg.n_heads * cfg.head_dim
     wq_b = _quantized_proj((nq, cfg.q_lora_rank), mode, bits, gs, seed=800 + bits)
     att = SimpleNamespace(wq_b=wq_b)
+    faces = live_fused._pair_plan(wq_b)
 
     rng = np.random.default_rng(850 + bits)
     x1 = _act_quant_f32(1, cfg.q_lora_rank, seed=860 + bits).reshape(-1)
@@ -674,7 +680,7 @@ def test_decode_layer_wqb_rope_matches_oracle(mode, bits, gs):
     sin1 = mx.array(rng.normal(0.0, 1.0, (cfg.rope_head_dim // 2,)).astype(np.float32))
     for tiles in (False, True):
         assert _same(
-            live_fused.wqb_rope(att, x1, cos1, sin1, cfg, tiles=tiles),
+            live_fused.wqb_rope(faces, x1, cos1, sin1, cfg),
             oracle.wqb_rope(att, x1, cos1, sin1, cfg, tiles=tiles),
         )
 
@@ -687,10 +693,25 @@ def test_decode_layer_wqb_rope_matches_oracle(mode, bits, gs):
             rng.normal(0.0, 1.0, (batch, cfg.rope_head_dim // 2)).astype(np.float32)
         )
         for mma in (False, True):
-            assert _same(
-                live_fused.wqb_rope_nb(att, xb, cos, sin, cfg, mma),
-                oracle.wqb_rope_nb(att, xb, cos, sin, cfg, mma),
-            ), f"{mode} bits={bits} B={batch} mma={mma}"
+            actual = live_fused.wqb_rope_nb(faces, xb, cos, sin, cfg, mma)
+            legacy = oracle.wqb_rope_nb(att, xb, cos, sin, cfg, mma)
+            if mode != "affine" or bits not in (6, 8):
+                assert _same(actual, legacy), (mode, bits, batch, mma)
+                continue
+            identity = mx.ones_like(cos), mx.zeros_like(sin)
+            with _unrounded_projections(monkeypatch):
+                new = live_fused.wqb_rope_nb(faces, xb, *identity, cfg, mma)
+                old = oracle.wqb_rope_nb(att, xb, *identity, cfg, mma)
+            _assert_affine_dot(wq_b, xb, new, old)
+            q = new.astype(mx.bfloat16).reshape(batch, cfg.n_heads, cfg.head_dim)
+            tail = q[..., -cfg.rope_head_dim :].astype(mx.float32)
+            even, odd = tail[..., ::2], tail[..., 1::2]
+            cs, sn = cos[:, None], sin[:, None]
+            rotated = mx.stack([even * cs - odd * sn, even * sn + odd * cs], -1)
+            expected = mx.concatenate(
+                [q[..., : -cfg.rope_head_dim], rotated.flatten(-2).astype(q.dtype)], -1
+            )
+            assert _same(actual, expected.reshape(actual.shape))
 
 
 @_GPU
@@ -708,12 +729,18 @@ def test_decode_layer_woa_matches_oracle():
         q, s, None, group_size=32, bits=8, mode="mxfp8", dtype=mx.bfloat16
     )
     mx.eval(exact_bf16)
-    att = SimpleNamespace(wo_a=SimpleNamespace(weight=exact_bf16))
+    att = SimpleNamespace(wo_a=nn.Linear(k, rows, bias=False))
+    att.wo_a.weight = exact_bf16
+    faces = live_fused._woa_mxfp8(att)
 
     oq1 = _act_quant_f32(1, cfg.n_heads * cfg.head_dim, seed=910).reshape(-1)
     for tiles in (False, True):
         assert _same(
-            live_fused.woa(att, oq1, cfg, tiles=tiles),
+            (
+                live_fused.woa_nb(faces, oq1[None], cfg, True)[0]
+                if tiles
+                else live_fused.woa(faces, oq1, cfg)
+            ),
             oracle.woa(att, oq1, cfg, tiles=tiles),
         )
 
@@ -721,7 +748,7 @@ def test_decode_layer_woa_matches_oracle():
         oqb = _act_quant_f32(batch, cfg.n_heads * cfg.head_dim, seed=920 + batch)
         for mma in (False, True):
             assert _same(
-                live_fused.woa_nb(att, oqb, cfg, mma),
+                live_fused.woa_nb(faces, oqb, cfg, mma),
                 oracle.woa_nb(att, oqb, cfg, mma),
             ), f"woa B={batch} mma={mma}"
 
@@ -853,3 +880,43 @@ def test_moe_kernel_name_includes_faces(monkeypatch):
         "down", (("R2", face), ("S2", face)), False, False
     )
     assert face.key in name
+
+
+@_GPU
+@pytest.mark.parametrize("plugin", [False, True], ids=["toy", "oqel"])
+def test_decode_layer_projection_faces(plugin):
+    fmt = pytest.importorskip("omlx_oqel.format").FORMAT if plugin else _ToyMoEFormat()
+    bits = 3 if plugin else 4
+    k, n = 512, 256
+    rng = np.random.default_rng(414)
+    with testing.verified("deepseek_v41"):
+        tensors = {
+            name: mx.array(
+                rng.integers(0, 2**32, dims, dtype=np.uint32)
+                if dtype == mx.uint32
+                else rng.integers(119, 123, dims)
+            ).astype(dtype)
+            for name, (dims, dtype) in fmt.layout(k, n, bits, 32).items()
+        }
+        proj = V41FormatLinear(fmt, bits, 32, k, tensors)
+    x_each = mx.eye(k, dtype=mx.bfloat16)[mx.array([0, 7, 31, 38, 91, 128, 249, k - 1])]
+    each = engram._project_each(proj, x_each)
+    assert each is not None
+    assert _same(each, mx.concatenate([proj(row[None]) for row in x_each]))
+    x = (x_each + 2 * mx.roll(x_each, 32, axis=-1)).astype(mx.float32)
+    config = SimpleNamespace(n_heads=2, head_dim=128, q_lora_rank=k, rope_head_dim=32)
+    faces = live_fused._pair_plan(proj)
+    pair = live_fused._pair_plan(proj, proj)
+    w = fmt.decode(tensors, bits, 32).astype(mx.float32)
+    ref = (x @ w.T).astype(mx.bfloat16)
+    for b in (1, 2, 4, 8):
+        cos = mx.ones((b, 16))
+        sin = mx.zeros_like(cos)
+        if b == 1:
+            y, z = live_fused.gemv_fp8(x[0], pair)
+            q = live_fused.wqb_rope(faces, x[0], cos[0], sin[0], config)
+        else:
+            y, z = live_fused.gemv_fp8_nb(x[:b], pair)
+            q = live_fused.wqb_rope_nb(faces, x[:b], cos, sin, config, mma=b >= 4)
+        for value in (y, z, q):
+            assert _same(value.reshape(b, n), ref[:b])

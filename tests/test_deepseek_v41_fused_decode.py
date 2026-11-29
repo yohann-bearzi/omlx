@@ -10,10 +10,13 @@ oQh routed experts.
 """
 
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 import numpy as np
@@ -21,15 +24,24 @@ import pytest
 from mlx.utils import tree_flatten
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
+from omlx.formats import testing
 from omlx.oqh import format as oqh_format
 from omlx.oqh import quantize as oqh_quantize
 from omlx.oqh.modules import OqhSwitchLinear
-from omlx.patches.deepseek_v41 import decode_fused
+from omlx.patches.deepseek_v41 import decode_fused, gemv
+from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Block, Indexer, LanguageModel
 from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedExpert
-from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
+from omlx.patches.deepseek_v41.quantization import (
+    QuantizedProjection,
+    V41FormatLinear,
+    V41FormatSwitchLinear,
+    pack_activation,
+)
 from tests.test_deepseek_v41 import run_two_ranks
+from tests.test_deepseek_v41_attention_rounding import reference as attention_reference
+from tests.test_deepseek_v41_oracles import _same, _ToyMoEFormat
 
 _NEEDS_OQH = pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 
@@ -139,13 +151,6 @@ def build(seed=4121, fmt="mxfp", **overrides):
     return model
 
 
-def verify_exact(model):
-    """Decode on the verify blocks' kernels, as configure_mtp(True) sets it up."""
-    for layer in model.layers:
-        object.__setattr__(layer, "_omlx_verify_exact", True)
-    return model
-
-
 @pytest.fixture(scope="module")
 def shared_build():
     """Cache build() per arguments. Only for tests that read weights through kernels:
@@ -163,7 +168,7 @@ def shared_build():
 
 # 384 is a tensor-parallel expert slice: its down projection ends in a part-lane step.
 @pytest.mark.parametrize(
-    "fmt,tiles,inter",
+    "fmt,mtp,inter",
     [
         ("mxfp", False, 384),
         ("affine", False, 256),
@@ -172,9 +177,9 @@ def shared_build():
         pytest.param("oqh", True, 256, marks=_NEEDS_OQH),
     ],
 )
-def test_fused_decode_matches_unfused_block(monkeypatch, fmt, tiles, inter):
+def test_fused_decode_matches_unfused_block(monkeypatch, fmt, mtp, inter):
     model = build(fmt=fmt, moe_inter_dim=inter)
-    model = verify_exact(model) if tiles else model
+    model.configure_mtp(mtp, verify_only=True)
     c = model._config
     decode_fused._window_idx.cache_clear()
     assert all(decode_fused.supported(layer, c) for layer in model.layers)
@@ -234,13 +239,13 @@ def test_fused_decode_rejects_unsupported_layouts():
         mx.dequantize(att.wq_b.weight, att.wq_b.scales, None, group_size=32, bits=8, mode="mxfp8", dtype=mx.bfloat16),
         group_size=32, bits=4, mode="mxfp4",
     )
-    att.wq_b = QuantizedProjection(packed, scales, 4, "mxfp4")
+    att.wq_b = QuantizedProjection(packed, scales, 4, "mxfp4", quantize_input=False)
     assert not decode_fused.supported(model.layers[2], c)
-    other = model.layers[3].attn
+    other = layer.attn
     scaled = (other.wo_a.weight.astype(mx.float32) * 1.01).astype(mx.bfloat16)   # off the FP8 grid
     assert not mx.array_equal(scaled, other.wo_a.weight).item()
     other.wo_a.weight = scaled
-    assert not decode_fused.supported(model.layers[3], c)
+    assert not decode_fused.supported(layer, c)
 
 
 def test_offloaded_experts_decode_on_the_unfused_path(tmp_path):
@@ -302,8 +307,7 @@ def test_batched_decode_matches_single_requests(monkeypatch, lengths, fmt):
 
     batch = len(lengths)
     monkeypatch.setattr(decode_moe, "use_mma", lambda nb: False)
-    # Affine batches always run on matrix tiles; so do MXFP8 ones once the drafter verifies.
-    model = verify_exact(build(fmt=fmt)) if fmt == "affine" else build(fmt=fmt)
+    model = build(fmt=fmt)
     batches = []
     real = decode_fused.decode_block_nb
 
@@ -402,7 +406,7 @@ def test_batched_fp8_mma_projection_within_fp32_summation_of_exact(
     att = shared_build().layers[0].attn
     k = att.wq_a.weight.shape[1] * 4
     x = _aq(np.random.default_rng(nb), nb, k)
-    ya, yb = decode_fused.gemv_fp8_nb(x, att.wq_a, att.wkv)
+    ya, yb = decode_fused.gemv_fp8_nb(x, decode_fused._pair_plan(att.wq_a, att.wkv))
     assert names == ["gemv_fp8_mma"]
     X = np.asarray(x).astype(np.float64)
     for proj, y in ((att.wq_a, ya), (att.wkv, yb)):
@@ -420,37 +424,27 @@ def test_batched_fp8_mma_projection_within_fp32_summation_of_exact(
 def test_batched_mma_kernels_match_rows_kernels(monkeypatch, shared_build, nb):
     """Each simdgroup-matrix kernel (wq_b+RoPE, wo_a+act_quant, MoE shared expert) agrees with
     its fp8_rows_nb counterpart up to summation rounding; MoE routing is untouched."""
-    from omlx.patches.deepseek_v41 import decode_layer as DL, decode_moe
+    from omlx.patches.deepseek_v41 import decode_moe
 
     model = shared_build()
     c = model._config
     blk = model.layers[0]
     att = blk.attn
     rng = np.random.default_rng(31 + nb)
-    nq, rows = c.n_heads * c.head_dim, c.o_groups * c.o_lora_rank
+    nq = c.n_heads * c.head_dim
     qrq = _aq(rng, nb, c.q_lora_rank)
     cos = mx.array(rng.normal(0, 1, (nb, c.rope_head_dim // 2)).astype(np.float32))
     sin = mx.array(rng.normal(0, 1, (nb, c.rope_head_dim // 2)).astype(np.float32))
-    ks = decode_fused._mma_split(nq // 8, c.q_lora_rank // 32)
-    tmpl = [("N", nq), ("K", c.q_lora_rank), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb)]
-    q_mma = DL.kernel("wqb_rope_mma", (decode_moe.MXFP8,))(
-        inputs=[qrq, att.wq_b.weight, att.wq_b.scales, decode_moe._biases(att.wq_b), cos, sin], template=tmpl + [("KS", ks)],
-        grid=(nq // 8 * ks * 32, 1, 1), threadgroup=(ks * 32, 1, 1),
-        output_shapes=[(nb * nq,)], output_dtypes=[mx.bfloat16])[0]
-    q_rows = DL.kernel("wqb_rope_nb", (decode_moe.MXFP8,))(
-        inputs=[qrq, att.wq_b.weight, att.wq_b.scales, decode_moe._biases(att.wq_b), cos, sin], template=tmpl,
-        grid=(nq // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
-        output_shapes=[(nb * nq,)], output_dtypes=[mx.bfloat16])[0]
+    q_mma = decode_fused.wqb_rope_nb(
+        decode_fused._pair_plan(att.wq_b), qrq, cos, sin, c, True
+    )
+    q_rows = decode_fused.wqb_rope_nb(
+        decode_fused._pair_plan(att.wq_b), qrq, cos, sin, c, False
+    )
     np.testing.assert_allclose(q_mma.astype(mx.float32), q_rows.astype(mx.float32), rtol=2**-6, atol=1e-6)
     oq = _aq(rng, nb, nq)
-    wq, ws = decode_fused._woa_mxfp8(att)
-    tmpl = [("R", c.o_lora_rank), ("K", nq // c.o_groups), ("G", c.o_groups), ("NB", nb)]
-    y_mma = DL.kernel("woa_mma")(
-        inputs=[oq, wq, ws], template=tmpl + [("KS", 2)], grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(nb * rows,)], output_dtypes=[mx.float32])[0]
-    y_rows = DL.kernel("woa_nb")(
-        inputs=[oq, wq, ws], template=tmpl, grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(nb * rows,)], output_dtypes=[mx.float32])[0]
+    y_mma = decode_fused.woa_nb(decode_fused._woa_mxfp8(att), oq, c, True)
+    y_rows = decode_fused.woa_nb(decode_fused._woa_mxfp8(att), oq, c, False)
     assert np.mean(np.asarray(y_mma) == np.asarray(y_rows)) > 0.99   # act_quant can flip a step at a rounding tie
     x = mx.array(rng.normal(0, 1, (nb, c.dim)).astype(np.float32)).astype(mx.bfloat16)
     out_mma, idx_mma, _ = decode_moe.fused_decode_moe_nb(blk.ffn, x, c)
@@ -474,20 +468,39 @@ def test_second_column_tile_matches_an_eight_vector_tile(shared_build, fmt):
     rng = np.random.default_rng(43)
     x = _aq(rng, 16, c.dim)
     halves = (slice(0, 8), slice(8, 16))
-    wide = decode_fused.gemv_fp8_nb(x, att.wq_a, att.wkv, mma=True)
+    wide = decode_fused.gemv_fp8_nb(
+        x, decode_fused._pair_plan(att.wq_a, att.wkv), mma=True
+    )
     for half in halves:
-        part = decode_fused.gemv_fp8_nb(x[half], att.wq_a, att.wkv, mma=True)
+        part = decode_fused.gemv_fp8_nb(
+            x[half], decode_fused._pair_plan(att.wq_a, att.wkv), mma=True
+        )
         assert all(mx.array_equal(w[half], p).item() for w, p in zip(wide, part))
     qrq = _aq(rng, 16, c.q_lora_rank)
     cos = mx.array(rng.normal(0, 1, (16, c.rope_head_dim // 2)).astype(np.float32))
     sin = mx.array(rng.normal(0, 1, (16, c.rope_head_dim // 2)).astype(np.float32))
-    wide = decode_fused.wqb_rope_nb(att, qrq, cos, sin, c, True)
+    wide = decode_fused.wqb_rope_nb(
+        decode_fused._pair_plan(att.wq_b), qrq, cos, sin, c, True
+    )
     for half in halves:
-        assert mx.array_equal(wide[half], decode_fused.wqb_rope_nb(att, qrq[half], cos[half], sin[half], c, True)).item()
+        assert mx.array_equal(
+            wide[half],
+            decode_fused.wqb_rope_nb(
+                decode_fused._pair_plan(att.wq_b),
+                qrq[half],
+                cos[half],
+                sin[half],
+                c,
+                True,
+            ),
+        ).item()
     oq = _aq(rng, 16, c.n_heads * c.head_dim)
-    wide = decode_fused.woa_nb(att, oq, c, True)
+    wide = decode_fused.woa_nb(decode_fused._woa_mxfp8(att), oq, c, True)
     for half in halves:
-        assert mx.array_equal(wide[half], decode_fused.woa_nb(att, oq[half], c, True)).item()
+        assert mx.array_equal(
+            wide[half],
+            decode_fused.woa_nb(decode_fused._woa_mxfp8(att), oq[half], c, True),
+        ).item()
     h = mx.array(rng.normal(0, 1, (16, c.dim)).astype(np.float32)).astype(mx.bfloat16)
     wide = decode_moe.fused_decode_moe_nb(blk.ffn, h, c, mma=True)[0]
     for half in halves:
@@ -502,7 +515,14 @@ def test_small_batches_keep_rows_kernels(monkeypatch, shared_build):
     real_kernel = decode_layer.kernel
     monkeypatch.setattr(decode_layer, "kernel", lambda name, *f: (names.append(name), real_kernel(name, *f))[1])
     att = shared_build().layers[0].attn
-    decode_fused.gemv_fp8_nb(_aq(np.random.default_rng(3), decode_moe.MMA_MIN_BATCH - 1, att.wq_a.weight.shape[1] * 4), att.wq_a, att.wkv)
+    decode_fused.gemv_fp8_nb(
+        _aq(
+            np.random.default_rng(3),
+            decode_moe.MMA_MIN_BATCH - 1,
+            att.wq_a.weight.shape[1] * 4,
+        ),
+        decode_fused._pair_plan(att.wq_a, att.wkv),
+    )
     assert names == ["gemv_fp8_nb"]
 
 
@@ -511,7 +531,7 @@ def test_affine_codes_read_in_place_are_exact(bits):
     """affine_codes_lane leaves 2- and 4-bit codes masked in place (code j * 2^(bits j)); times
     aff_unit(j) = 2^-(bits j) each is its code exactly, at every lane position, so the rows
     kernels' products q * (x * unit) equal code * x bit for bit."""
-    from omlx.patches.deepseek_v41 import decode_moe
+    from tests.oracles.deepseek_v41_decode import MOE_HEADER
 
     n = 16 if bits == 2 else 8
     source = f"""
@@ -520,8 +540,13 @@ def test_affine_codes_read_in_place_are_exact(bits):
         affine_codes_lane<{bits}>(reinterpret_cast<const device uchar*>(words + i), q);
         for (int j = 0; j < {n}; ++j) out[i * {n} + j] = q[j] * aff_unit<{bits}>(j);
     """
-    kernel = mx.fast.metal_kernel(name=f"v41_test_affine_in_place_{bits}", input_names=["words"],
-                                  output_names=["out"], source=source, header=decode_moe._HEADER)
+    kernel = mx.fast.metal_kernel(
+        name=f"v41_test_affine_in_place_{bits}",
+        input_names=["words"],
+        output_names=["out"],
+        source=source,
+        header=MOE_HEADER,
+    )
     rng = np.random.default_rng(bits)
     codes = rng.integers(0, 1 << bits, (64, n))
     codes[0], codes[1] = 0, (1 << bits) - 1   # all-zero and all-max words
@@ -534,7 +559,7 @@ def test_affine_codes_read_in_place_are_exact(bits):
 def test_paired_weight_decoders_are_exact():
     """fp8_decode4 / fp4_decode8 give every E4M3 / E2M1 code its value times 2^-8 / 2^-14
     (E4M3FN NaN codes 0x7F / 0xFF read as 480, like the e4m3() helper; weights never hold them)."""
-    from omlx.patches.deepseek_v41 import decode_moe
+    from omlx.patches.deepseek_v41 import decode_layer
 
     source = r"""
         const uint i = thread_position_in_grid.x;
@@ -546,8 +571,13 @@ def test_paired_weight_decoders_are_exact():
             for (int j = 0; j < 8; ++j) out4[i * 8 + j] = v[j] * 16384.0f;
         }
     """
-    kernel = mx.fast.metal_kernel(name="v41_test_weight_decoders", input_names=["words8", "words4"],
-                                  output_names=["out8", "out4"], source=source, header=decode_moe._HEADER)
+    kernel = mx.fast.metal_kernel(
+        name="v41_test_weight_decoders",
+        input_names=["words8", "words4"],
+        output_names=["out8", "out4"],
+        source=source,
+        header=decode_layer._READ + decode_layer._KV_RUN,
+    )
     codes = np.arange(256, dtype=np.uint8)
     words8 = codes.view(np.uint32)                                   # code 4i + j at bits 8j of word i
     words4 = np.array([sum(n << (4 * j) for j, n in enumerate(range(8 * w, 8 * w + 8))) for w in range(2)], np.uint32)
@@ -567,8 +597,7 @@ def test_paired_weight_decoders_are_exact():
 @pytest.mark.parametrize("nb", [3, 16])
 def test_batched_moe_matches_single_token_moe(monkeypatch, shared_build, nb, fmt):
     """Without matrix tiles, each token of the batched MoE gets the single-token kernels'
-    output, routing indices and weights bit for bit, also when tokens share experts: the
-    routed kernels dispatch row blocks fastest (see _UP_ROUTED_NB)."""
+    output, routing indices and weights bit for bit, also when tokens share experts."""
     from omlx.patches.deepseek_v41 import decode_moe
 
     monkeypatch.setattr(decode_moe, "use_mma", lambda nb: False)
@@ -637,7 +666,9 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
     """An MTP verify block through the fused kernels gives every token bit for bit the
     logits of decoding it alone, and after a partial rollback the cache continues exactly
     like one that decoded only the accepted tokens."""
-    model = verify_exact(build(fmt=fmt, vocab_size=4096))   # the vocab head kernel (per-row exact) needs >= 4096 rows
+    model = build(
+        fmt=fmt, vocab_size=4096
+    )  # the vocab head kernel (per-row exact) needs >= 4096 rows
     calls = []
     real = decode_fused.decode_block_verify
 
@@ -676,7 +707,7 @@ def test_requests_verified_together_match_their_batched_decode():
     count the caches continue exactly like that batch's."""
     from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 
-    model = verify_exact(build(vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
+    model = build(vocab_size=4096, dspark_target_layer_ids=(2, 3, 4))
     rng = np.random.default_rng(37)
     # One request with a full window, one still filling it; different positions.
     prompts = [rng.integers(3, 60, 11).tolist(), rng.integers(3, 60, 2).tolist()]
@@ -769,15 +800,12 @@ def test_mtp_generation_matches_greedy_with_fused_kernels(monkeypatch):
     [(2, 0), pytest.param(2, 8, id="2-boundary-aligned"), pytest.param(5, 0, id="5-capped-depth")],
 )
 def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, count, align):
-    """Requests decoding with DSpark verify their blocks in one forward and each
-    reproduces its own greedy decoding token for token."""
+    """Each request retains its own anchors and deterministic verify depth in the batch."""
     from mlx_lm.generate import BatchGenerator
 
     from omlx.patches.mlx_lm_mtp import batch_generator
 
     batch_generator.apply()
-    # Affine projections run on matrix tiles alone and in a batch, so each request's greedy
-    # tokens are its single-request ones (batched MXFP8 rows round like batched decode).
     model = build(
         fmt="affine",
         vocab_size=4096,
@@ -789,20 +817,29 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         dspark_markov_rank=32,
     )
     prompts = [[3 + r + j for j in range(9)] for r in range(0, 9 * count, 9)]
-    model.configure_mtp(True, 3)
-    # A fixed depth keeps the batch policy from timing-based parking.
-    model._omlx_mtp_depth_fixed = True
-    expected = []
+    caches = []
     for prompt in prompts:
-        tokens, cache = [], model.make_cache()
-        for s in range(0, len(prompt) - 1, 4):
-            model(mx.array([prompt[s : min(s + 4, len(prompt) - 1)]]), cache=cache)
-        ids = mx.array([prompt[-1:]])
-        for _ in range(8):
-            token = int(mx.argmax(model(ids, cache=cache)[0, -1]).item())
-            tokens.append(token)
-            ids = mx.array([[token]])
-        expected.append(tokens)
+        cache = model.make_cache()
+        for start in range(0, len(prompt) - 1, 4):
+            model(mx.array([prompt[start : start + 4]]), cache=cache)
+        caches.append(cache)
+    if count == 2:
+        expected = []
+        for prompt, cache in zip(prompts, caches):
+            ids = mx.array([prompt[-1:]])
+            tokens = []
+            for _ in range(8):
+                token = int(mx.argmax(model(ids, cache=cache)[0, -1]).item())
+                tokens.append(token)
+                ids = mx.array([[token]])
+            expected.append(tokens)
+    else:
+        batch_cache = [DeepseekV41Cache.merge(list(column)) for column in zip(*caches)]
+        logits = model(mx.array([prompt[-1:] for prompt in prompts]), cache=batch_cache)
+        first_tokens = mx.argmax(logits[:, -1], axis=-1).tolist()
+
+    model.configure_mtp(True, 3)
+    model._omlx_mtp_depth_fixed = True
     together = []
     real = type(model).mtp_verify_rows
 
@@ -820,25 +857,42 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         return real_jobs(jobs)
 
     monkeypatch.setattr(batch_generator, "_dspark_draft_jobs", drafted)
-    generator = BatchGenerator(
-        model, max_tokens=8, prefill_step_size=4, prefill_batch_size=count,
-        sampler=lambda logits: mx.argmax(logits, -1),
-    )
-    result = {}
-    try:
-        uids = generator.insert(prompts)
-        for _ in range(96):
-            _, responses = generator.next()
-            for response in responses:
-                result.setdefault(response.uid, []).append(response.token)
-            if all(len(result.get(uid, [])) >= 8 for uid in uids):
-                break
-    finally:
-        generator.close()
-    assert together and max(shape[0] for shape in together) == count, "the requests must verify in one forward"
-    assert anchored and all(anchored)
-    for uid, want in zip(uids, expected):
-        assert result[uid][:8] == want
+    def generate(batch):
+        together.clear()
+        anchored.clear()
+        generator = BatchGenerator(
+            model,
+            max_tokens=8,
+            prefill_step_size=4,
+            prefill_batch_size=count,
+            sampler=lambda logits: mx.argmax(logits, -1),
+        )
+        try:
+            uids = generator.insert(batch)
+            result = {uid: [] for uid in uids}
+            for _ in range(96):
+                _, responses = generator.next()
+                for response in responses:
+                    result[response.uid].append(response.token)
+                if all(len(tokens) >= 8 for tokens in result.values()):
+                    break
+        finally:
+            generator.close()
+        assert all(len(result[uid]) == 8 for uid in uids)
+        assert any(shape[0] == count for shape in together)
+        assert all(rows * width <= decode_fused.MAX_BATCH for rows, width in together)
+        assert anchored and all(anchored)
+        return [result[uid] for uid in uids], tuple(together)
+
+    tokens, shapes = generate(prompts)
+    if count == 2:
+        assert tokens == expected
+    else:
+        assert [row[0] for row in tokens] == first_tokens
+        assert (count, decode_fused.MAX_BATCH // count) in shapes
+        reversed_tokens, reversed_shapes = generate(prompts[::-1])
+        assert reversed_tokens[::-1] == tokens
+        assert reversed_shapes == shapes
 
 
 # Two pipeline ranks run batched Lightning MTP for two requests (rank 0 holds the head and
@@ -1083,3 +1137,246 @@ def test_fp16_oqh_moe():
     )
     got = decode_fused.DM.fused_decode_moe_nb(moe, x, c, mma=False)[0]
     assert mx.array_equal(got, expected).item()
+
+
+@pytest.mark.parametrize("kind", ["toy", "oqel"])
+def test_block_faces(kind):
+    fmt = (
+        pytest.importorskip("omlx_oqel.format").FORMAT
+        if kind == "oqel"
+        else _ToyMoEFormat()
+    )
+    bits = 3 if kind == "oqel" else 4
+    model = build()
+    blk, c = model.layers[0], model._config
+    rng = np.random.default_rng(430)
+    with testing.verified("deepseek_v41"):
+        for mod, cls, stack, roles in (
+            (blk.attn, V41FormatLinear, (), ("wq_a", "wkv", "wq_b", "wo_b")),
+            (
+                blk.ffn.experts,
+                V41FormatSwitchLinear,
+                (c.n_routed_experts,),
+                ("w1", "w2", "w3"),
+            ),
+            (blk.ffn.shared_experts, V41FormatLinear, (), ("w1", "w2", "w3")),
+        ):
+            for role in roles:
+                p = getattr(mod, role)
+                k, n = p.input_dims, p.output_dims
+                tensors = {}
+                for name, (dims, dtype) in fmt.layout(k, n, bits, 32).items():
+                    shape = (*stack, *dims)
+                    if dtype == mx.uint32:
+                        a = rng.integers(0, 2**32, shape, dtype=np.uint32)
+                    elif dtype == mx.bfloat16:
+                        a = rng.uniform(0.02, 0.06, shape).astype(np.float32)
+                    else:
+                        a = rng.integers(118, 124, shape, dtype=np.uint8)
+                    tensors[name] = mx.array(a).astype(dtype)
+                setattr(mod, role, cls(fmt, bits, 32, k, tensors))
+        assert decode_fused.supported(blk, c)
+        for cell in ("b1", "b2", "b4", "b8", "r2", "r3", "r4", "r5", "r6"):
+            rows = int(cell[1:])
+            b, r = (1, rows) if cell[0] == "r" else (rows, 1)
+            h = mx.array(
+                rng.normal(0, 0.5, (b, r, c.hc_mult, c.dim)).astype(np.float32),
+                mx.bfloat16,
+            )
+            pre = mx.full((b, r, c.hc_mult), 0.25)
+            with patch.object(decode_fused, "supported", return_value=False):
+                ref = [
+                    blk(h[j : j + 1], pre[j : j + 1], DeepseekV41Cache(0), {}, 0, None)
+                    for j in range(b)
+                ]
+                expected = [mx.concatenate(t) for t in zip(*ref)]
+            with patch.object(
+                decode_fused.DM,
+                "dense_faces",
+                side_effect=AssertionError("warm block rebound a projection"),
+            ):
+                if cell == "b1":
+                    got = decode_fused.decode_block(
+                        blk, h, pre, DeepseekV41Cache(0), {}, 0, c
+                    )
+                elif cell[0] == "b":
+                    got = decode_fused.decode_block_nb(
+                        blk,
+                        h,
+                        pre,
+                        [DeepseekV41Cache(0) for _ in range(b)],
+                        [{} for _ in range(b)],
+                        [0] * b,
+                        c,
+                    )
+                else:
+                    ca = DeepseekV41Cache(0)
+                    ca._mtp_verify_state = {}
+                    got = decode_fused.decode_block_verify(blk, h, pre, ca, {}, 0, c)
+            err = []
+            for x, y in zip(got, expected):
+                assert x.shape == y.shape and x.dtype == y.dtype
+                x, y = x.astype(mx.float32), y.astype(mx.float32)
+                err.append((mx.max(mx.abs(x - y)) / mx.max(mx.abs(y))).item())
+            assert max(err) < 0.05
+
+
+def test_mtp_does_not_downgrade_single_token_decode():
+    model = build(
+        preserve_mtp=True,
+        n_mtp_layers=1,
+        dspark_block_size=5,
+        dspark_target_layer_ids=(4,),
+        dspark_n_routed_experts=2,
+        dspark_n_activated_experts=1,
+        dspark_markov_rank=32,
+    )
+    model.configure_mtp(True)
+    blk, c = model.layers[0], model._config
+    h = mx.ones((1, 1, c.hc_mult, c.dim), mx.bfloat16)
+    pre = mx.full((1, 1, c.hc_mult), 0.25)
+    with (
+        patch.object(
+            decode_fused.DM, "fused_decode_moe", wraps=decode_fused.DM.fused_decode_moe
+        ) as single,
+        patch.object(
+            decode_fused.DM,
+            "fused_decode_moe_nb",
+            side_effect=AssertionError("batched one-token MoE"),
+        ),
+    ):
+        mx.eval(decode_fused.decode_block(blk, h, pre, DeepseekV41Cache(0), {}, 0, c))
+    assert single.call_count == 1
+
+
+def test_legacy_format_macros_deleted():
+    for module, removed in (
+        (
+            decode_fused.DM,
+            (
+                "weight_format",
+                "format_macros",
+                "format_tag",
+                "fp8_rows",
+                "fp4_rows",
+                "aff8_rows",
+                "aff16_rows",
+                "fp8_mma",
+                "aff_mma",
+            ),
+        ),
+        (gemv, ("_HEADER", "_ONE_ROW", "_ROWS_SOURCE")),
+    ):
+        source = Path(module.__file__).read_text()
+        assert [name for name in removed if name in source] == []
+
+
+def test_block_plan_concurrent_first_launch_and_repeatability():
+    model = build()
+    blk, c = model.layers[0], model._config
+    reference = build().layers[0]
+    rng = np.random.default_rng(802)
+    h = mx.array(
+        rng.normal(size=(8, 1, c.hc_mult, c.dim)).astype(np.float32), mx.bfloat16
+    )
+    pre = mx.full((8, 1, c.hc_mult), 0.25)
+    w = mx.array(rng.normal(size=(256, 4096)).astype(np.float32), mx.bfloat16)
+    packed, scales = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")
+    x = mx.array(rng.normal(size=(5, 4096)).astype(np.float32), mx.float16)
+    mx.eval(h, pre, packed, scales, x)
+
+    def forward(block, b):
+        caches = [DeepseekV41Cache(0) for _ in range(b)]
+        if b == 1:
+            out = decode_fused.decode_block(block, h[:1], pre[:1], caches[0], {}, 0, c)
+        else:
+            out = decode_fused.decode_block_nb(
+                block, h[:b], pre[:b], caches, [{} for _ in caches], [0] * b, c
+            )
+        y = gemv.mxfp8_gemv(x[:1] if b == 1 else x, packed, scales)
+        return (*out, y)
+
+    expected = {b: forward(reference, b) for b in (1, 2, 4, 8)}
+    mx.eval(expected)
+    barrier = Barrier(2)
+    with patch.object(
+        decode_fused, "_make_block_plan", wraps=decode_fused._make_block_plan
+    ) as bind:
+
+        def worker(batches):
+            with mx.stream(mx.new_thread_local_stream(mx.gpu)):
+                barrier.wait()
+                for _ in range(100):
+                    for b in batches:
+                        assert all(
+                            _same(a, r) for a, r in zip(forward(blk, b), expected[b])
+                        )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(worker, ((1, 4), (2, 8))))
+        assert bind.call_count == 1
+
+
+@pytest.mark.parametrize("pooled_count", [0, 512, 4096, 32768, 131072])
+def test_split_attention_d5(monkeypatch, pooled_count):
+    c = config()
+    rng = np.random.default_rng(203)
+    shape = (1, 1, c.n_heads, c.head_dim)
+    q = mx.array(rng.normal(size=shape).astype(np.float32), mx.bfloat16)
+    window = pack_activation(
+        mx.array(rng.normal(size=(1, 128, c.head_dim)).astype(np.float32))
+    )
+    # Selection reads a sparse subset of compressed rows at each context length.
+    if pooled_count:
+        row = mx.array(rng.normal(size=(1, 128, c.head_dim)).astype(np.float32))
+        pooled = mx.tile(pack_activation(row, 4, 16, True), (1, pooled_count // 128, 1))
+    else:
+        pooled = mx.zeros((1, 0, c.head_dim // 2 + c.head_dim // 16), mx.uint8)
+    ids = rng.choice(pooled_count, min(97, pooled_count), replace=False).astype(
+        np.int32
+    )
+    wi, ci = mx.arange(128)[None, None], mx.array(ids)[None, None]
+    sink = mx.linspace(-3, 3, c.n_heads)
+    trig = mx.zeros((c.rope_head_dim // 2,))
+    # Observe the attention core just before the BF16, RoPE and act_quant epilogue.
+    merge = decode_fused.DL._O_MERGE
+    with monkeypatch.context() as patcher:
+        patcher.setattr(
+            decode_fused.DL,
+            "_O_MERGE",
+            merge[: merge.index("    float v = float(bfloat16_t(acc / den))")]
+            + "    oq[idx] = acc / den;",
+        )
+        decode_fused.DL.kernel.cache_clear()
+        try:
+            for mask in (False, True):
+                iw = mx.full(wi.shape, -1, mx.int32) if mask else wi
+                ic = mx.full(ci.shape, -1, mx.int32) if mask else ci
+                got = decode_fused.split_attention(
+                    q.flatten(), window, pooled, iw, ic, sink, trig, trig, c
+                ).reshape(shape)
+                if mask:
+                    np.testing.assert_array_equal(
+                        np.asarray(got), np.zeros(shape, np.float32)
+                    )
+                    continue
+                args = (
+                    q.astype(mx.float32),
+                    window,
+                    pooled,
+                    iw,
+                    ic,
+                    sink,
+                    c.head_dim**-0.5,
+                )
+                exact = np.asarray(
+                    attention_reference(*args, round_probabilities=False)
+                )
+                rounded = np.asarray(attention_reference(*args))
+                norm = np.linalg.norm(exact)
+                assert (
+                    np.linalg.norm(np.asarray(got) - exact) / norm
+                    <= 1.05 * np.linalg.norm(rounded - exact) / norm + 1e-6
+                )
+        finally:
+            decode_fused.DL.kernel.cache_clear()

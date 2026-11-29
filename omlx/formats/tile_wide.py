@@ -133,6 +133,46 @@ def kernel(face):
     )
 
 
+_SIXTEEN_LANES = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint row = threadgroup_position_in_grid.y * 8 + simdgroup_index_in_threadgroup * 4
+                     + (lane / 16) * 2;
+    using R = decltype(w)::Runs<K>;
+    static_assert(R::RUN == 8 && K % 32 == 0);
+    float total[2][M] = {};
+    for (int r = 0; r < 2; ++r) {
+        R runs(w, min(row + r, uint(N - 1)));
+        for (uint g = lane % 16; g < K / 32; g += 16) {
+            float group[M] = {};
+            for (uint j = 0; j < 4; ++j) {
+                uint k = 32 * g + 8 * j;
+                auto params = runs.params(k / R::GROUP);
+                auto codes = runs.fetch(k / 8);
+                for (uint h = 0; h < 8; h += 4) {
+                    float4 weights;
+                    for (uint i = 0; i < 4; ++i) weights[i] = R::weight(params, codes, h + i);
+                    for (uint m = 0; m < M; ++m)
+                        group[m] += dot(weights, float4(x[m*K+k+h], x[m*K+k+h+1], x[m*K+k+h+2], x[m*K+k+h+3]));
+                }
+            }
+            for (int m = 0; m < M; ++m) total[r][m] += group[m];
+        }
+        for (int m = 0; m < M; ++m) {
+            float v = total[r][m];
+            for (int d = 8; d; d /= 2) v += simd_shuffle_down(v, d);
+            if (!(lane % 16) && row + r < N) y[m*N + row + r] = T(v);
+        }
+    }
+"""
+
+
+def sixteen_lane_kernel(face):
+    """A 16-lane reduction over groups of 32, with two adjacent outputs per half SIMD."""
+    return kernels.face_kernel(
+        "omlx_format_wide16", ("x", "w"), {"w": face}, ("y",), "", _SIXTEEN_LANES
+    )
+
+
 def layout(rows):
     tiles = (rows + 4) // 5
     vectors = (rows + tiles - 1) // tiles

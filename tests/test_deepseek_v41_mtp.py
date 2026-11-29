@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 from test_deepseek_v41 import load_reference_weights, tiny
 
+from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.language import LanguageModel
+from tests.test_deepseek_v41_fused_decode import build
 
 
 def mtp_config(**kwargs):
@@ -344,7 +346,6 @@ def test_interleaved_prefills_keep_their_dspark_contexts():
     ]
 
 
-
 @pytest.mark.parametrize("prompts", [([3, 4, 5, 6], [7, 8, 9, 10]), ([3, 4, 5, 6, 7, 8], [9, 10]), ([3], [4, 5, 6], [7, 8])])
 def test_dspark_stages_batched_across_requests_match_each_request(prompts):
     model = LanguageModel(mtp_config())
@@ -380,3 +381,47 @@ def test_dspark_stages_batched_across_requests_match_each_request(prompts):
         for ring, other in zip(expected, actual):
             assert other.offset == ring.offset
             np.testing.assert_allclose(other.keys, ring.keys, atol=2e-5, rtol=2e-4)
+
+
+@pytest.mark.parametrize("keep", range(6))
+def test_verify_commit_keeps_its_own_packed_rows(keep):
+    model = build(vocab_size=4096, dspark_target_layer_ids=(2, 3, 4))
+    prompt = mx.array([[3, 4, 5, 6, 7, 8, 9]])
+    tokens = mx.array([[13, 17, 19, 23, 29]])
+
+    def prefill():
+        cache = model.make_cache()
+        mx.eval(model(prompt, cache=cache))
+        return cache
+
+    serial, verified = prefill(), prefill()
+    replicas = [prefill() for _ in range(tokens.shape[1])]
+    same_width = [DeepseekV41Cache.merge(list(column)) for column in zip(*replicas)]
+    mx.eval(model(tokens, cache=verified, target_verify=True))
+    assert model.mtp_partial_rollback(verified, keep, tokens.shape[1])
+    for j in range(keep):
+        token = tokens[:, j : j + 1]
+        mx.eval(model(token, cache=serial))
+        mx.eval(model(mx.repeat(token, tokens.shape[1], axis=0), cache=same_width))
+    for actual, wide, single in zip(verified, same_width, serial):
+        expected = wide.extract(0)
+        assert (
+            actual.size() == expected.size() == single.size() == prompt.shape[1] + keep
+        )
+        for field in ("left_padding", "lengths"):
+            np.testing.assert_array_equal(
+                getattr(actual, field), getattr(expected, field)
+            )
+        assert len(actual.cache) == len(expected.cache) == len(single.cache)
+        for i, (a, v, s) in enumerate(zip(actual.cache, expected.cache, single.cache)):
+            if a is None:
+                assert v is s is None
+                continue
+            assert a.shape == v.shape and a.dtype == v.dtype
+            np.testing.assert_array_equal(a.view(mx.uint8), v.view(mx.uint8))
+            if i in _PACKED_SLOTS:
+                _assert_packed_close(a, s, *_PACKED_SLOTS[i])
+            else:
+                np.testing.assert_allclose(
+                    a.astype(mx.float32), s.astype(mx.float32), rtol=1e-5, atol=1e-6
+                )

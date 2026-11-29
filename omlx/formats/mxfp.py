@@ -192,12 +192,13 @@ struct Tile {
   template <int K> struct Runs {
     static constant constexpr int RUN = 8, GROUP = 32;
     static_assert(K % GROUP == 0);
-    using Codes = __CODES__;
+    using Packed = __CODES__;
+    struct Codes { float values[8]; };
     struct P { float factor; uchar slow; };
-    const device Codes* w;
+    const device Packed* w;
     const device uchar* s;
     Runs(Tile m, size_t row)
-      : w((const device Codes*)m.codes + row * (K / RUN)),
+      : w((const device Packed*)m.codes + row * (K / RUN)),
         s(m.scales + row * (K / GROUP)) {}
     P params(int g) const {
       uint e = s[g];
@@ -207,13 +208,28 @@ struct Tile {
           : ((slow == 0 ? e + SHIFT : slow == 1 ? e + SHIFT + 16u : e) << 23);
       return {as_type<float>(bits), slow};
     }
-    Codes fetch(int run) const { return w[run]; }
-    __OMLX_READ_WEIGHT__ {
-      uint word = __WORD__;
-      float v = pair(word >> (BITS * (i % HALF_WORD)))[(i / HALF_WORD) % 2];
-      float w = v * p.factor;
-      return __builtin_expect(!p.slow, 1) ? w : tile_slow(w, p.slow);
+    static void unpack(Packed q, thread Codes& out) {
+      for (int i = 0; i < RUN; ++i) {
+        uint word = __WORD__;
+        out.values[i] = pair(word >> (BITS * (i % HALF_WORD)))[(i / HALF_WORD) % 2];
+      }
     }
+    __attribute__((noinline)) static Codes slow_run(P p, Packed q) {
+      Codes out;
+      unpack(q, out);
+      for (int i = 0; i < RUN; ++i) out.values[i] = tile_slow(out.values[i] * p.factor, p.slow);
+      return out;
+    }
+    Codes fetch(int run) const {
+      P p = params(run / (GROUP / RUN));
+      Packed q = w[run];
+      if (__builtin_expect(bool(p.slow), 0)) return slow_run(p, q);
+      Codes out;
+      unpack(q, out);
+      for (int i = 0; i < RUN; ++i) out.values[i] *= p.factor;
+      return out;
+    }
+    __OMLX_READ_WEIGHT__ { return q.values[i]; }
   };
 };
 """

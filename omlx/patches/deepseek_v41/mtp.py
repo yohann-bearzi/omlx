@@ -67,12 +67,6 @@ class DSparkMixin:
         self._omlx_mtp_rowwise_unsupported = True
         self._omlx_mtp_independent_verify = True
         self._omlx_mtp_depth = max(1, min(depth, self._config.dspark_block_size))
-        # One-token decode then runs the kernels of verify blocks (decode_fused), so a
-        # verified draft gets the logits that decoding it alone gives.
-        for layer in getattr(self, "layers", ()):
-            # A pipeline stage holds None in place of other ranks' layers.
-            if layer is not None:
-                object.__setattr__(layer, "_omlx_verify_exact", bool(enabled))
 
     def make_mtp_depth_controller(self, depth):
         return AcceptanceDepthController(depth)
@@ -178,8 +172,8 @@ class DSparkMixin:
         stash = getattr(cache[0], "_mtp_draft_stash", None)
         if stash is None:
             return accepted == num_drafts
-        inputs, snapshots, before, verify_states = stash
-        if inputs.shape[1] != num_drafts + 1:
+        inputs, snapshots, before, verify_states, confirmed = stash
+        if inputs.shape[1] != num_drafts + confirmed:
             return False
         if any(item.size() != before + inputs.shape[1] for item in cache):
             return False
@@ -188,7 +182,11 @@ class DSparkMixin:
             return True
         # Commit the already-computed causal prefix, including projections that
         # became an incomplete compression group after rejecting later tokens.
-        count = accepted + 1
+        count = accepted + confirmed
+        if count == 0:
+            for item, (slots, padding, lengths) in zip(cache, snapshots):
+                item.cache, item.left_padding, item.lengths = slots, padding, lengths
+            return True
         end = before + count
         history = None
         if self._hasher is not None:
@@ -270,10 +268,22 @@ class DSparkMixin:
             **kwargs,
         )
         if verify and rows == 1:
-            cache[0]._mtp_draft_stash = (input_ids, snapshots, before, verify_states)
+            cache[0]._mtp_draft_stash = (
+                input_ids,
+                snapshots,
+                before,
+                verify_states,
+                n_confirmed,
+            )
         elif verify:
             cache[0]._mtp_row_stashes = [
-                (input_ids[r : r + 1], snapshots[r], before[r], verify_states[r])
+                (
+                    input_ids[r : r + 1],
+                    snapshots[r],
+                    before[r],
+                    verify_states[r],
+                    n_confirmed,
+                )
                 for r in range(rows)
             ]
         if prime:
