@@ -1876,8 +1876,8 @@ _COARSE_HEADS_LOCK = threading.RLock()
 
 
 def _drop_coarse_head(key: int) -> None:
-    with _COARSE_HEADS_LOCK:
-        _COARSE_HEADS.pop(key, None)
+    # GC may run on a _WARM_POOL worker awaited under _COARSE_HEADS_LOCK.
+    _COARSE_HEADS.pop(key, None)
 
 
 class _CoarseDraftHead:
@@ -2112,7 +2112,13 @@ def _quantize_mtp_fc(mtp, *, as_format: bool = False) -> None:
         mtp.fc = layer
         mx.eval(mtp.fc.parameters())
         for future in warm_existing_dense(layer, dtypes=(fc.weight.dtype,)) or ():
-            future.result()
+            try:
+                future.result()
+            except Exception:
+                logger.warning(
+                    "MTP fc Metal warm failed; proving at first use",
+                    exc_info=True,
+                )
         warm_model_dispatch(
             layer,
             dtypes=(fc.weight.dtype,),

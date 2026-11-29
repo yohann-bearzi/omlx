@@ -8,8 +8,12 @@ import copy
 import gc
 import importlib.util
 import json
+import logging
 import sys
+from concurrent.futures import Future
+from threading import Thread
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -6764,6 +6768,8 @@ def test_coarse_draft_head_builds_and_rescores_format_linear_affine_and_plugin(
     mx.eval(x1, fc_ref)
 
     # Concurrent first call outside format_load.loading() (Rule 14).
+    spy = Mock(side_effect=bg.warm_model_dispatch)
+    monkeypatch.setattr(bg, "warm_model_dispatch", spy)
     gate = Barrier(2)
 
     def build(target_lang):
@@ -6790,6 +6796,9 @@ def test_coarse_draft_head_builds_and_rescores_format_linear_affine_and_plugin(
     assert head1 is not None and head2 is not None
     assert head1.coarse is head2.coarse
     assert w1 or w2
+    spy.assert_called_once()
+    assert spy.call_args.kwargs["decode_batch_sizes"] == (2, 4)
+    assert spy.call_args.kwargs["verify_rows"] == (2, 3, 4)
     assert isinstance(lang.mtp.fc, FormatLinear)
     assert not isinstance(lang.mtp.fc, nn.QuantizedLinear)
     assert (lang.mtp.fc.bits, lang.mtp.fc.group_size) == (4, 64)
@@ -6887,6 +6896,51 @@ def test_coarse_draft_head_declines_unstackable_format_linear(tmp_path, monkeypa
 
     assert bg._coarse_draft_head(lang) is None
     assert type(lang.mtp.fc) is nn.Linear
+
+
+def test_drop_coarse_head_takes_no_lock(monkeypatch):
+    monkeypatch.setitem(bg._COARSE_HEADS, -1, object())
+    worker = Thread(target=bg._drop_coarse_head, args=(-1,), daemon=True)
+    with bg._COARSE_HEADS_LOCK:
+        worker.start()
+        worker.join(timeout=2)
+        done = not worker.is_alive()
+    worker.join()
+    assert done and -1 not in bg._COARSE_HEADS
+
+
+def test_quantize_mtp_fc_survives_failed_warm(monkeypatch, caplog):
+    class Mtp(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(256, 128, bias=False)
+
+    mtp = Mtp()
+    mtp.fc.weight = mtp.fc.weight.astype(mx.bfloat16)
+    mx.eval(mtp.fc.weight)
+
+    failed = Future()
+    failed.set_exception(RuntimeError("metal"))
+    drained = []
+
+    class _OkFuture:
+        def result(self):
+            drained.append(True)
+
+    monkeypatch.setattr(
+        bg, "warm_existing_dense", lambda *_a, **_k: [failed, _OkFuture()]
+    )
+    with caplog.at_level(
+        logging.WARNING, logger="omlx.patches.mlx_lm_mtp.batch_generator"
+    ):
+        bg._quantize_mtp_fc(mtp, as_format=True)
+
+    assert type(mtp.fc) is bg.FormatLinear
+    assert drained == [True]
+    assert "MTP fc Metal warm failed; proving at first use" in caplog.text
+    out = mtp.fc(mx.ones((1, 1, 256), dtype=mx.bfloat16))
+    mx.eval(out)
+    assert out.shape == (1, 1, 128)
 
 
 def test_coarse_draft_head_declines_transformed_format_linear(tmp_path, monkeypatch):

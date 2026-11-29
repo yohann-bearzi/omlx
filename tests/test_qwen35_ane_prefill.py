@@ -3610,6 +3610,33 @@ def test_ane_prefill_refuses_plugin_format_linear_and_declines_affine_format_lin
     assert "format layers" in caplog.text
     assert getattr(affine_model, "_omlx_ane_prefill_state", None) is None
 
+    class _MixedMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = affine_lin
+            self.up_proj = nn.Linear(256, 128, bias=False)
+            self.down_proj = nn.Linear(128, 256, bias=False)
+
+    class _FloatMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(256, 128, bias=False)
+            self.up_proj = nn.Linear(256, 128, bias=False)
+            self.down_proj = nn.Linear(128, 256, bias=False)
+
+    class _MixedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp0 = _MixedMLP()
+            self.mlp1 = _FloatMLP()
+
+    mixed = _MixedModel()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omlx.patches.qwen35_ane_prefill"):
+        assert ane_patch.enable_qwen35_ane_prefill(mixed) == 0
+    assert "1 dense MLP module(s) use format layers" in caplog.text
+    assert getattr(mixed, "_omlx_ane_prefill_state", None) is None
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("engine_kind", ["batched", "vlm"])
