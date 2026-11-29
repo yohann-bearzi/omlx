@@ -1548,6 +1548,8 @@ def warm_model_dispatch(
     from ..patches import m5_gather_qmm
 
     group_rows = tuple(dict.fromkeys(b * s for b in (1, *batches) for s in verifies))
+    if verifies:
+        group_rows = tuple(dict.fromkeys((*group_rows, 4, 5, 6, 7, 8)))
     down_rows = (
         tuple(m for m in group_rows if m >= qwen35_verify_qmm._SG8_SINGLE_MIN_ROWS_NAX)
         if group_rows and qwen35_verify_qmm.is_nax_available()
@@ -1568,6 +1570,7 @@ def warm_model_dispatch(
             continue
 
         if group_rows and isinstance(mod, nn.Module):
+            fused = False
             for names, grouped in (
                 (("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"), True),
                 (("q_proj", "k_proj", "v_proj"), True),
@@ -1580,14 +1583,21 @@ def warm_model_dispatch(
                     group_dtypes = _layer_warm_dtypes(
                         group[0], model_dtype, explicit, fp16_recast=fp16_recast
                     )
-                    qwen35_verify_qmm.warm_grouped_sg8(
+                    bound = qwen35_verify_qmm.warm_grouped_sg8(
                         group,
                         group_rows,
                         group_dtypes,
                         warmed_groups,
                         grouped=grouped,
                     )
-            if down_rows and "down_proj" in mod and not hasattr(mod, "switch_mlp"):
+                    if not grouped:
+                        fused = bound
+            if (
+                fused
+                and down_rows
+                and "down_proj" in mod
+                and not hasattr(mod, "switch_mlp")
+            ):
                 down = mod.get("down_proj")
                 if (
                     isinstance(down, FormatLinear)

@@ -3595,6 +3595,87 @@ def test_ane_prefill_refuses_plugin_format_linear_and_declines_affine_format_lin
     with pytest.raises(FormatRefusedError, match="toy_ane_plugin"):
         ane_patch.enable_qwen35_ane_prefill(_PluginGDN(), gdn=True)
 
+    # Non-affine refusal must fire before checking ANE availability.
+    def fail_avail():
+        pytest.fail("ane_available must not be called before format refusal")
+
+    monkeypatch.setattr(fast, "ane_available", fail_avail)
+    with pytest.raises(FormatRefusedError, match="toy_ane_plugin"):
+        ane_patch.enable_qwen35_ane_prefill(_PluginMLP())
+    monkeypatch.setattr(fast, "ane_available", lambda: True)
+
     affine_model = _AffineFormatMLP()
     assert ane_patch.enable_qwen35_ane_prefill(affine_model) == 0
     assert getattr(affine_model, "_omlx_ane_prefill_state", None) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_kind", ["batched", "vlm"])
+async def test_engine_start_propagates_ane_format_refused_error(
+    tmp_path, monkeypatch, engine_kind
+):
+    import json
+    from types import SimpleNamespace
+
+    from omlx.formats import FormatRefusedError
+    from omlx.model_settings import ModelSettings
+    from omlx.patches import qwen35_ane_prefill as ane_patch
+    from omlx.utils import model_loading
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5"}), encoding="utf-8"
+    )
+    want = FormatRefusedError("ane plugin refused", mode="toy_ane_plugin")
+    monkeypatch.setattr(
+        ane_patch,
+        "enable_qwen35_ane_prefill",
+        lambda *_a, **_k: (_ for _ in ()).throw(want),
+    )
+    monkeypatch.setattr(
+        model_loading, "maybe_apply_pre_load_patches", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        model_loading, "maybe_load_custom_quantization", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(model_loading, "materialize_lazy_state", lambda *_a, **_k: None)
+    monkeypatch.setattr(model_loading, "apply_activation_fp16", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        model_loading, "apply_post_load_transforms", lambda m, *_a, **_k: m
+    )
+
+    dummy_model = SimpleNamespace(
+        named_modules=lambda: [], config=SimpleNamespace(model_type="qwen3_5")
+    )
+    dummy_tok = SimpleNamespace(chat_template=None)
+    settings = ModelSettings(qwen35_ane_prefill_enabled=True)
+
+    if engine_kind == "batched":
+        from omlx.engine import batched as batched_mod
+        from omlx.patches import qwen35_moe_routed_decode as routed_mod
+
+        monkeypatch.setattr(
+            model_loading,
+            "lm_load_compat",
+            lambda *_a, **_k: (dummy_model, dummy_tok),
+        )
+        monkeypatch.setattr(routed_mod, "warm_moe_model", lambda *_a, **_k: None)
+        engine = batched_mod.BatchedEngine(str(tmp_path), model_settings=settings)
+    else:
+        import mlx_vlm.utils as vlm_utils
+
+        from omlx.engine import vlm as vlm_mod
+        from omlx.patches import format_load as fl_mod
+
+        monkeypatch.setattr(
+            vlm_utils,
+            "load",
+            lambda *_a, **_k: (dummy_model, SimpleNamespace(tokenizer=dummy_tok)),
+        )
+        monkeypatch.setattr(vlm_mod, "_patch_video_processor_bug", lambda: None)
+        monkeypatch.setattr(vlm_mod, "apply_pixtral_torch_free_patch", lambda: None)
+        monkeypatch.setattr(fl_mod, "check_loaded", lambda *_a, **_k: None)
+        engine = vlm_mod.VLMBatchedEngine(str(tmp_path), model_settings=settings)
+
+    with pytest.raises(FormatRefusedError) as caught:
+        await engine.start()
+    assert caught.value is want

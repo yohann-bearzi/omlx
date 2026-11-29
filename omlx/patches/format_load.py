@@ -1050,7 +1050,7 @@ def _format_mode(config) -> str | None:
 # layers instead of MLX's own quantized layers. Checked once at load before
 # any layer is built; fail-closed on format-marked checkpoints of unlisted
 # families.
-PORTED: frozenset[str] = frozenset({"qwen4_exp", "deepseek_v41"})
+PORTED: frozenset[str] = frozenset({"qwen4_exp", "qwen3_5", "deepseek_v41"})
 
 # Plugin-format allowlist: the (model family, format mode) pairs verified
 # end to end to load through plugin format layers. A checkpoint outside
@@ -1115,9 +1115,10 @@ def _ported(checkpoint: _Checkpoint) -> bool:
         return False
     if oqh_format.is_oqh_config(config) and checkpoint._marked_mode() is not None:
         return False
-    if decision_kind(checkpoint.shown, config, use_name_hint=False) is not None:
-        return False
-    return ported_family(config)
+    return (
+        ported_family(config)
+        and decision_kind(checkpoint.shown, config, use_name_hint=False) is None
+    )
 
 
 def _checkpoint_modes(

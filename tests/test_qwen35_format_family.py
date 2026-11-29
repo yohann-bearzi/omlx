@@ -147,8 +147,6 @@ def test_decision_model_with_qwen35_backbone_stays_off_stock_switch(
     (openjev / "config.json").write_text(json.dumps(q35_cfg))
     (openjev / "helper" / "shim.py").write_text("")
 
-    monkeypatch.setattr(format_load, "PORTED", format_load.PORTED | {"qwen3_5"})
-
     assert format_load._ported(format_load._Checkpoint(plain)) is True
     for decision_dir in (clef, d3, openjev):
         assert format_load._ported(format_load._Checkpoint(decision_dir)) is False
@@ -170,7 +168,6 @@ def test_suspend_stock_switch_and_decision_backbone_load(tmp_path, monkeypatch):
     plain.mkdir()
     (plain / "config.json").write_text(json.dumps(q35_cfg))
 
-    monkeypatch.setattr(format_load, "PORTED", format_load.PORTED | {"qwen3_5"})
     assert format_load._ported(format_load._Checkpoint(plain)) is True
 
     with format_load.suspend_stock_switch():
@@ -229,6 +226,11 @@ def test_qwen35_patches_and_vlm_guard_format_linear(tmp_path):
 
     with pytest.raises(TypeError):
         qwen35_oq_a8._prepared_weights(plugin_lin)
+    mxfp_lin = nn.QuantizedLinear(
+        256, 128, bias=False, group_size=32, bits=4, mode="mxfp4"
+    )
+    with pytest.raises(TypeError):
+        qwen35_oq_a8._prepared_weights(mxfp_lin)
     w, sc, bi = qwen35_oq_a8._prepared_weights(affine_lin)
     assert w.shape == affine_lin.weight.shape
     assert sc.shape == (affine_lin.scales.shape[1], affine_lin.scales.shape[0])
@@ -263,3 +265,135 @@ def test_qwen35_patches_and_vlm_guard_format_linear(tmp_path):
             mx.zeros((1, 1, 1, 1, 3), dtype=mx.float32),
             {"image_grid_thw": mx.array([[1, 1, 1]])},
         )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {
+            "model_type": "qwen3_5",
+            "text_config": {"model_type": "qwen3_5_text"},
+            "quantization": {"bits": 4, "group_size": 64},
+        },
+        {
+            "model_type": "qwen3_5",
+            "quantization": {"bits": 4, "group_size": 64},
+        },
+    ],
+)
+def test_stock_qwen35_dense_loads_through_format_layers(tmp_path, config):
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from omlx.formats.linear import FormatEmbedding, FormatLinear
+
+    format_load.apply_format_load_patch()
+    assert format_load.ported_family(config) is True
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with mx.stream(mx.cpu), format_load.loading(tmp_path) as checkpoint:
+        assert checkpoint.verified is True
+        assert checkpoint.verified_modes == frozenset({"affine"})
+        assert format_load._ported(checkpoint) is True
+        linear = nn.Linear(128, 32, bias=False).to_quantized(group_size=64, bits=4)
+        embedding = nn.Embedding(32, 128).to_quantized(group_size=64, bits=4)
+    assert type(linear) is FormatLinear
+    assert type(embedding) is FormatEmbedding
+
+
+def test_qwen35_dense_plugin_and_oqh_still_isolated_in_phase1(tmp_path, monkeypatch):
+    import mlx.nn as nn
+
+    from omlx.formats.linear import FormatLinear
+    from omlx.oqh.loading import install_load_hook
+    from omlx.oqh.modules import OqhAffineLinear
+    from tests.test_formats_oqh import _group_case
+
+    plugin_cfgs = (
+        {"model_type": "qwen3_5", "omlx_quant_formats": {"oqel": {}}},
+        {
+            "model_type": "qwen3_5",
+            "text_config": {"model_type": "qwen3_5_text"},
+            "omlx_quant_formats": {"oqel": {}},
+        },
+    )
+    assert ("qwen3_5", "oqel") not in format_load.PLUGIN_ALLOWLIST
+    for idx, cfg in enumerate(plugin_cfgs):
+        plugin_dir = tmp_path / f"plugin_{idx}"
+        plugin_dir.mkdir()
+        (plugin_dir / "config.json").write_text(json.dumps(cfg))
+        assert oq._unverified_family(cfg) is not None
+        with pytest.raises(formats.FormatRefusedError):
+            format_load.check_engine_loader(plugin_dir, "vlm")
+        with (
+            pytest.raises(formats.FormatRefusedError),
+            format_load.loading(plugin_dir),
+        ):
+            pass
+
+    # Even if oq._QUANT_FORMAT_VERIFIED admitted qwen3_5, PLUGIN_ALLOWLIST still
+    # refuses oqel in Phase 1.
+    formats.load()
+    monkeypatch.setitem(formats._FORMATS, "oqel", formats.get("affine"))
+    monkeypatch.setattr(
+        oq,
+        "_QUANT_FORMAT_VERIFIED",
+        oq._QUANT_FORMAT_VERIFIED | {("qwen3_5", "qwen3_5_text"), ("qwen3_5",)},
+    )
+    with pytest.raises(formats.FormatRefusedError, match="plugin format allowlist"):
+        format_load.check_engine_loader(tmp_path / "plugin_1", "vlm")
+    monkeypatch.undo()
+
+    # oQh stays on upstream OqhAffineLinear until Phase 2.
+    oqh_dir = tmp_path / "oqh_qwen35"
+    oqh_dir.mkdir()
+    oqh_cfg = {"model_type": "qwen3_5", "omlx_oqh": {"version": 1}}
+    (oqh_dir / "config.json").write_text(json.dumps(oqh_cfg))
+    assert oq._unverified_family(oqh_cfg) is not None
+
+    tensors, _ = _group_case(256, 64, 4, 128, seed=17)
+    weights = [(f"proj.{k}", v) for k, v in tensors.items()]
+
+    class _Single(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(256, 64, bias=False)
+
+    install_load_hook()
+    model = _Single()
+    with format_load.loading(oqh_dir):
+        model.load_weights(weights, strict=True)
+    assert isinstance(model.proj, OqhAffineLinear)
+    assert not isinstance(model.proj, FormatLinear)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"model_type": "qwen3_5", "model_file": "custom.py"},
+        {
+            "model_type": "qwen3_5",
+            "text_config": {"model_type": "qwen3_5_text", "model_file": "custom.py"},
+        },
+        {"model_type": "qwen3_5", "text_config": {"model_type": "other"}},
+        {"model_type": "other", "text_config": {"model_type": "qwen3_5_text"}},
+        {"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_moe_text"}},
+    ],
+)
+def test_qwen35_dense_custom_model_file_and_mismatched_text_config_refused(
+    tmp_path, config
+):
+    assert format_load.ported_family(config) is False
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with format_load.loading(tmp_path) as checkpoint:
+        assert checkpoint.verified is False
+        assert checkpoint.verified_modes == frozenset()
+
+
+def test_ported_skips_decision_probe_for_unported_family(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe"}))
+
+    def fail_probe(*_args, **_kwargs):
+        pytest.fail("decision_kind must not be called for an unported family")
+
+    monkeypatch.setattr(format_load, "decision_kind", fail_probe)
+    assert format_load._ported(format_load._Checkpoint(tmp_path)) is False

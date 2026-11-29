@@ -914,13 +914,14 @@ def _format_sg8_plan(linears, x, *, grouped, summed):
 
 def warm_grouped_sg8(
     linears, rows, dtypes, warmed, *, grouped=True, modes=None
-) -> None:
+) -> bool:
     """Bind each projection group and evaluate each serving graph once per warm pass."""
     first = linears[0]
     if modes is None:
         sum_modes = (False, True) if first.group_size == _SUM_GROUP else (False,)
     else:
         sum_modes = modes
+    bound = False
     for m in rows:
         for dtype in dtypes:
             x = mx.zeros((m, first.input_dims), dtype)
@@ -928,11 +929,13 @@ def warm_grouped_sg8(
                 plan = _format_sg8_plan(linears, x, grouped=grouped, summed=summed)
                 if plan is None:
                     break
+                bound = True
                 graph, operands = plan
                 if graph not in warmed:
                     args = (*operands, group_sums(x)) if summed else operands
                     mx.eval(*graph(x, *args))
                     warmed.add(graph)
+    return bound
 
 
 def _format_sg8_call(x2, linears, sums, *, grouped):

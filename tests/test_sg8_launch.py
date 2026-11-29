@@ -293,7 +293,7 @@ def test_warm_model_dispatch_prepares_batched_gdn_verify():
         name
         for (name, *_), kernel in kernels._FACE_KERNELS.items()
         if name.startswith(prefix) and kernel.instances()
-    } == {f"{prefix}{m}_g64{s}" for m in (4, 6, 8) for s in ("", "_xs")}
+    } == {f"{prefix}{m}_g64{s}" for m in (4, 5, 6, 7, 8) for s in ("", "_xs")}
 
 
 def test_sg8_group_codes_mixed_bits_with_n48(monkeypatch):
@@ -385,7 +385,7 @@ def test_sg8_codes_declines_transformed_format_linear(monkeypatch):
         live.set_verify_qmm_armed(False)
 
 
-def test_sg8_down_consumes_the_registered_group_sums(monkeypatch):
+def test_sg8_down_consumes_the_group_sums(monkeypatch):
     k, n = 512, 1024
     with testing.verified("qwen4_exp"):
         gate = _layer(n, k, 4, 64, mx.bfloat16)
@@ -411,14 +411,24 @@ def test_sg8_down_consumes_the_registered_group_sums(monkeypatch):
         live.set_verify_qmm_armed(False)
 
 
-def test_m5_four_row_down_uses_dense_route(monkeypatch):
+@pytest.mark.parametrize(
+    "nax,rows,sg8",
+    [
+        (True, 4, False),
+        (True, 5, False),
+        (True, 6, True),
+        (False, 4, True),
+        (False, 5, True),
+    ],
+)
+def test_down_sg8_follows_the_nax_row_floor(monkeypatch, nax, rows, sg8):
     k, n = 512, 1024
     with testing.verified("qwen4_exp"):
         gate = _layer(n, k, 4, 64, mx.bfloat16)
         up = _layer(n, k, 4, 64, mx.bfloat16)
         down = _layer(n, n, 5, 64, mx.bfloat16)
-    x = mx.random.normal((1, 4, k), key=mx.random.key(31)).astype(mx.bfloat16)
-    monkeypatch.setattr(live, "is_nax_available", lambda: True)
+    x = mx.random.normal((1, rows, k), key=mx.random.key(31)).astype(mx.bfloat16)
+    monkeypatch.setattr(live, "is_nax_available", lambda: nax)
     orig_plan = live._format_sg8_plan
     calls = []
 
@@ -436,9 +446,13 @@ def test_m5_four_row_down_uses_dense_route(monkeypatch):
         mx.eval(got)
     finally:
         live.set_verify_qmm_armed(False)
-    assert got.shape == (1, 4, n)
+    assert got.shape == (1, rows, n)
     assert any(len(call) == 2 and call[0] is gate and call[1] is up for call in calls)
-    assert not any(len(call) == 1 and call[0] is down for call in calls)
+    assert any(len(call) == 1 and call[0] is down for call in calls) is sg8
+    hidden = live.vk_swiglu_sg8(x.reshape(rows, k), gate, up)
+    want = down(hidden).reshape(got.shape).astype(mx.float32)
+    diff = mx.linalg.norm(got.astype(mx.float32) - want)
+    assert (diff / mx.linalg.norm(want)).item() < 1e-2
 
 
 def test_codes_cold_bind_builds_once(monkeypatch):
@@ -477,6 +491,7 @@ def test_warm_prepares_attention_and_swiglu(monkeypatch):
     model.self_attn = nn.Module()
     model.mlp = nn.Module()
     model.mlp_g128 = nn.Module()
+    model.mlp_8b = nn.Module()
     with testing.verified("qwen4_exp"):
         model.self_attn["q_proj"] = _layer(4128, 512, 4, 64, mx.bfloat16)
         model.self_attn["k_proj"] = _layer(1032, 512, 4, 64, mx.bfloat16)
@@ -484,7 +499,12 @@ def test_warm_prepares_attention_and_swiglu(monkeypatch):
         model.mlp["gate_proj"] = _layer(1536, 512, 4, 64, mx.bfloat16)
         model.mlp["up_proj"] = _layer(1536, 512, 4, 64, mx.bfloat16)
         model.mlp["down_proj"] = _layer(1048, 1536, 5, 64, mx.bfloat16)
+        model.mlp_g128["gate_proj"] = _layer(1024, 512, 4, 64, mx.bfloat16)
+        model.mlp_g128["up_proj"] = _layer(1024, 512, 4, 64, mx.bfloat16)
         model.mlp_g128["down_proj"] = _layer(1064, 1024, 5, 128, mx.bfloat16)
+        model.mlp_8b["gate_proj"] = _layer(1536, 512, 8, 64, mx.bfloat16)
+        model.mlp_8b["up_proj"] = _layer(1536, 512, 8, 64, mx.bfloat16)
+        model.mlp_8b["down_proj"] = _layer(1072, 1536, 5, 64, mx.bfloat16)
         monkeypatch.setattr(live, "is_nax_available", lambda: False)
         warm_model_dispatch(
             model,
@@ -496,6 +516,8 @@ def test_warm_prepares_attention_and_swiglu(monkeypatch):
         )
         nax_model = nn.Module()
         nax_model.mlp = nn.Module()
+        nax_model.mlp["gate_proj"] = _layer(1536, 512, 4, 64, mx.bfloat16)
+        nax_model.mlp["up_proj"] = _layer(1536, 512, 4, 64, mx.bfloat16)
         nax_model.mlp["down_proj"] = _layer(1056, 1536, 5, 64, mx.bfloat16)
         monkeypatch.setattr(live, "is_nax_available", lambda: True)
         warm_model_dispatch(
@@ -515,16 +537,69 @@ def test_warm_prepares_attention_and_swiglu(monkeypatch):
         }
 
     qkv = "omlx_codes_sg8_k512_n4128_1032_1032_m"
-    assert warmed(qkv) == {f"{qkv}{m}_g64{s}" for m in (4, 6, 8) for s in ("", "_xs")}
+    assert warmed(qkv) == {
+        f"{qkv}{m}_g64{s}" for m in (4, 5, 6, 7, 8) for s in ("", "_xs")
+    }
     swiglu = "omlx_codes_sg8_k512_n1536_m"
     assert warmed(swiglu) == {
-        f"{swiglu}{m}_g64{s}" for m in (4, 6, 8) for s in ("", "_xs")
+        f"{swiglu}{m}_g64{s}" for m in (4, 5, 6, 7, 8) for s in ("", "_xs")
     }
     down = "omlx_codes_sg8_k1536_n1048_m"
-    assert warmed(down) == {f"{down}{m}_g64_xs" for m in (4, 6, 8)}
+    assert warmed(down) == {f"{down}{m}_g64_xs" for m in (4, 5, 6, 7, 8)}
     down_nax = "omlx_codes_sg8_k1536_n1056_m"
-    assert warmed(down_nax) == {f"{down_nax}{m}_g64_xs" for m in (6, 8)}
+    assert warmed(down_nax) == {f"{down_nax}{m}_g64_xs" for m in (6, 7, 8)}
     assert not warmed("omlx_codes_sg8_k1024_n1064_m")
+    assert not warmed("omlx_codes_sg8_k1536_n1072_m")
+
+
+def test_vk_group_sg8_builds_kernel_once_across_threads(monkeypatch):
+    k = 512
+    ns = (4136, 1032)
+    bits = (4, 5)
+    linears = []
+    for idx, (n, b) in enumerate(zip(ns, bits)):
+        ql = nn.QuantizedLinear(k, n, bias=False, group_size=64, bits=b)
+        raw = (mx.random.normal((n, k), key=mx.random.key(60 + idx)) * 0.05).astype(
+            mx.bfloat16
+        )
+        w, s, bi = mx.quantize(raw, group_size=64, bits=b)
+        ql.weight, ql.scales, ql.biases = (
+            w,
+            s.astype(mx.bfloat16),
+            bi.astype(mx.bfloat16),
+        )
+        mx.eval(ql.parameters())
+        linears.append(ql)
+    linears = tuple(linears)
+    x2 = mx.random.normal((4, k), key=mx.random.key(65)).astype(mx.bfloat16)
+    mx.eval(x2)
+
+    cache_key = ("sg8_group", ns, bits, False, False)
+    live._KERNEL_CACHE.pop(cache_key, None)
+    orig_mk = mx.fast.metal_kernel
+    calls = []
+
+    def slow_mk(*args, **kwargs):
+        calls.append(kwargs.get("name") or (args[0] if args else ""))
+        time.sleep(0.05)
+        return orig_mk(*args, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", slow_mk)
+    start = Barrier(2)
+
+    def run():
+        start.wait(timeout=20)
+        outs = live.vk_group_sg8(x2, linears)
+        mx.eval(*outs)
+        return outs
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        f0 = workers.submit(run)
+        f1 = workers.submit(run)
+        out0, out1 = f0.result(), f1.result()
+    assert len(calls) == 1
+    for a, b in zip(out0, out1):
+        _bits_equal(a, b)
 
 
 def test_group_rebinds_changed_sibling():

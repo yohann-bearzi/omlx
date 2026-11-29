@@ -39,7 +39,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 
 from ..api.tool_calling import convert_tools_for_template
@@ -3676,14 +3675,11 @@ class VLMBatchedEngine(BaseEngine):
             if grid_thw is None:
                 return None
             proj = model.vision_tower.patch_embed.proj
-            if isinstance(proj, (nn.Conv3d, nn.Conv2d, nn.Linear)):
-                dtype = proj.weight.dtype
-            elif isinstance(proj, FormatLinear):
+            if isinstance(proj, FormatLinear):
                 raise TypeError(
                     "vision_tower.patch_embed.proj cannot be a FormatLinear"
                 )
-            else:
-                dtype = proj.weight.dtype
+            dtype = proj.weight.dtype
             pv = (
                 mx.array(pixel_values)
                 if not isinstance(pixel_values, mx.array)

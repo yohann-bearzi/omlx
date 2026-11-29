@@ -6753,8 +6753,10 @@ def test_coarse_draft_head_builds_and_rescores_format_linear_affine_and_plugin(
     lang = Language(lm_head)
     lang.mtp.fc.weight = lang.mtp.fc.weight.astype(mx.bfloat16)
     mx.eval(lang.mtp.fc.weight)
-    fc_ref = lang.mtp.fc(mx.ones((1, 1, k_dim), dtype=mx.bfloat16))
-    mx.eval(fc_ref)
+    x1 = mx.random.normal((1, 1, k_dim), key=mx.random.key(7)).astype(mx.bfloat16)
+    ref_q = nn.QuantizedLinear.from_linear(lang.mtp.fc, group_size=64, bits=4)
+    fc_ref = ref_q(x1)
+    mx.eval(x1, fc_ref)
 
     # Concurrent first call outside format_load.loading() (Rule 14).
     gate = Barrier(2)
@@ -6768,14 +6770,35 @@ def test_coarse_draft_head_builds_and_rescores_format_linear_affine_and_plugin(
             f.result() for f in (pool.submit(build, lang), pool.submit(build, lang))
         ]
 
+    from omlx.formats import linear as fmt_linear
+
     assert head1 is not None and head2 is not None
     assert head1.coarse is head2.coarse
     assert isinstance(lang.mtp.fc, FormatLinear)
     assert not isinstance(lang.mtp.fc, nn.QuantizedLinear)
     assert (lang.mtp.fc.bits, lang.mtp.fc.group_size) == (4, 64)
-    fc_got = lang.mtp.fc(mx.ones((1, 1, k_dim), dtype=mx.bfloat16))
+    assert lang.mtp.fc.__dict__.get(fmt_linear._KEPT) is not None
+    fc_got = lang.mtp.fc(x1)
     mx.eval(fc_got)
     assert fc_got.shape == fc_ref.shape
+    assert mx.allclose(fc_got, fc_ref, atol=1e-2).item()
+
+    # Warm hit skips stackable / input_transform probes (Rule 28).
+    probe_calls = []
+    monkeypatch.setattr(
+        formats,
+        "stackable",
+        lambda *_a, **_k: probe_calls.append("stackable") or True,
+    )
+    monkeypatch.setattr(
+        formats,
+        "input_transform",
+        lambda *_a, **_k: probe_calls.append("input_transform") or None,
+    )
+    warm_head = bg._coarse_draft_head(SimpleNamespace(language_model=lang))
+    assert warm_head is not None and warm_head.coarse is head1.coarse
+    assert probe_calls == []
+    del warm_head
 
     for step in range(8):
         h = mx.random.normal((1, 1, k_dim), key=mx.random.key(100 + step)).astype(
@@ -6845,6 +6868,112 @@ def test_coarse_draft_head_declines_unstackable_format_linear(tmp_path, monkeypa
 
     assert bg._coarse_draft_head(lang) is None
     assert type(lang.mtp.fc) is nn.Linear
+
+
+def test_coarse_draft_head_declines_transformed_format_linear(tmp_path, monkeypatch):
+    import json
+
+    from omlx import formats
+    from omlx.formats import testing as fmt_testing
+    from omlx.formats.linear import FormatLinear
+    from omlx.patches import format_load
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_exp", "omlx_quant_formats": {"affine": {}}})
+    )
+    vocab, k_dim = 512, 256
+    monkeypatch.setattr(bg, "_COARSE_MIN_VOCAB", 256)
+    wq, sc, bi = mx.quantize(
+        mx.zeros((vocab, k_dim), dtype=mx.bfloat16), group_size=64, bits=6
+    )
+    mx.eval(wq, sc, bi)
+    with fmt_testing.verified("qwen4_exp"), format_load.loading(tmp_path):
+        lm_head = FormatLinear(
+            "affine", 6, 64, k_dim, {"weight": wq, "scales": sc, "biases": bi}
+        )
+
+    class Mtp(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(k_dim, 128, bias=False)
+
+    class Language(nn.Module):
+        def __init__(self, head_layer):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.mtp = Mtp()
+            self.lm_head = head_layer
+
+        def mtp_forward(self):
+            pass
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    lang = Language(lm_head)
+    lang.mtp.fc.weight = lang.mtp.fc.weight.astype(mx.bfloat16)
+
+    monkeypatch.setattr(formats, "input_transform", lambda *_a, **_k: object())
+    monkeypatch.setattr(formats, "stackable", lambda *_a, **_k: True)
+
+    assert bg._coarse_draft_head(lang) is None
+    assert type(lang.mtp.fc) is nn.Linear
+
+
+def test_coarse_draft_head_admits_qwen4_exp_format_linear_head(tmp_path, monkeypatch):
+    """Qwen4-Exp with FormatLinear lm_head (no mtp.fc) is admitted by _coarse_draft_head."""
+    import json
+
+    from omlx.formats import testing as fmt_testing
+    from omlx.formats.linear import FormatLinear
+    from omlx.patches import format_load
+
+    vocab, k_dim = 20000, 128
+    monkeypatch.setattr(bg, "_COARSE_MIN_VOCAB", 16384)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_exp", "omlx_quant_formats": {"affine": {}}})
+    )
+    mx.random.seed(23)
+    raw = (mx.random.normal((vocab, k_dim)) * 0.05).astype(mx.bfloat16)
+    wq, sc, bi = mx.quantize(raw, group_size=64, bits=6)
+    mx.eval(wq, sc, bi)
+    with fmt_testing.verified("qwen4_exp"), format_load.loading(tmp_path):
+        lm_head = FormatLinear(
+            "affine", 6, 64, k_dim, {"weight": wq, "scales": sc, "biases": bi}
+        )
+
+    class Head(nn.Module):
+        def __call__(self, hidden_states, tokens, embed_tokens, cache):
+            return hidden_states[..., :k_dim] * 2, hidden_states
+
+    class Language(nn.Module):
+        def __init__(self, head_layer, mtp_head):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.model = SimpleNamespace(embed_tokens=None)
+            self.lm_head = head_layer
+            self._owner_head = [mtp_head]
+
+        def get_mtp_module(self):
+            return self._owner_head[0]
+
+        def mtp_forward(self):
+            pass
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    lang = Language(lm_head, Head())
+    head = bg._coarse_draft_head(lang)
+    assert head is not None
+    streams = mx.random.normal((1, 1, 512), key=mx.random.key(29)).astype(mx.bfloat16)
+    source, chain = head.hidden(streams, None, None)
+    assert chain is streams
+    ids, _ = head.candidates(source)
+    exact = lang.lm_head(source[:, -1, :])
+    mx.eval(ids, exact)
+    assert mx.argmax(exact).item() in ids.tolist()[0]
+
+    key = id(lang.lm_head)
+    del head, lang, lm_head
+    gc.collect()
+    assert key not in bg._COARSE_HEADS
 
 
 def test_batch_park_verdict_outlives_its_cohort():

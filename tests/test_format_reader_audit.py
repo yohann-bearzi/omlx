@@ -849,6 +849,7 @@ EXPECTED = {
         "read bits",
         "read group_size",
     ),
+    ("omlx/formats/linear.py", "warm_model_dispatch"): ("read group_size",),
     ("omlx/formats/mxfp.py", "_MxfpFormat._valid"): ("read bits", "read group_size"),
     ("omlx/formats/mxfp.py", "_MxfpFormat.dot"): ("read bits",),
     ("omlx/formats/mxfp.py", "_MxfpFormat.layout"): ("read bits",),
