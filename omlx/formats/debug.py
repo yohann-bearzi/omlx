@@ -1484,7 +1484,7 @@ def _explain_dense_row(
             prefix = (
                 tile_dense._nax_body(eff.interleaved_weights, eff.skeleton_variant)[0]
                 if route.backend == "nax"
-                else tile_dense._steel_body(eff.sched)[0]
+                else tile_dense._steel_body(eff.skeleton_variant or eff.sched)[0]
             )
             return RowRouteTrace(
                 rows=r,
@@ -2735,7 +2735,9 @@ def dump_metal(
                 )
             template, grid, threadgroup = tile_dense._nax_spec(eff, k, n, rows, dt)
         else:
-            prefix, skeleton_header, skeleton_body = tile_dense._steel_body(eff.sched)
+            prefix, skeleton_header, skeleton_body = tile_dense._steel_body(
+                eff.skeleton_variant or eff.sched
+            )
             kernel_name = f"{prefix}_{face.key}"
             template, grid, threadgroup, _ = tile_dense._steel_spec(eff, k, n, rows, dt)
         input_specs = [

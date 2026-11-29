@@ -715,6 +715,22 @@ _RUN64 = r"""    struct Codes {
     static uint code_at(Codes run, int i) {
       return uint((run.q >> (BITS * i)) & ((1ul << BITS) - 1ul));
     }"""
+_PACKET = r"""
+    struct Packet {
+      uint words[__BITS__];
+
+      Codes run(uint index) const thread {
+        const uint word = __BITS__ * index / 4;
+        const uint shift = (__BITS__ * index % 4) * 8;
+        Codes codes;
+        codes.q = ((uint64_t(words[word + 1]) << 32) | words[word]) >> shift;
+        return codes;
+      }
+    };
+
+    Packet fetch_four(uint packet) const {
+      return ((const device Packet*)c)[packet];
+    }"""
 _RUNS = {
     2: r"""    using Codes = ushort;
     using Stored = ushort;
@@ -733,12 +749,14 @@ _RUNS = {
         "__LOAD__",
         "uint64_t(run.b[0]) | (uint64_t(run.b[1]) << 8) | (uint64_t(run.b[2]) << 16)"
         " | (uint64_t(run.b[3]) << 24) | (uint64_t(run.b[4]) << 32)",
-    ),
+    )
+    + _PACKET,
     6: "    struct Stored {\n      ushort h[3];\n    };\n"
     + _RUN64.replace(
         "__LOAD__",
         "uint64_t(run.h[0]) | (uint64_t(run.h[1]) << 16) | (uint64_t(run.h[2]) << 32)",
-    ),
+    )
+    + _PACKET,
     4: r"""    using Codes = uint;
     using Stored = uint;
     const device Stored* c;
@@ -763,9 +781,9 @@ def _tile_source(bits: int, group_size: int) -> str:
     S the scales' type. One source serves both types of scales."""
     namespace = f"omlx_affine_tile_b{bits}g{group_size}"
     tile = (
-        _TILE.replace("__BITS__", str(bits))
+        _TILE.replace("__RUNS__", _RUNS[bits])
+        .replace("__BITS__", str(bits))
         .replace("__GS__", str(group_size))
-        .replace("__RUNS__", _RUNS[bits])
         .replace("__FETCH__", _FETCH.get(bits, "return Codes(c[run]);"))
     )
     return f"namespace {namespace} {{\n{tile}\n}}  // namespace {namespace}\n"

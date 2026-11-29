@@ -34,6 +34,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .. import formats
+from ..patches import qwen35_verify_qmm
 from ..patches.module_cache import cached_per_module
 from . import Dot, Tile, kernels, tile_dense, tile_gather, transforms, tuning
 
@@ -1503,8 +1504,8 @@ def warm_model_dispatch(
     the calling thread so the first served request does none of that work.
 
     Must run on the thread that will serve requests (``Proof._kept`` and MLX's
-    compile cache are thread-local). Only traces graphs whose Metals are
-    already warmed in ``Proof.ran``; never inserts an unproven Metal.
+    compile cache are thread-local). Per-layer dispatch uses Metals warmed
+    in ``Proof.ran``. Grouped GDN verify graphs are evaluated on this thread.
     """
     if model is None or not mx.metal.is_available():
         return
@@ -1545,6 +1546,8 @@ def warm_model_dispatch(
 
     from ..patches import m5_gather_qmm
 
+    group_rows = tuple(dict.fromkeys(b * s for b in (1, *batches) for s in verifies))
+    warmed_groups = set()
     for _, mod in named_modules():
         if isinstance(mod, FormatLinear):
             _warm_format_linear_dispatch(
@@ -1557,6 +1560,19 @@ def warm_model_dispatch(
                 prefills=prefills,
             )
             continue
+
+        if group_rows and isinstance(mod, nn.Module) and "in_proj_qkv" in mod:
+            group = tuple(
+                mod.get(name)
+                for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+            )
+            if all(isinstance(proj, FormatLinear) for proj in group):
+                group_dtypes = _layer_warm_dtypes(
+                    group[0], model_dtype, explicit, fp16_recast=fp16_recast
+                )
+                qwen35_verify_qmm.warm_grouped_sg8(
+                    group, group_rows, group_dtypes, warmed_groups
+                )
 
         # 4. MoE FormatSwitchLinear sorted prefill (+ M5 NAX mapped SwiGLU).
         switch_mlp = getattr(mod, "switch_mlp", None)

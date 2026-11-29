@@ -336,6 +336,36 @@ _STEEL_SOURCE = """
 
 _STEEL_REGISTER_FUNCTION = Template(r"""
 namespace omlx_steel_dense {
+template <typename R, bool GROUPED, typename = void>
+struct SteelRunStorage {
+  using type = typename R::Codes;
+  static constant constexpr bool grouped = false;
+};
+
+template <typename R>
+struct SteelRunStorage<
+    R,
+    true,
+    omlx_void<decltype(omlx_lvalue<R>().fetch_four(0))>> {
+  using type = decltype(omlx_lvalue<R>().fetch_four(0));
+  static constant constexpr bool grouped = true;
+};
+
+template <typename T>
+METAL_FUNC metal::vec<T, 8> load_activation8(const device T* p) {
+  const metal::packed_ushort4 lo = *(const device metal::packed_ushort4*)p;
+  const metal::packed_ushort4 hi = *(const device metal::packed_ushort4*)(p + 4);
+  const metal::vec<T, 4> vlo = metal::as_type<metal::vec<T, 4>>(metal::ushort4(lo));
+  const metal::vec<T, 4> vhi = metal::as_type<metal::vec<T, 4>>(metal::ushort4(hi));
+  metal::vec<T, 8> out;
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 4; ++i) {
+    out[i] = vlo[i];
+    out[i + 4] = vhi[i];
+  }
+  return out;
+}
+
 template <typename T, int K, int BM, int BN, int WK, typename F>
 METAL_FUNC void register_mma_fp32(
     const F w,
@@ -351,12 +381,12 @@ METAL_FUNC void register_mma_fp32(
   using frag_t = typename Frag::frag_type;
   using R = typename F::template Runs<K>;
   using P = typename R::P;
+  using Storage = SteelRunStorage<R, R::RUN == 8>;
   constexpr int param_count = R::GROUP < 32 ? 32 / R::GROUP : 1;
   constexpr int BK = 128;
   constexpr short TM = BM / 8;
   constexpr short TN = BN / 8;
   static_assert(TM == 1 || TM == 2, "steel register_fp32: BM is 8 or 16");
-
 
   const int row0 = int(tile.y) * BM;
   const int live_rows = metal::min(BM, rows - row0);
@@ -385,7 +415,7 @@ METAL_FUNC void register_mma_fp32(
   const bool aligned_x = __builtin_is_aligned(x, sizeof(metal::vec<T, 8>));
 
   for (int k = int(sg) * BK; k < K; k += WK * BK) {
-    typename R::Codes ws[TN][4];
+    typename Storage::type ws[TN][Storage::grouped ? 1 : 4];
     P ps[TN][param_count];
     const uint k_lane = uint(k + 16 * fn);
     const int run0 = int(k_lane >> 3);
@@ -393,8 +423,12 @@ METAL_FUNC void register_mma_fp32(
     STEEL_PRAGMA_UNROLL
     for (short t = 0; t < TN; ++t) {
       const R reader(w, size_t(y_col + 8 * t + fm));
-      STEEL_PRAGMA_UNROLL
-      for (short r = 0; r < 4; ++r) ws[t][r] = reader.fetch(run0 + r);
+      if constexpr (Storage::grouped) {
+        ws[t][0] = reader.fetch_four(run0 >> 2);
+      } else {
+        STEEL_PRAGMA_UNROLL
+        for (short r = 0; r < 4; ++r) ws[t][r] = reader.fetch(run0 + r);
+      }
       STEEL_PRAGMA_UNROLL
       for (short g = 0; g < param_count; ++g) ps[t][g] = reader.params(grp0 + g);
     }
@@ -416,8 +450,8 @@ METAL_FUNC void register_mma_fp32(
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 2; ++j) {
           const device T* xr = xp[mt][j] + k;
-          __builtin_memcpy(&xs[mt][j][0], xr, sizeof(xs[mt][j][0]));
-          __builtin_memcpy(&xs[mt][j][1], xr + 8, sizeof(xs[mt][j][1]));
+          xs[mt][j][0] = load_activation8<T>(xr);
+          xs[mt][j][1] = load_activation8<T>(xr + 8);
         }
       }
     }
@@ -438,11 +472,25 @@ METAL_FUNC void register_mma_fp32(
         }
         STEEL_PRAGMA_UNROLL
         for (short t = 0; t < TN; ++t) {
+          const auto c_lo = [&]() {
+            if constexpr (Storage::grouped) {
+              return ws[t][0].run(h);
+            } else {
+              return ws[t][h];
+            }
+          }();
+          const auto c_hi = [&]() {
+            if constexpr (Storage::grouped) {
+              return ws[t][0].run(h + 2);
+            } else {
+              return ws[t][h + 2];
+            }
+          }();
           STEEL_PRAGMA_UNROLL
           for (short i = 0; i < 4; ++i) {
             const short idx = g * 4 + i;
-            frag_t a(R::weight(ps[t][8 * h / R::GROUP], ws[t][h], idx),
-                     R::weight(ps[t][8 * (h + 2) / R::GROUP], ws[t][h + 2], idx));
+            frag_t a(R::weight(ps[t][8 * h / R::GROUP], c_lo, idx),
+                     R::weight(ps[t][8 * (h + 2) / R::GROUP], c_hi, idx));
             STEEL_PRAGMA_UNROLL
             for (short mt = 0; mt < TM; ++mt) {
               Frag::mma(C[t][mt], a, b[i][mt], C[t][mt]);
@@ -520,7 +568,246 @@ _STEEL_REGISTER_SOURCE = """
     }
 """
 
-_NAX_PREFIX = Template(r"""
+_STEEL_QMV_HEADER = r"""
+namespace omlx_steel_dense {
+template <
+    typename T,
+    int K,
+    int BM,
+    int BN,
+    int BK,
+    int WK,
+    bool ALIGN_N,
+    bool EXACT_M,
+    bool PARTIAL_M,
+    typename F>
+METAL_FUNC void register_qmv_fp32(
+    const F w,
+    const device T* x,
+    device T* y,
+    const int rows,
+    const constant int* w_shape,
+    threadgroup float* sm,
+    const uint3 tile,
+    const ushort sg,
+    const ushort lane) {
+  using R = typename F::template Runs<K>;
+  constexpr int RPL = BK / 64;
+  constexpr int VPT = RPL * 8;
+  constexpr int BLOCK = 32 * VPT;
+  constexpr int CHUNK = (((K + WK - 1) / WK + BLOCK - 1) / BLOCK) * BLOCK;
+  static_assert(
+      BM >= 2 && BM <= 4 && (BK == 64 || BK == 128) && WK >= 1 && R::RUN == 8,
+      "steel register_qmv_fp32: 2..4 rows, 8-run coalesced block");
+
+  const int n_sg = (WK > 1) ? (int(sg) / WK) : int(sg);
+  const int k_sg = (WK > 1) ? (int(sg) % WK) : 0;
+  const int col = int(tile.y) * BN + n_sg;
+  int row_w = col;
+  if constexpr (!ALIGN_N) {
+    const int n0 = int(w_shape[0]);
+    row_w = (col < n0) ? col : (n0 - 1);
+  }
+  const R runs(w, size_t(row_w));
+
+  int first = 0;
+  int rem = BM;
+  if constexpr (!EXACT_M) {
+    first = int(tile.x) * BM;
+    if constexpr (PARTIAL_M) {
+      if (first >= rows) {
+        return;
+      }
+      rem = rows - first;
+    }
+  }
+  const device T* x_base = EXACT_M ? x : (x + size_t(first) * size_t(K));
+  const int s1 = PARTIAL_M ? ((1 < rem ? 1 : (rem - 1)) * K) : K;
+  const int s2 = (BM >= 3)
+      ? (PARTIAL_M ? ((2 < rem ? 2 : (rem - 1)) * K) : (2 * K))
+      : 0;
+  const int s3 = (BM >= 4)
+      ? (PARTIAL_M ? ((3 < rem ? 3 : (rem - 1)) * K) : (3 * K))
+      : 0;
+  typedef metal::vec<T, 8> Vec8U __attribute__((aligned(alignof(T))));
+  float r0 = 0.0f;
+  float r1 = 0.0f;
+  float r2 = 0.0f;
+  float r3 = 0.0f;
+  const int lane_k = int(lane) * VPT;
+  const int k_start = (WK > 1) ? (k_sg * CHUNK) : 0;
+  const int k_end = (WK > 1) ? metal::min(k_start + CHUNK, K) : K;
+
+  for (int k = k_start; k < k_end; k += BLOCK) {
+    const int kb = k + lane_k;
+    if constexpr (WK > 1 || K % BLOCK != 0) {
+      if (kb >= K) {
+        break;
+      }
+    }
+    const int run0 = kb >> 3;
+    const auto p0 = runs.params(kb / R::GROUP);
+    typename R::Codes c[RPL];
+    #pragma unroll
+    for (int j = 0; j < RPL; ++j) {
+      c[j] = runs.fetch(run0 + j);
+    }
+    #pragma unroll
+    for (int j = 0; j < RPL; ++j) {
+      typename R::P p = p0;
+      if constexpr (R::GROUP < VPT) {
+        if (j > 0) {
+          p = runs.params((kb + j * 8) / R::GROUP);
+        }
+      }
+      float w8[8];
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        w8[i] = R::weight(p, c[j], i);
+      }
+      const Vec8U vx0 = *(const device Vec8U*)(x_base + kb + j * 8);
+      const Vec8U vx1 = *(const device Vec8U*)(
+          PARTIAL_M ? (x_base + s1 + kb + j * 8) : (x_base + K + kb + j * 8));
+      Vec8U vx2, vx3;
+      if constexpr (BM >= 3) {
+        vx2 = *(const device Vec8U*)(
+            PARTIAL_M ? (x_base + s2 + kb + j * 8)
+                      : (x_base + 2 * K + kb + j * 8));
+      }
+      if constexpr (BM >= 4) {
+        vx3 = *(const device Vec8U*)(
+            PARTIAL_M ? (x_base + s3 + kb + j * 8)
+                      : (x_base + 3 * K + kb + j * 8));
+      }
+      float a0 = 0.0f;
+      float a1 = 0.0f;
+      float a2 = 0.0f;
+      float a3 = 0.0f;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        a0 += float(vx0[i]) * w8[i];
+        a1 += float(vx1[i]) * w8[i];
+        if constexpr (BM >= 3) {
+          a2 += float(vx2[i]) * w8[i];
+        }
+        if constexpr (BM >= 4) {
+          a3 += float(vx3[i]) * w8[i];
+        }
+      }
+      r0 += a0;
+      r1 += a1;
+      if constexpr (BM >= 3) {
+        r2 += a2;
+      }
+      if constexpr (BM >= 4) {
+        r3 += a3;
+      }
+    }
+  }
+
+  r0 = metal::simd_sum(r0);
+  r1 = metal::simd_sum(r1);
+  if constexpr (BM >= 3) {
+    r2 = metal::simd_sum(r2);
+  }
+  if constexpr (BM >= 4) {
+    r3 = metal::simd_sum(r3);
+  }
+  if constexpr (WK == 1) {
+    if (lane == 0) {
+      const int n = int(w_shape[0]);
+      if (ALIGN_N || col < n) {
+        const size_t y0 = EXACT_M ? size_t(col) : (size_t(first) * size_t(n) + col);
+        y[y0] = static_cast<T>(r0);
+        if (!PARTIAL_M || first + 1 < rows) {
+          y[y0 + size_t(n)] = static_cast<T>(r1);
+        }
+        if constexpr (BM >= 3) {
+          if (!PARTIAL_M || first + 2 < rows) {
+            y[y0 + size_t(2) * size_t(n)] = static_cast<T>(r2);
+          }
+        }
+        if constexpr (BM >= 4) {
+          if (!PARTIAL_M || first + 3 < rows) {
+            y[y0 + size_t(3) * size_t(n)] = static_cast<T>(r3);
+          }
+        }
+      }
+    }
+  } else {
+    if (lane == 0) {
+      const int base = (n_sg * WK + k_sg) * BM;
+      sm[base] = r0;
+      sm[base + 1] = r1;
+      if constexpr (BM >= 3) {
+        sm[base + 2] = r2;
+      }
+      if constexpr (BM >= 4) {
+        sm[base + 3] = r3;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_sg == 0 && lane == 0) {
+      const int n = int(w_shape[0]);
+      if (ALIGN_N || col < n) {
+        const int base = (n_sg * WK) * BM;
+        float t0 = sm[base];
+        float t1 = sm[base + 1];
+        float t2 = (BM >= 3) ? sm[base + 2] : 0.0f;
+        float t3 = (BM >= 4) ? sm[base + 3] : 0.0f;
+        #pragma unroll
+        for (int s = 1; s < WK; ++s) {
+          t0 += sm[base + s * BM];
+          t1 += sm[base + s * BM + 1];
+          if constexpr (BM >= 3) {
+            t2 += sm[base + s * BM + 2];
+          }
+          if constexpr (BM >= 4) {
+            t3 += sm[base + s * BM + 3];
+          }
+        }
+        const size_t y0 = EXACT_M ? size_t(col) : (size_t(first) * size_t(n) + col);
+        y[y0] = static_cast<T>(t0);
+        if (!PARTIAL_M || first + 1 < rows) {
+          y[y0 + size_t(n)] = static_cast<T>(t1);
+        }
+        if constexpr (BM >= 3) {
+          if (!PARTIAL_M || first + 2 < rows) {
+            y[y0 + size_t(2) * size_t(n)] = static_cast<T>(t2);
+          }
+        }
+        if constexpr (BM >= 4) {
+          if (!PARTIAL_M || first + 3 < rows) {
+            y[y0 + size_t(3) * size_t(n)] = static_cast<T>(t3);
+          }
+        }
+      }
+    }
+  }
+}
+
+}  // namespace omlx_steel_dense
+"""
+
+_STEEL_QMV_SOURCE = """
+    if constexpr (omlx_tile_face<decltype(w), K>::value) {
+      int rows = BM;
+      if constexpr (CACHE_P) {
+        rows = 1;
+        for (int d = 0; d < x_ndim - 1; ++d) {
+          rows *= x_shape[d];
+        }
+      }
+      threadgroup float sm[(WM > 1 ? BN * WM * BM : 1)];
+      omlx_steel_dense::register_qmv_fp32<
+          T, K, BM, BN, BK, WM, ALIGN_N, VEC_STORE, CACHE_P>(
+          w, x, y, rows, w_weight_shape, sm,
+          threadgroup_position_in_grid, simdgroup_index_in_threadgroup,
+          thread_index_in_simdgroup);
+    }
+"""
+
+_NAX_PLAIN_HEAD = r"""
 using namespace metal;
 namespace omlx_nax_dense {
 using namespace mlx::steel;
@@ -533,7 +820,188 @@ METAL_FUNC int interleaved_offset(int row, int k) {
 }
 #endif
 
-${reader}template <
+template <typename R, bool GROUPED, typename = void>
+struct NaxRunStorage {
+  using type = typename R::Codes;
+  static constant constexpr bool grouped = false;
+};
+
+template <typename R>
+struct NaxRunStorage<R, true, omlx_void<decltype(omlx_lvalue<R>().fetch_four(0))>> {
+  using type = decltype(omlx_lvalue<R>().fetch_four(0));
+  static constant constexpr bool grouped = true;
+};
+
+template <
+    typename T,
+    typename F,
+    int K,
+    int BN,
+    int BK,
+    int LT,
+    bool ALIGN_N,
+    int STRIDE = BK + 16 / sizeof(T),
+    bool GROUPED = false>
+struct NaxWeightLoader {
+  using R = typename F::template Runs<K>;
+  using P = typename R::P;
+  using Codes = typename R::Codes;
+  static constant constexpr int kTPR = LT / BN;
+  static constant constexpr int kVPT = BK / kTPR;
+  static constant constexpr int kRuns = kVPT / R::RUN;
+  static constant constexpr int kGV = kVPT < R::GROUP ? kVPT : R::GROUP;
+  static constant constexpr int kNG = kVPT / kGV;
+  static constant constexpr int kRPG = kGV / R::RUN;
+  static constant constexpr int kBKP = STRIDE;
+  static_assert(LT % BN == 0 && BK % kTPR == 0, "nax loader tile split");
+  static_assert(kRuns * R::RUN == kVPT && kNG * kRPG == kRuns, "nax group split");
+
+  const R runs;
+  const short row;
+  const short col;
+  using Storage = NaxRunStorage<R, GROUPED && kRuns % 4 == 0>;
+  typename Storage::type codes[Storage::grouped ? kRuns / 4 : kRuns];
+  P p[kNG];
+
+  METAL_FUNC NaxWeightLoader(
+      const F m,
+      const size_t w_row,
+      const short tgp_bn,
+      const uint lid) thread
+      : runs(
+            m,
+            w_row + size_t((lid < uint(LT) && (ALIGN_N || int(lid / kTPR) < int(tgp_bn)))
+                               ? int(lid / kTPR)
+                               : 0)),
+        row(short(lid / kTPR)),
+        col(short((lid % kTPR) * kVPT)) {}
+
+  template <int... Rn, int... Gn>
+  METAL_FUNC void fetch_(omlx_ints<Rn...>, omlx_ints<Gn...>, const int kb) thread {
+    if constexpr (Storage::grouped) {
+      const int run0 = (kb * BK + col) / R::RUN;
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRuns / 4; ++i) {
+        codes[i] = runs.fetch_four(run0 / 4 + i);
+      }
+      ((p[Gn] = runs.params((kb * BK + col + Gn * kGV) / R::GROUP)), ...);
+    } else {
+      const uint k0 = uint(kb * BK + col);
+      const uint run0 = k0 / uint(R::RUN);
+      ((codes[Rn] = runs.fetch(int(run0) + Rn)), ...);
+      ((p[Gn] = runs.params(int((k0 + uint(Gn * kGV)) / uint(R::GROUP)))), ...);
+    }
+  }
+
+  template <int... Rn, int... Gn>
+  METAL_FUNC void fetch_tail_(
+      omlx_ints<Rn...>, omlx_ints<Gn...>, const int kb, const int k_valid) thread {
+    const int run0 = (kb * BK + col) / R::RUN;
+    ((col + Rn * R::RUN < k_valid ? void(codes[Rn] = runs.fetch(run0 + Rn))
+                                  : void()),
+     ...);
+    ((col + Gn * kGV < k_valid
+          ? void(p[Gn] = runs.params((kb * BK + col + Gn * kGV) / R::GROUP))
+          : void()),
+     ...);
+  }
+
+  template <int r, int... I>
+  METAL_FUNC void store_run_(threadgroup T* dst, omlx_ints<I...>) const thread {
+    vec<T, R::RUN> v;
+    const Codes run = [&]() {
+      if constexpr (Storage::grouped) {
+        return codes[r / 4].run(r % 4);
+      } else {
+        return codes[r];
+      }
+    }();
+    ((v[I] = static_cast<T>(R::weight(p[r / kRPG], run, int(I)))), ...);
+#ifdef OMLX_INTERLEAVED_WEIGHTS
+    *(threadgroup vec<T, R::RUN>*)(dst + interleaved_offset<BK>(row, col + r * R::RUN)) = v;
+#else
+    *(threadgroup vec<T, R::RUN>*)(dst + r * R::RUN) = v;
+#endif
+  }
+
+  template <int... Rn>
+  METAL_FUNC void store_(
+      omlx_ints<Rn...>, threadgroup T* dst, const int k_valid) const thread {
+    ((col + Rn * R::RUN < k_valid
+          ? store_run_<Rn>(dst, omlx_iota<R::RUN>())
+          : void()),
+     ...);
+  }
+
+  METAL_FUNC void fetch(const int kb) thread {
+    fetch_(omlx_iota<kRuns>(), omlx_iota<kNG>(), kb);
+  }
+
+  METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
+    fetch_tail_(omlx_iota<kRuns>(), omlx_iota<kNG>(), kb, k_valid);
+  }
+
+  METAL_FUNC void store_words(threadgroup T* Ws, const int k_valid) const thread {
+#ifdef OMLX_INTERLEAVED_WEIGHTS
+    store_(omlx_iota<kRuns>(), Ws, k_valid);
+#else
+    store_(omlx_iota<kRuns>(), Ws + row * kBKP + col, k_valid);
+#endif
+  }
+
+  METAL_FUNC void store(threadgroup T* Ws) const thread {
+    store_words(Ws, BK);
+  }
+
+  template <int... I>
+  METAL_FUNC void zero_(omlx_ints<I...>, threadgroup T* dst) const thread {
+    ((dst[I] = T(0)), ...);
+  }
+
+  METAL_FUNC void zero(threadgroup T* Ws) const thread {
+    zero_(omlx_iota<kVPT>(), Ws + row * kBKP + col);
+  }
+};
+
+"""
+
+_NAX_PACKED_HEAD = r"""
+using namespace metal;
+namespace omlx_nax_dense {
+using namespace mlx::steel;
+
+#ifdef OMLX_INTERLEAVED_WEIGHTS
+// Group the eight-code runs of 16 output channels contiguously for NAX B reads.
+template <int BK>
+METAL_FUNC int interleaved_offset(int row, int k) {
+  return (row / 16) * (16 * BK) + (k / 8) * (16 * 8) + (row % 16) * 8 + k % 8;
+}
+#endif
+
+
+template <typename...> using run_void = void;
+template <typename R> struct DefaultRun {
+  using Codes = typename R::Codes;
+  using Scale = typename R::P;
+  static Codes fetch(thread const R& src, int run) { return src.fetch(run); }
+  static Scale fetch_scale(thread const R& src, int g) { return src.params(g); }
+  static typename R::P decode_scale(Scale s) { return s; }
+  static bool is_slow(thread const typename R::P&) { return false; }
+  template <typename T> static void store_fast(
+      threadgroup T* dst, thread const typename R::P& p, thread const Codes& codes) {
+    vec<T, R::RUN> v;
+    for (int i=0;i<R::RUN;++i) v[i]=T(R::weight(p,codes,i));
+    *(threadgroup vec<T,R::RUN>*)dst=v;
+  }
+  template <typename T> static void store(
+      threadgroup T* dst, thread const typename R::P& p, thread const Codes& codes) {
+    store_fast(dst, p, codes);
+  }
+};
+template <typename R, typename = void> struct SelectRun { using type = DefaultRun<R>; };
+template <typename R> struct SelectRun<R, run_void<typename R::Staged>> { using type = typename R::Staged; };
+template <typename R> using StagedRun = typename SelectRun<R>::type;
+template <
     typename T,
     typename F,
     int K,
@@ -545,7 +1013,10 @@ ${reader}template <
 struct NaxWeightLoader {
   using R = typename F::template Runs<K>;
   using P = typename R::P;
-${reader_types}  static constant constexpr int kTPR = LT / BN;
+  using Reader = StagedRun<R>;
+  using Codes = typename Reader::Codes;
+  using Scale = typename Reader::Scale;
+  static constant constexpr int kTPR = LT / BN;
   static constant constexpr int kVPT = BK / kTPR;
   static constant constexpr int kRuns = kVPT / R::RUN;
   static constant constexpr int kGV = kVPT < R::GROUP ? kVPT : R::GROUP;
@@ -559,7 +1030,8 @@ ${reader_types}  static constant constexpr int kTPR = LT / BN;
   const short row;
   const short col;
   Codes codes[kRuns];
-${scale_field}
+  Scale sc[kNG];
+
   METAL_FUNC NaxWeightLoader(
       const F m,
       const size_t w_row,
@@ -576,24 +1048,76 @@ ${scale_field}
   template <int... Rn, int... Gn>
   METAL_FUNC void fetch_(omlx_ints<Rn...>, omlx_ints<Gn...>, const int kb) thread {
     const int run0 = (kb * BK + col) / R::RUN;
-    ((codes[Rn] = ${fetch}run0 + Rn)), ...);
-    ((${fetch_scale}(kb * BK + col + Gn * kGV) / R::GROUP)), ...);
+    ((codes[Rn] = Reader::fetch(runs, run0 + Rn)), ...);
+    ((sc[Gn] = Reader::fetch_scale(runs, (kb * BK + col + Gn * kGV) / R::GROUP)), ...);
   }
 
   template <int... Rn, int... Gn>
   METAL_FUNC void fetch_tail_(
       omlx_ints<Rn...>, omlx_ints<Gn...>, const int kb, const int k_valid) thread {
     const int run0 = (kb * BK + col) / R::RUN;
-    ((col + Rn * R::RUN < k_valid ? void(codes[Rn] = ${fetch}run0 + Rn))
+    ((col + Rn * R::RUN < k_valid ? void(codes[Rn] = Reader::fetch(runs, run0 + Rn))
                                   : void()),
      ...);
     ((col + Gn * kGV < k_valid
-          ? void(${fetch_scale}(kb * BK + col + Gn * kGV) / R::GROUP))
+          ? void(sc[Gn] = Reader::fetch_scale(runs, (kb * BK + col + Gn * kGV) / R::GROUP))
           : void()),
      ...);
   }
 
-${store_methods}
+  template <int r, bool SLOW>
+  METAL_FUNC void store_one_(threadgroup T* dst, const P pg) const thread {
+#ifdef OMLX_INTERLEAVED_WEIGHTS
+    dst += interleaved_offset<BK>(row, col + r * R::RUN);
+#else
+    dst += r * R::RUN;
+#endif
+    if constexpr (SLOW) {
+      Reader::store(dst, pg, codes[r]);
+    } else {
+      Reader::store_fast(dst, pg, codes[r]);
+    }
+  }
+
+  template <int g, int... Rn>
+  METAL_FUNC void store_group_(
+      threadgroup T* dst, const int k_valid, omlx_ints<Rn...>) const thread {
+    const P pg = Reader::decode_scale(sc[g]);
+    if (__builtin_expect(Reader::is_slow(pg), 0)) {
+      ((col + (g * kRPG + Rn) * R::RUN < k_valid
+            ? store_one_<g * kRPG + Rn, true>(dst, pg)
+            : void()),
+       ...);
+    } else {
+      ((col + (g * kRPG + Rn) * R::RUN < k_valid
+            ? store_one_<g * kRPG + Rn, false>(dst, pg)
+            : void()),
+       ...);
+    }
+  }
+
+  template <int... Gn>
+  METAL_FUNC void store_(
+      omlx_ints<Gn...>, threadgroup T* dst, const int k_valid) const thread {
+    (store_group_<Gn>(dst, k_valid, omlx_iota<kRPG>()), ...);
+  }
+
+  METAL_FUNC void fetch(const int kb) thread {
+    fetch_(omlx_iota<kRuns>(), omlx_iota<kNG>(), kb);
+  }
+
+  METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
+    fetch_tail_(omlx_iota<kRuns>(), omlx_iota<kNG>(), kb, k_valid);
+  }
+
+  METAL_FUNC void store_words(threadgroup T* Ws, const int k_valid) const thread {
+#ifdef OMLX_INTERLEAVED_WEIGHTS
+    store_(omlx_iota<kNG>(), Ws, k_valid);
+#else
+    store_(omlx_iota<kNG>(), Ws + row * kBKP + col, k_valid);
+#endif
+  }
+
   METAL_FUNC void store(threadgroup T* Ws) const thread {
     store_words(Ws, BK);
   }
@@ -608,7 +1132,9 @@ ${store_methods}
   }
 };
 
-template <typename T>
+"""
+
+_NAX_DENSE_CORE = r"""template <typename T>
 METAL_FUNC void mma_2m1n(
     thread BaseNAXFrag::dtype_frag_t<float>& Cm0,
     thread BaseNAXFrag::dtype_frag_t<float>& Cm1,
@@ -984,13 +1510,29 @@ METAL_FUNC void dense_nax(
   }
 }
 
-// Contiguous MLX views may begin at any element offset. A vector-pointer
-// cast promises vector alignment to Metal, even when the buffer is a view.
+"""
+
+_NAX_PLAIN_TAIL = r"""// Contiguous MLX views may begin at any element offset. packed_ushort4 has
+// 2-byte alignment matching 16-bit elements, avoiding memcpy overhead on N=8.
 template <typename T, ushort N>
 METAL_FUNC vec<T, N> load_activation(const device T* p) {
-  vec<T, N> value;
-  __builtin_memcpy(&value, p, sizeof(value));
-  return value;
+  if constexpr (sizeof(T) == 2 && N == 8) {
+    const packed_ushort4 lo = *(const device packed_ushort4*)p;
+    const packed_ushort4 hi = *(const device packed_ushort4*)(p + 4);
+    const vec<T, 4> vlo = as_type<vec<T, 4>>(ushort4(lo));
+    const vec<T, 4> vhi = as_type<vec<T, 4>>(ushort4(hi));
+    vec<T, 8> out;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 4; ++i) {
+      out[i] = vlo[i];
+      out[i + 4] = vhi[i];
+    }
+    return out;
+  } else {
+    vec<T, N> value;
+    __builtin_memcpy(&value, p, sizeof(value));
+    return value;
+  }
 }
 
 // An eight-code run fills one lane of a 16 x BN x 32 cooperative operation.
@@ -1002,14 +1544,222 @@ METAL_FUNC void register_tile(
     threadgroup float4* partials, uint3 group, uint sg, uint lane) {
   using R = typename F::template Runs<K>;
   constexpr int tiles = BN / 16, WK = 8, values = BK / 4;
+  constexpr short runs_per_lane = values / R::RUN;
+  static_assert(BM == 8 || BM == 16, "one row fragment");
+  const short2 sc = BaseNAXFrag::get_coord();
+  const int row0 = group.y * BM, col0 = group.x * BN;
+  const int live = min(BM, rows - row0);
+  const int lane_offset = (int(sc.x) / 4) * values;
+  const bool x_rows[2] = {int(sc.y) < live, 8 < BM && 8 + int(sc.y) < live};
+  const device T* x_base[2] = {
+      x + size_t(row0 + int(sc.y)) * K + lane_offset,
+      x + size_t(row0 + 8 + int(sc.y)) * K + lane_offset};
+
+  if constexpr (
+      !COMPENSATE && sizeof(W) == sizeof(T) && BM == 16 && BN % 32 == 0 && BK == 128) {
+    constexpr short tk = BK / 16;
+    NAXTile<float, 1, tiles> d;
+    d.clear();
+    for (int kb = int(sg) * BK; kb < K; kb += WK * BK) {
+      const uint k = uint(kb + lane_offset);
+      typename R::Codes codes[2 * tiles][runs_per_lane];
+      constexpr short groups = (values + R::GROUP - 1) / R::GROUP;
+      typename R::P params[2 * tiles][groups];
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < tiles; ++j) {
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; ++h) {
+          const short wr = 2 * j + h;
+          const R reader(w, size_t(col0 + 16 * j + 8 * h + int(sc.y)));
+          if constexpr (NaxRunStorage<R, runs_per_lane == 4 && R::RUN == 8>::grouped) {
+            const auto packet = reader.fetch_four(k / uint(4 * R::RUN));
+            STEEL_PRAGMA_UNROLL
+            for (short i = 0; i < 4; ++i) codes[wr][i] = packet.run(i);
+          } else {
+            STEEL_PRAGMA_UNROLL
+            for (short i = 0; i < runs_per_lane; ++i)
+              codes[wr][i] = reader.fetch(int(k / uint(R::RUN)) + i);
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < groups; ++i)
+            params[wr][i] = reader.params(int(k / uint(R::GROUP)) + i);
+        }
+      }
+      vec<T, 8> xs[BM / 8][runs_per_lane];
+      if (__builtin_is_aligned(x, sizeof(vec<T, 8>))) {
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < BM / 8; ++h) {
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < runs_per_lane; ++i) {
+            xs[h][i] = x_rows[h]
+                ? *(const device vec<T, 8>*)(x_base[h] + kb + 8 * i)
+                : vec<T, 8>(0);
+          }
+        }
+      } else {
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < BM / 8; ++h) {
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < runs_per_lane; ++i) {
+            xs[h][i] = x_rows[h]
+                ? load_activation<T, 8>(x_base[h] + kb + 8 * i)
+                : vec<T, 8>(0);
+          }
+        }
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short f = 0; f < tk; ++f) {
+        BaseNAXFrag::dtype_frag_t<T> a;
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; ++h) {
+          STEEL_PRAGMA_UNROLL
+          for (short c = 0; c < 4; ++c) {
+            a[4 * h + c] = xs[h][f / 2][4 * (f % 2) + c];
+          }
+        }
+        BaseNAXFrag::dtype_frag_t<T> b[tiles];
+        const short run = f / 2;
+        const short base_i = 4 * (f % 2);
+        const short gi = (run * 8) / R::GROUP;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < tiles; ++j) {
+          STEEL_PRAGMA_UNROLL
+          for (short h = 0; h < 2; ++h) {
+            const short wr = 2 * j + h;
+            STEEL_PRAGMA_UNROLL
+            for (short c = 0; c < 4; ++c) {
+              b[j][4 * h + c] = static_cast<T>(
+                  R::weight(params[wr][gi], codes[wr][run], base_i + c));
+            }
+          }
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < tiles; j += 2) {
+          BaseNAXFrag::mma(
+              d.frag_at(0, j), d.frag_at(0, j + 1), a,
+              metal::bool_constant<false>{}, b[j], b[j + 1],
+              metal::bool_constant<true>{});
+        }
+      }
+    }
+    threadgroup float* ps = (threadgroup float*)partials;
+    d.template store<float, BN, 1>(ps + sg * BM * BN);
+  } else {
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, BN, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto a = op.template get_left_input_cooperative_tensor<T, W, float>();
+    auto b = op.template get_right_input_cooperative_tensor<T, W, float>();
+    auto residual = op.template get_right_input_cooperative_tensor<T, W, float>();
+    auto acc = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 8 * tiles; ++i) acc[i] = 0.f;
+
+    for (int kb = int(sg) * BK; kb < K; kb += WK * BK) {
+      const uint k = uint(kb + lane_offset);
+      typename R::Codes codes[2 * tiles][runs_per_lane];
+      constexpr short groups = (values + R::GROUP - 1) / R::GROUP;
+      typename R::P params[2 * tiles][groups];
+      STEEL_PRAGMA_UNROLL
+      for (short h = 0; h < 2 * tiles; ++h) {
+        const R reader(w, size_t(col0 + 8 * h + int(sc.y)));
+        if constexpr (NaxRunStorage<R, runs_per_lane == 4 && R::RUN == 8>::grouped) {
+          const auto packet = reader.fetch_four(k / uint(4 * R::RUN));
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 4; ++i) codes[h][i] = packet.run(i);
+        } else {
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < runs_per_lane; ++i)
+            codes[h][i] = reader.fetch(int(k / uint(R::RUN)) + i);
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < groups; ++i)
+          params[h][i] = reader.params(int(k / uint(R::GROUP)) + i);
+      }
+      vec<T, 8> xs[runs_per_lane];
+      if constexpr (BM == 8) {
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < runs_per_lane; ++i) {
+          xs[i] = x_rows[0]
+              ? load_activation<T, 8>(x_base[0] + kb + i * 8)
+              : vec<T, 8>(0);
+        }
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short run = 0; run < runs_per_lane; ++run) {
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; ++h) {
+          vec<T, 8> xv;
+          if constexpr (BM == 8) {
+            xv = (h == 0) ? xs[run] : vec<T, 8>(0);
+          } else {
+            xv = x_rows[h]
+                ? load_activation<T, 8>(x_base[h] + kb + run * 8)
+                : vec<T, 8>(0);
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 8; ++i) {
+            const short e = (i / 4) * 8 + h * 4 + i % 4;
+            a[e] = xv[i];
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < tiles; ++j) {
+              const short wr = 2 * j + h;
+              const short slot = (i / 4 * tiles + j) * 8 + h * 4 + i % 4;
+              const float weight = R::weight(params[wr][run * 8 / R::GROUP], codes[wr][run], i);
+              const W high = W(weight);
+              b[slot] = high;
+              if constexpr (COMPENSATE) residual[slot] = T(weight - float(high));
+            }
+          }
+        }
+        op.run(a, b, acc);
+        if constexpr (COMPENSATE) op.run(a, residual, acc);
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short h = 0; h < BM / 8; ++h) {
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < tiles; ++j) {
+        float4 v;
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 4; ++i) v[i] = acc[8 * j + 4 * h + i];
+        partials[(sg * BM + h * 8 + sc.y) * (BN / 4) + j * 4 + sc.x / 4] = v;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint v = sg * 32 + lane;
+  if (v < uint(live * (BN / 4))) {
+"""
+
+_NAX_PACKED_TAIL = r"""// Contiguous MLX views may begin at any element offset. A vector-pointer
+// cast promises vector alignment to Metal, even when the buffer is a view.
+template <typename T, ushort N>
+METAL_FUNC vec<T, N> load_activation(const device T* p) {
+  vec<T, N> value;
+  __builtin_memcpy(&value, p, sizeof(value));
+  return value;
+}
+
+// An eight-code run fills one lane of a 16 x BN x 32 cooperative operation.
+// All lanes apply the same K permutation to both operands. Eight SIMD groups
+// cover disjoint K blocks and reduce FP32 fragments before the output cast.
+template <typename T, int K, int BM, int BN, int BK, bool COMPENSATE, typename F>
+METAL_FUNC void register_tile(
+    const F w, const device T* x, device T* y, int rows, int n,
+    threadgroup float4* partials, uint3 group, uint sg, uint lane) {
+  using R = typename F::template Runs<K>;
+  constexpr int tiles = BN / 16, WK = 8, values = BK / 4;
   static_assert(BM == 8 || BM == 16, "one row fragment");
   constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
       16, BN, 32, false, true, true,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
   mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-  auto a = op.template get_left_input_cooperative_tensor<T, W, float>();
-  auto b = op.template get_right_input_cooperative_tensor<T, W, float>();
-  auto residual = op.template get_right_input_cooperative_tensor<T, W, float>();
+  auto a = op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto b = op.template get_right_input_cooperative_tensor<T, T, float>();
+  auto residual = op.template get_right_input_cooperative_tensor<T, T, float>();
   auto acc = op.template get_destination_cooperative_tensor<
       metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
   STEEL_PRAGMA_UNROLL
@@ -1051,7 +1801,7 @@ METAL_FUNC void register_tile(
             const short wr = 2 * j + h;
             const short slot = (i / 4 * tiles + j) * 8 + h * 4 + i % 4;
             const float weight = R::weight(params[wr][run * 8 / R::GROUP], codes[wr][run], i);
-            const W high = W(weight);
+            const T high = T(weight);
             b[slot] = high;
             if constexpr (COMPENSATE) residual[slot] = T(weight - float(high));
           }
@@ -1075,134 +1825,10 @@ METAL_FUNC void register_tile(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint v = sg * 32 + lane;
   if (v < uint(live * (BN / 4))) {
-""")
+"""
 
-_NAX_REGISTER_PREFIX = _NAX_PREFIX.substitute(
-    reader="",
-    reader_types="  using Codes = typename R::Codes;\n",
-    scale_field="  P p[kNG];\n",
-    fetch="runs.fetch(",
-    fetch_scale="p[Gn] = runs.params(",
-    store_methods=r"""  template <int r, int... I>
-  METAL_FUNC void store_run_(threadgroup T* dst, omlx_ints<I...>) const thread {
-    vec<T, R::RUN> v;
-    ((v[I] = static_cast<T>(R::weight(p[r / kRPG], codes[r], int(I)))), ...);
-#ifdef OMLX_INTERLEAVED_WEIGHTS
-    *(threadgroup vec<T, R::RUN>*)(dst + interleaved_offset<BK>(row, col + r * R::RUN)) = v;
-#else
-    *(threadgroup vec<T, R::RUN>*)(dst + r * R::RUN) = v;
-#endif
-  }
-
-  template <int... Rn>
-  METAL_FUNC void store_(
-      omlx_ints<Rn...>, threadgroup T* dst, const int k_valid) const thread {
-    ((col + Rn * R::RUN < k_valid
-          ? store_run_<Rn>(dst, omlx_iota<R::RUN>())
-          : void()),
-     ...);
-  }
-
-  METAL_FUNC void fetch(const int kb) thread {
-    fetch_(omlx_iota<kRuns>(), omlx_iota<kNG>(), kb);
-  }
-
-  METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
-    fetch_tail_(omlx_iota<kRuns>(), omlx_iota<kNG>(), kb, k_valid);
-  }
-
-  METAL_FUNC void store_words(threadgroup T* Ws, const int k_valid) const thread {
-#ifdef OMLX_INTERLEAVED_WEIGHTS
-    store_(omlx_iota<kRuns>(), Ws, k_valid);
-#else
-    store_(omlx_iota<kRuns>(), Ws + row * kBKP + col, k_valid);
-#endif
-  }
-""",
-)
-_NAX_PACKED_PREFIX = _NAX_PREFIX.substitute(
-    reader=r"""
-template <typename...> using run_void = void;
-template <typename R> struct DefaultRun {
-  using Codes = typename R::Codes;
-  using Scale = typename R::P;
-  static Codes fetch(thread const R& src, int run) { return src.fetch(run); }
-  static Scale fetch_scale(thread const R& src, int g) { return src.params(g); }
-  static typename R::P decode_scale(Scale s) { return s; }
-  static bool is_slow(thread const typename R::P&) { return false; }
-  template <typename T> static void store_fast(
-      threadgroup T* dst, thread const typename R::P& p, thread const Codes& codes) {
-    vec<T, R::RUN> v;
-    for (int i=0;i<R::RUN;++i) v[i]=T(R::weight(p,codes,i));
-    *(threadgroup vec<T,R::RUN>*)dst=v;
-  }
-  template <typename T> static void store(
-      threadgroup T* dst, thread const typename R::P& p, thread const Codes& codes) {
-    store_fast(dst, p, codes);
-  }
-};
-template <typename R, typename = void> struct SelectRun { using type = DefaultRun<R>; };
-template <typename R> struct SelectRun<R, run_void<typename R::Staged>> { using type = typename R::Staged; };
-template <typename R> using StagedRun = typename SelectRun<R>::type;
-""",
-    reader_types="  using Reader = StagedRun<R>;\n  using Codes = typename Reader::Codes;\n  using Scale = typename Reader::Scale;\n",
-    scale_field="  Scale sc[kNG];\n",
-    fetch="Reader::fetch(runs, ",
-    fetch_scale="sc[Gn] = Reader::fetch_scale(runs, ",
-    store_methods=r"""  template <int r, bool SLOW>
-  METAL_FUNC void store_one_(threadgroup T* dst, const P pg) const thread {
-#ifdef OMLX_INTERLEAVED_WEIGHTS
-    dst += interleaved_offset<BK>(row, col + r * R::RUN);
-#else
-    dst += r * R::RUN;
-#endif
-    if constexpr (SLOW) {
-      Reader::store(dst, pg, codes[r]);
-    } else {
-      Reader::store_fast(dst, pg, codes[r]);
-    }
-  }
-
-  template <int g, int... Rn>
-  METAL_FUNC void store_group_(
-      threadgroup T* dst, const int k_valid, omlx_ints<Rn...>) const thread {
-    const P pg = Reader::decode_scale(sc[g]);
-    if (__builtin_expect(Reader::is_slow(pg), 0)) {
-      ((col + (g * kRPG + Rn) * R::RUN < k_valid
-            ? store_one_<g * kRPG + Rn, true>(dst, pg)
-            : void()),
-       ...);
-    } else {
-      ((col + (g * kRPG + Rn) * R::RUN < k_valid
-            ? store_one_<g * kRPG + Rn, false>(dst, pg)
-            : void()),
-       ...);
-    }
-  }
-
-  template <int... Gn>
-  METAL_FUNC void store_(
-      omlx_ints<Gn...>, threadgroup T* dst, const int k_valid) const thread {
-    (store_group_<Gn>(dst, k_valid, omlx_iota<kRPG>()), ...);
-  }
-
-  METAL_FUNC void fetch(const int kb) thread {
-    fetch_(omlx_iota<kRuns>(), omlx_iota<kNG>(), kb);
-  }
-
-  METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
-    fetch_tail_(omlx_iota<kRuns>(), omlx_iota<kNG>(), kb, k_valid);
-  }
-
-  METAL_FUNC void store_words(threadgroup T* Ws, const int k_valid) const thread {
-#ifdef OMLX_INTERLEAVED_WEIGHTS
-    store_(omlx_iota<kNG>(), Ws, k_valid);
-#else
-    store_(omlx_iota<kNG>(), Ws + row * kBKP + col, k_valid);
-#endif
-  }
-""",
-)
+_NAX_REGISTER_PREFIX = _NAX_PLAIN_HEAD + _NAX_DENSE_CORE + _NAX_PLAIN_TAIL
+_NAX_PACKED_PREFIX = _NAX_PACKED_HEAD + _NAX_DENSE_CORE + _NAX_PACKED_TAIL
 
 _NAX_REGISTER_SUM = r"""    float4 sum = 0;
     STEEL_PRAGMA_UNROLL
@@ -1215,10 +1841,118 @@ _NAX_REGISTER_SUFFIX = r"""
 }
 
 // Each SIMD group owns 16 rows and the full width of the threadgroup tile.
+// Overlap next-step activation loads with NAX MMA while dequantizing into the
+// alternate shared buffer.
+template <typename T, typename U, int K, int BM, int BN, int BK, int WM,
+          int STRIDE, int SPLIT_K, typename F>
+METAL_FUNC void prefetch_tile(
+    const F w, const device T* x, device U* y, int rows, int n,
+    threadgroup T* ws, uint3 group, uint sg, uint lane) {
+  constexpr int blocks = K / (SPLIT_K * BK), tile_size = BN * STRIDE;
+  constexpr int threads = WM * 32;
+  constexpr short fragments = BK / 16;
+  const int row0 = int(group.y) * BM, col0 = int(group.x) * BN;
+  const int tile_rows = min(BM, rows - row0);
+  const int live = min(16, tile_rows - int(sg) * 16);
+  const short2 sc = BaseNAXFrag::get_coord();
+#ifdef OMLX_INTERLEAVED_WEIGHTS
+  const int w_base = (int(sc.x) >> 3) * 128 + int(sc.y) * 8 + (int(sc.x) & 7);
+#endif
+  const int start = int(group.z) * blocks;
+  NaxWeightLoader<T, F, K, BN, BK, threads, true, STRIDE, true> reader(
+      w, size_t(col0), BN, sg * 32 + lane);
+  const device T* xp[2];
+  STEEL_PRAGMA_UNROLL
+  for (short h = 0; h < 2; ++h) {
+    const int r = int(sg) * 16 + h * 8 + int(sc.y);
+    const int row = min(r, tile_rows - 1);
+    xp[h] = x + size_t(row0 + row) * K + start * BK + sc.x;
+  }
+
+  NAXTile<float, 1, BN / 16> d;
+  d.clear();
+  vec<T, 4> current[fragments][2];
+  reader.fetch(start);
+  reader.store(ws);
+  if (live > 0) {
+    STEEL_PRAGMA_UNROLL
+    for (short f = 0; f < fragments; ++f) {
+      STEEL_PRAGMA_UNROLL
+      for (short h = 0; h < 2; ++h)
+        current[f][h] = load_activation<T, 4>(xp[h] + 16 * f);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  STEEL_PRAGMA_NO_UNROLL
+  for (int step = 0; step < blocks; ++step) {
+    const bool more = step + 1 < blocks;
+    if (more) reader.fetch(start + step + 1);
+    if (live > 0) {
+      const int next_k = (step + int(more)) * BK;
+#ifdef OMLX_INTERLEAVED_WEIGHTS
+      const threadgroup T* weights = ws + (step & 1) * tile_size + w_base;
+#else
+      const threadgroup T* weights = ws + (step & 1) * tile_size + sc.y * STRIDE + sc.x;
+#endif
+      STEEL_PRAGMA_UNROLL
+      for (short f = 0; f < fragments; ++f) {
+        BaseNAXFrag::dtype_frag_t<T> a;
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; ++h) {
+          STEEL_PRAGMA_UNROLL
+          for (short c = 0; c < 4; ++c) a[h * 4 + c] = current[f][h][c];
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; ++h)
+          current[f][h] = load_activation<T, 4>(xp[h] + next_k + 16 * f);
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < BN / 16; j += 2) {
+          BaseNAXFrag::dtype_frag_t<T> b[2];
+          STEEL_PRAGMA_UNROLL
+          for (short col = 0; col < 2; ++col) {
+            STEEL_PRAGMA_UNROLL
+            for (short h = 0; h < 2; ++h) {
+#ifdef OMLX_INTERLEAVED_WEIGHTS
+              const vec<T, 4> v = *(const threadgroup vec<T, 4>*)(
+                  weights + (j + col) * (16 * BK) + h * 64 + f * 256);
+#else
+              const vec<T, 4> v = *(const threadgroup vec<T, 4>*)(
+                  weights + ((j + col) * 16 + h * 8) * STRIDE + 16 * f);
+#endif
+              STEEL_PRAGMA_UNROLL
+              for (short c = 0; c < 4; ++c) b[col][h * 4 + c] = v[c];
+            }
+          }
+          BaseNAXFrag::mma(d.frag_at(0, j), d.frag_at(0, j + 1),
+              a, metal::bool_constant<false>{}, b[0], b[1], metal::bool_constant<true>{});
+        }
+      }
+    }
+    if (more) reader.store(ws + ((step + 1) & 1) * tile_size);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (live > 0) {
+    device U* out = y + (size_t(group.z) * rows + row0 + sg * 16) * n + col0;
+    if (live == 16) {
+      d.store(out, n);
+    } else {
+      d.store_rows(out, n, live);
+    }
+  }
+}
+
+}  // namespace omlx_nax_dense
+"""
+
+_NAX_PACKED_SUFFIX = r"""
+  }
+}
+
+// Each SIMD group owns 16 rows and the full width of the threadgroup tile.
 // Keep two generations of A in registers. Dequantize the prefetched packed
 // weights into the alternate shared buffer while the current tile is in use.
 template <typename T, typename U, int K, int BM, int BN, int BK, int WM,
-          int STRIDE, int SPLIT_K, typename F>
+          int STRIDE, int SPLIT_K, bool ALIGN_X, typename F>
 METAL_FUNC void prefetch_tile(
     const F w, const device T* x, device U* y, int rows, int n,
     threadgroup T* ws, uint3 group, uint sg, uint lane) {
@@ -1250,7 +1984,7 @@ METAL_FUNC void prefetch_tile(
     for (short f = 0; f < fragments; ++f) {
       STEEL_PRAGMA_UNROLL
       for (short h = 0; h < 2; ++h)
-        current[f][h] = load_activation<T, 4>(xp[h] + 16 * f);
+        current[f][h] = ALIGN_X ? *(const device vec<T, 4>*)(xp[h] + 16 * f) : load_activation<T, 4>(xp[h] + 16 * f);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1264,7 +1998,7 @@ METAL_FUNC void prefetch_tile(
       for (short f = 0; f < fragments; ++f) {
         STEEL_PRAGMA_UNROLL
         for (short h = 0; h < 2; ++h)
-          next[f][h] = load_activation<T, 4>(xp[h] + next_k + 16 * f);
+          next[f][h] = ALIGN_X ? *(const device vec<T, 4>*)(xp[h] + next_k + 16 * f) : load_activation<T, 4>(xp[h] + next_k + 16 * f);
       }
 #ifdef OMLX_INTERLEAVED_WEIGHTS
       const threadgroup T* weights = ws + (step & 1) * tile_size;
@@ -1318,21 +2052,6 @@ METAL_FUNC void prefetch_tile(
 
 }  // namespace omlx_nax_dense
 """
-
-_NAX_PACKED_SUFFIX = (
-    _NAX_REGISTER_SUFFIX.replace(
-        "int STRIDE, int SPLIT_K, typename F>",
-        "int STRIDE, int SPLIT_K, bool ALIGN_X, typename F>",
-    )
-    .replace(
-        "load_activation<T, 4>(xp[h] + 16 * f)",
-        "ALIGN_X ? *(const device vec<T, 4>*)(xp[h] + 16 * f) : load_activation<T, 4>(xp[h] + 16 * f)",
-    )
-    .replace(
-        "load_activation<T, 4>(xp[h] + next_k + 16 * f)",
-        "ALIGN_X ? *(const device vec<T, 4>*)(xp[h] + next_k + 16 * f) : load_activation<T, 4>(xp[h] + next_k + 16 * f)",
-    )
-)
 
 _NAX_HEADER = _NAX_REGISTER_PREFIX + _NAX_REGISTER_SUM + _NAX_REGISTER_SUFFIX
 _NAX_PACKED_HEADER = _NAX_PACKED_PREFIX + _NAX_REGISTER_SUM + _NAX_PACKED_SUFFIX
@@ -1391,12 +2110,39 @@ _NAX_SOURCE = """
 """
 
 
-_NAX_PACKED_SOURCE = _NAX_SOURCE.replace(
-    """        omlx_nax_dense::prefetch_tile<
-            T, metal::conditional_t<(SPLIT_K > 1), float, T>, K, BM, BN, BK,
-            WM, stride, SPLIT_K>(w, x, y, rows, int(w_weight_shape[0]), ws,
-                gid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);""",
-    """        if (__builtin_is_aligned(x, sizeof(metal::vec<T, 4>))) {
+_NAX_PACKED_SOURCE = """
+    int rows = 1;
+    for (int d = 0; d < x_ndim - 1; ++d) {
+      rows *= x_shape[d];
+    }
+    if constexpr (SCHED == 2) {
+      threadgroup float4 partials[8 * BM * (BN / 4)];
+      if constexpr (omlx_tile_face<decltype(w), K>::value) {
+        // Upstream's unaligned few-row matvec decodes weights in FP32.
+        // Retain the rounding residual for that input layout.
+        if (BM == 8 && rows < 8 &&
+            (!__builtin_is_aligned(x, 16) || !__builtin_is_aligned(w_weight, 16))) {
+          omlx_nax_dense::register_tile<T, K, BM, BN, BK, true>(
+              w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
+              simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        } else {
+          omlx_nax_dense::register_tile<T, K, BM, BN, BK, false>(
+              w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
+              simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        }
+      }
+    } else if constexpr (SCHED == 3) {
+      constexpr int stride = BK + ROW_PAD;
+      threadgroup T ws[2 * BN * stride + PAD / sizeof(T)];
+      uint3 gid = threadgroup_position_in_grid;
+      if constexpr (GX > 0) {
+        const uint cols = uint(w_weight_shape[0]) / BN;
+        const uint m = gid.y / cols * GX + gid.x;
+        gid = uint3(gid.y % cols, m, gid.z);
+        if (m * BM >= uint(rows)) return;
+      }
+      if constexpr (omlx_tile_face<decltype(w), K>::value) {
+        if (__builtin_is_aligned(x, sizeof(metal::vec<T, 4>))) {
           omlx_nax_dense::prefetch_tile<
               T, metal::conditional_t<(SPLIT_K > 1), float, T>, K, BM, BN, BK,
               WM, stride, SPLIT_K, true>(w, x, y, rows, int(w_weight_shape[0]), ws,
@@ -1406,8 +2152,19 @@ _NAX_PACKED_SOURCE = _NAX_SOURCE.replace(
               T, metal::conditional_t<(SPLIT_K > 1), float, T>, K, BM, BN, BK,
               WM, stride, SPLIT_K, false>(w, x, y, rows, int(w_weight_shape[0]), ws,
                   gid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-        }""",
-)
+        }
+      }
+    } else {
+      constexpr int kBKP = BK + 16 / sizeof(T);
+      threadgroup T Ws[(SCHED == 1 ? 2 : 1) * BN * kBKP + PAD / sizeof(T)];
+      omlx_nax_dense::dense_nax<
+          T, metal::conditional_t<(SPLIT_K > 1), float, T>,
+          K, BM, BN, BK, WM, WN, ALIGN_N, SCHED, GX, SPLIT_K, K_PART>(
+          x, w, y, rows, int(w_weight_shape[0]), Ws,
+          threadgroup_position_in_grid, simdgroup_index_in_threadgroup,
+          thread_index_in_simdgroup);
+    }
+"""
 
 _SKELETON_TEXT = (
     _STEEL_HEADER + "\0" + _STEEL_SOURCE + "\0" + _NAX_HEADER + "\0" + _NAX_SOURCE
@@ -1417,6 +2174,8 @@ _NAX_PACKED_TEXT = _NAX_PACKED_HEADER + "\0" + _NAX_PACKED_SOURCE
 tuning.register_skeleton("dense_tile", _NAX_PACKED_TEXT, variant="packed_prefetch")
 _STEEL_REGISTER_TEXT = _STEEL_REGISTER_HEADER + "\0" + _STEEL_REGISTER_SOURCE
 tuning.register_skeleton("dense_tile", _STEEL_REGISTER_TEXT, variant="register_fp32")
+_STEEL_QMV_TEXT = _STEEL_QMV_HEADER + "\0" + _STEEL_QMV_SOURCE
+tuning.register_skeleton("dense_tile", _STEEL_QMV_TEXT, variant="register_qmv_fp32")
 
 _SPLITK_ACCUM_SOURCE = """
     using Idx = metal::conditional_t<IDX64, size_t, uint>;
@@ -2456,7 +3215,13 @@ _NAX_VARIANTS = frozenset(
     }
 )
 _STEEL_VARIANTS = frozenset(
-    {"steel", "register_fp32", "packed_register_fp32", "packed_wide"}
+    {
+        "steel",
+        "register_fp32",
+        "register_qmv_fp32",
+        "packed_register_fp32",
+        "packed_wide",
+    }
 )
 _PACKED_VARIANTS = frozenset(
     {
@@ -2502,6 +3267,8 @@ def _nax_source(variant: str | None = None) -> str:
 def _steel_body(schedule: str):
     if schedule == "register_fp32":
         return "omlx_steel_register", _STEEL_REGISTER_HEADER, _STEEL_REGISTER_SOURCE
+    if schedule == "register_qmv_fp32":
+        return "omlx_steel_register_qmv", _STEEL_QMV_HEADER, _STEEL_QMV_SOURCE
     if schedule == "packed_register_fp32":
         return (
             "omlx_steel_packed_register",
@@ -3233,6 +4000,12 @@ def _nax_spec(policy, k, n, rows, dtype):
     return template, grid, tg
 
 
+def _qmv_row_mode(policy: DenseTilePolicy, rows: int) -> tuple[bool, bool] | None:
+    if policy.backend == "steel" and policy.sched == "register_fp32" and policy.bm <= 4:
+        return (rows == policy.bm, rows % policy.bm != 0)
+    return None
+
+
 def _steel_spec(policy, k, n, rows, dtype):
     bm, bn, bk = policy.bm, policy.bn, policy.bk
     wm, wn = policy.wm, policy.wn
@@ -3247,10 +4020,20 @@ def _steel_spec(policy, k, n, rows, dtype):
             ("NSG", wm),
         ]
         return template, (32 * n_rows, wm * n_cols, 1), (32, wm, 1), 1
-    tgp = wm * wn * 32
     align_n = policy.align_n and (n % bn == 0)
     cache_p = policy.param_staging is ParamStaging.GROUP_STEPS_COUNTER
+    vec_store = policy.vec_store
     split_k, k_part = _split_k_geometry(k, bk, policy.split_k)
+    qmv_mode = _qmv_row_mode(policy, rows)
+    if qmv_mode is not None:
+        vec_store, cache_p = qmv_mode
+        tot_sg = bn * wm
+        grid = (32 * n_rows, tot_sg * n_cols, 1)
+        tg = (32, tot_sg, 1)
+    else:
+        tgp = wm * wn * 32
+        grid = (tgp * n_cols, n_rows, split_k)
+        tg = (tgp, 1, 1)
     template = [
         ("T", dtype),
         ("K", k),
@@ -3260,13 +4043,13 @@ def _steel_spec(policy, k, n, rows, dtype):
         ("WM", wm),
         ("WN", wn),
         ("ALIGN_N", align_n),
-        ("VEC_STORE", policy.vec_store),
+        ("VEC_STORE", vec_store),
         ("CACHE_P", cache_p),
         ("X_NREADS", policy.x_nreads),
         ("SPLIT_K", split_k),
         ("K_PART", k_part),
     ]
-    return template, (tgp * n_cols, n_rows, split_k), (tgp, 1, 1), split_k
+    return template, grid, tg, split_k
 
 
 def _launch(mm, policy: DenseTilePolicy, x: mx.array, operands: tuple) -> mx.array:
@@ -3313,12 +4096,11 @@ def _metal_key(plan, x, policy) -> tuple:
     """What one launch's Metal is built from: MLX binds an operand smaller
     than 8 elements, or a 0-d one, as a constant buffer (its address baked
     into the source), so those prove as a different Metal."""
-    return (
-        x.dtype,
-        plan.k,
-        policy,
-        tuple((a.size < 8, a.ndim == 0) for a in plan.operands),
-    )
+    op_flags = tuple((a.size < 8, a.ndim == 0) for a in plan.operands)
+    qmv_mode = _qmv_row_mode(policy, x.size // plan.k)
+    if qmv_mode is not None:
+        return (x.dtype, plan.k, policy, op_flags, qmv_mode)
+    return (x.dtype, plan.k, policy, op_flags)
 
 
 def _effective_policy(policy: DenseTilePolicy, k: int, n: int) -> DenseTilePolicy:
@@ -3632,43 +4414,61 @@ def warm_specs(
                 stackable=stackable,
             )
             op_shapes = tuple(s for s, _ in op_specs)
-            out_shape = (
-                (split_k, stand_rows, stand_n) if split_k > 1 else (stand_rows, stand_n)
-            )
-            out_dtype = mx.float32 if split_k > 1 else dtype
-            if eff.backend == "nax":
-                template, grid, threadgroup = _nax_spec(
-                    eff, plan.k, stand_n, stand_rows, dtype
+            if eff.backend == "steel" and eff.sched == "register_fp32" and eff.bm <= 4:
+                hi_row = (
+                    min(hi, max(bucket_lo, 2 * eff.bm + 1))
+                    if hi is not None
+                    else max(bucket_lo, 2 * eff.bm + 1)
                 )
+                qmv_modes: dict[tuple[bool, bool], int] = {}
+                for rows_cand in range(max(2, bucket_lo), hi_row + 1):
+                    mode = _qmv_row_mode(eff, rows_cand)
+                    if mode is not None:
+                        qmv_modes.setdefault(mode, rows_cand)
+                warm_items = [
+                    (rows_rep, (dtype, plan.k, eff, op_flags, mode))
+                    for mode, rows_rep in sorted(qmv_modes.items())
+                ]
             else:
-                template, grid, threadgroup, _ = _steel_spec(
-                    eff, plan.k, stand_n, stand_rows, dtype
+                warm_items = [(stand_rows, (dtype, plan.k, eff, op_flags))]
+            for warm_rows, proof_key in warm_items:
+                out_shape = (
+                    (split_k, warm_rows, stand_n)
+                    if split_k > 1
+                    else (warm_rows, stand_n)
                 )
-            inst = kernels.planned(
-                mm,
-                (((stand_rows, plan.k), dtype), *op_specs),
-                [out_dtype],
-                template=template,
-            )
-            in_shapes = ((stand_rows, plan.k), *op_shapes)
+                out_dtype = mx.float32 if split_k > 1 else dtype
+                if eff.backend == "nax":
+                    template, grid, threadgroup = _nax_spec(
+                        eff, plan.k, stand_n, warm_rows, dtype
+                    )
+                else:
+                    template, grid, threadgroup, _ = _steel_spec(
+                        eff, plan.k, stand_n, warm_rows, dtype
+                    )
+                inst = kernels.planned(
+                    mm,
+                    (((warm_rows, plan.k), dtype), *op_specs),
+                    [out_dtype],
+                    template=template,
+                )
+                in_shapes = ((warm_rows, plan.k), *op_shapes)
 
-            def dense_recipe(
-                in_shapes=in_shapes,
-                out_shapes=(out_shape,),
-                grid=grid,
-                threadgroup=threadgroup,
-            ):
-                return kernels.StandIn(
-                    input_shapes=in_shapes,
-                    output_shapes=out_shapes,
+                def dense_recipe(
+                    in_shapes=in_shapes,
+                    out_shapes=(out_shape,),
                     grid=grid,
                     threadgroup=threadgroup,
-                )
+                ):
+                    return kernels.StandIn(
+                        input_shapes=in_shapes,
+                        output_shapes=out_shapes,
+                        grid=grid,
+                        threadgroup=threadgroup,
+                    )
 
-            instances.setdefault(inst, dense_recipe)
-            proofs.setdefault(inst, []).append(
-                (plan.proof, (dtype, plan.k, eff, op_flags))
-            )
+                instances.setdefault(inst, dense_recipe)
+                proofs.setdefault(inst, []).append((plan.proof, proof_key))
             if split_k > 1:
                 accum_k = _splitk_accum_kernel(eff.compensated_bf16)
                 stand_total = stand_rows * stand_n
@@ -3941,7 +4741,8 @@ def _project_cold(
 
     def stand_in():
         operands = ((a.shape, a.dtype) for a in plan.operands)
-        return kernels.zeros(((16, plan.k), x.dtype), *operands), graph
+        stand_rows = rows if _qmv_row_mode(eff_policy, rows) is not None else 16
+        return kernels.zeros(((stand_rows, plan.k), x.dtype), *operands), graph
 
     if not plan.proof.prove(metal, stand_in, logger, *plan.said):
         return None

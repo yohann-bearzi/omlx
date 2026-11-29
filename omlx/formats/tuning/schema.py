@@ -118,7 +118,9 @@ class DenseTilePolicy:
     def skeleton_variant(self) -> str | None:
         """The separately measured emitter used by this policy."""
         if self.sched == "register_fp32":
-            return "register_fp32" if self.backend == "steel" else None
+            if self.backend == "steel":
+                return "register_qmv_fp32" if self.bm <= 4 else "register_fp32"
+            return None
         if self.sched in (
             "packed_register_fp32",
             "packed_wide",
@@ -201,26 +203,46 @@ class DenseTilePolicy:
         if self.sched == "packed_register_fp32" or (
             self.sched == "register_fp32" and self.backend == "steel"
         ):
+            if (
+                self.backend != "steel"
+                or self.split_k != 1
+                or self.gx != 0
+                or self.pad_bytes != 0
+                or self.x_nreads != 4
+                or self.param_staging is not ParamStaging.GROUP_STEPS_COUNTER
+                or self.vec_store
+                or _elem_bytes(dtype) != 2
+            ):
+                return False
+            if self.sched == "register_fp32" and self.bm <= 4:
+                tg = (
+                    self.bn * self.wm * self.bm * 4 if self.wm > 1 else 0
+                ) + kernels.table_bytes(face)
+                return (
+                    self.bm in (2, 3, 4)
+                    and self.bn in (1, 2, 4)
+                    and self.wm in (1, 2, 4)
+                    and self.bn * self.wm <= 8
+                    and self.wn == 1
+                    and self.bk in (64, 128)
+                    and not (self.align_n and n % self.bn)
+                    and k % (self.bk // 8) == 0
+                    and tg <= _THREADGROUP_BYTES
+                )
             valid_wm = (
                 (1, 2, 4, 8, 16)
                 if self.sched == "packed_register_fp32"
                 else (1, 2, 4, 8)
             )
             return (
-                self.backend == "steel"
-                and self.bm in (8, 16)
+                self.bm in (8, 16)
                 and self.bn in (8, 16, 32)
                 and self.bk == 128
                 and self.wm in valid_wm
-                and self.wn == self.split_k == 1
+                and self.wn == 1
                 and self.align_n
                 and n % self.bn == 0
                 and k % self.bk == 0
-                and self.gx == self.pad_bytes == 0
-                and self.x_nreads == 4
-                and self.param_staging is ParamStaging.GROUP_STEPS_COUNTER
-                and not self.vec_store
-                and _elem_bytes(dtype) == 2
                 and 4 * max(self.wm - 1, 1) * self.bm * self.bn
                 + kernels.table_bytes(face)
                 <= _THREADGROUP_BYTES

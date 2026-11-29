@@ -333,6 +333,9 @@ def test_v41_shapes_present_in_tuning_tables(monkeypatch, chip):
         "dense_tile", tile_dense._STEEL_REGISTER_TEXT, variant="register_fp32"
     )
     tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
+    )
+    tuning.register_skeleton(
         "dense_tile", tile_dense._NAX_PACKED_TEXT, variant="packed_prefetch"
     )
     tuning.register_skeleton(
@@ -422,6 +425,9 @@ def test_deepseek_v41_m3u_2048_mxfp8_dense_avoids_split_k(monkeypatch):
     tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
     tuning.register_skeleton(
         "dense_tile", tile_dense._STEEL_REGISTER_TEXT, variant="register_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
     )
     tuning.register_skeleton(
         "dense_tile", tile_dense._STEEL_PACKED_WIDE_TEXT, variant="packed_wide"
@@ -625,6 +631,54 @@ def test_deepseek_v41_mxfp4_sorted_gather_covers_2047_and_8k_chunks(monkeypatch,
                     rows,
                     pol,
                 )
+
+
+def test_27b_shapes_hit_tuned_entries_on_m3u_and_m5(monkeypatch):
+    monkeypatch.setattr(tuning, "_TABLE_DIRS", [tuning._V1])
+    tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_REGISTER_TEXT, variant="register_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
+    )
+    tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
+    tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
+    shapes = {
+        (10240, 5120): ((4, 64), (4, 128)),
+        (6144, 5120): ((4, 64), (5, 64), (4, 128)),
+        (48, 5120): ((5, 64), (6, 64), (8, 64), (4, 128), (5, 128)),
+        (5120, 6144): ((5, 64), (4, 128), (5, 128)),
+        (12288, 5120): ((4, 64), (5, 64), (4, 128)),
+        (1024, 5120): ((5, 64), (6, 64), (8, 64), (4, 128), (5, 128)),
+        (17408, 5120): ((4, 64), (4, 128)),
+        (5120, 17408): ((4, 64), (5, 64), (4, 128)),
+        (248320, 5120): ((6, 64),),
+    }
+    missing = []
+    for chip in ("applegpu_g15d_c80", "applegpu_g17s_c40"):
+        for (n, k), quantizations in shapes.items():
+            for bits, group in quantizations:
+                face = affine.tile_face(bits, group, mx.bfloat16)
+                for rows in (2, 4, 8, 16, 64, 512, 2048):
+                    if not any(
+                        tuning.lookup(
+                            route,
+                            face,
+                            dtype=mx.bfloat16,
+                            bits=bits,
+                            group=group,
+                            n=n,
+                            k=k,
+                            rows=rows,
+                            chip=chip,
+                        )
+                        for route in ("dense_tile", "mma_tile", "msg_tile")
+                    ):
+                        missing.append((chip, bits, group, n, k, rows))
     assert missing == []
 
 
@@ -637,6 +691,9 @@ def test_every_in_tree_entry_is_current(tmp_path):
     tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
     tuning.register_skeleton(
         "dense_tile", tile_dense._STEEL_REGISTER_TEXT, variant="register_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
     )
     tuning.register_skeleton(
         "dense_tile", tile_dense._NAX_PACKED_TEXT, variant="packed_prefetch"

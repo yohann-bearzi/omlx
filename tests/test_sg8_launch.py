@@ -12,7 +12,7 @@ import pytest
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from omlx.formats import affine, kernels, testing, transforms
-from omlx.formats.linear import FormatLinear
+from omlx.formats.linear import FormatLinear, warm_model_dispatch
 from omlx.patches import qwen35_verify_qmm as live
 from tests.oracles import sg8 as oracle
 from tests.test_formats_codes import ByteFormat, _bits_equal, _byte_layer, _layer
@@ -266,6 +266,33 @@ def test_verify_swiglu_mixed_format_down_does_not_read_scales(tmp_path):
     with pytest.raises(TypeError):
         live.vk_group_sg8(x2, (gate, down))
     assert live.run_route(down, x2, "sg8") is None
+
+
+def test_warm_model_dispatch_prepares_batched_gdn_verify():
+    model = nn.Module()
+    model.linear_attn = nn.Module()
+    with testing.verified("qwen4_exp"):
+        for name, n, bits in (
+            ("in_proj_qkv", 4104, 4),
+            ("in_proj_z", 1024, 5),
+            ("in_proj_b", 48, 5),
+            ("in_proj_a", 48, 5),
+        ):
+            model.linear_attn[name] = _layer(n, 512, bits, 64, mx.bfloat16)
+        warm_model_dispatch(
+            model,
+            dtypes=(mx.bfloat16,),
+            prefill_lengths=(),
+            decode_batch_sizes=(2, 4),
+            mtp_enabled=True,
+            verify_rows=(2, 3),
+        )
+    prefix = "omlx_codes_sg8_k512_n4104_1024_48_48_m"
+    assert {
+        name
+        for (name, *_), kernel in kernels._FACE_KERNELS.items()
+        if name.startswith(prefix) and kernel.instances()
+    } == {f"{prefix}{m}_g64{s}" for m in (4, 6, 8) for s in ("", "_xs")}
 
 
 def test_sg8_group_codes_mixed_bits_with_n48(monkeypatch):

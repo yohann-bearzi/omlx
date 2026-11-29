@@ -81,7 +81,7 @@ def _dot(array: mx.array) -> str:
     return buf.getvalue()
 
 
-_DENSE_DIGEST = "73 22fb8b736768ec68cd480bed58cf939fc78ef233de3462b06d4c77d1f892488f"
+_DENSE_DIGEST = "73 3daf4d30c504c5a9302fa78a951eb8cc1c8c2c0aec2aad1b7216496fa1ae869e"
 
 
 def test_dense_skeleton_source_digest_is_pinned():
@@ -933,6 +933,7 @@ def test_steel_split_k_refuses_k_or_kpart_not_multiple_of_bk():
                     ("X_NREADS", 8),
                     ("SPLIT_K", 2),
                     ("K_PART", 48),
+                    ("SCHED", 0),
                 ],
                 grid=(128 * 2, 1, 2),
                 threadgroup=(128, 1, 1),
@@ -964,6 +965,7 @@ def test_steel_split_k_refuses_k_or_kpart_not_multiple_of_bk():
                     ("X_NREADS", 4),
                     ("SPLIT_K", 2),
                     ("K_PART", 320),
+                    ("SCHED", 0),
                 ],
                 grid=(128 * 2, 1, 2),
                 threadgroup=(128, 1, 1),
@@ -2022,3 +2024,158 @@ def test_register_tile_matches_packed_linear_error_on_aligned_verify_rows():
         tile_dense._kernel(plan.face, policy), policy, x, plan.operands
     )
     _assert_c2(out, packed(x), x, stock)
+
+
+@needs_nax
+def test_m5_register_tile_grouped_and_unaligned_parity():
+    k, n = 2048, 2048
+    cases = (
+        (
+            mx.bfloat16,
+            128,
+            ((16, 16, "register"), (16, 11, "register_fp32"), (8, 4, "register_fp32")),
+        ),
+        (
+            mx.float16,
+            64,
+            ((16, 16, "register"), (16, 11, "register"), (8, 8, "register")),
+        ),
+    )
+    for dtype, gs, configs in cases:
+        stock, layer = _layer(n, k, 4, gs, dtype=dtype, seed=3)
+        plan = tile_dense.build_plan(layer, tensor_units=True, chip="applegpu_g17s_c40")
+        for bm, rows, sched in configs:
+            policy = tuning.DenseTilePolicy("nax", bm, 32, 128, 8, 1, sched=sched)
+            kernel = tile_dense._kernel(plan.face, policy)
+            base_x = _x((rows, k), dtype=dtype, seed=bm + rows)
+            base_out = tile_dense._launch(kernel, policy, base_x, plan.operands)
+            _assert_c2(base_out, stock(base_x), base_x, stock)
+            for offset in (1, 3, 7):
+                padded = mx.concatenate(
+                    [mx.zeros((offset,), dtype=dtype), base_x.reshape(-1)]
+                )
+                x = padded[offset:].reshape(rows, k)
+                out = tile_dense._launch(kernel, policy, x, plan.operands)
+                assert _same_bits(out, base_out)
+        p16 = tuning.DenseTilePolicy("nax", 16, 32, 128, 8, 1, sched="register")
+        k16 = tile_dense._kernel(plan.face, p16)
+        x11 = _x((11, k), dtype=dtype, seed=29)
+        o11 = tile_dense._launch(k16, p16, x11, plan.operands)
+        x11_off = mx.concatenate([mx.zeros((3,), dtype=dtype), x11.reshape(-1)])[
+            3:
+        ].reshape(11, k)
+        assert _same_bits(tile_dense._launch(k16, p16, x11_off, plan.operands), o11)
+        p8 = tuning.DenseTilePolicy("nax", 8, 32, 128, 8, 1, sched="register")
+        k8 = tile_dense._kernel(plan.face, p8)
+        x4 = _x((4 * k + 1,), dtype=dtype, seed=19)[1:].reshape(4, k)
+        _assert_c2(tile_dense._launch(k8, p8, x4, plan.operands), stock(x4), x4, stock)
+    for bits in (5, 6):
+        stock, layer = _layer(n, k, bits, 64, seed=bits)
+        plan = tile_dense.build_plan(layer, tensor_units=True, chip="applegpu_g17s_c40")
+        for bm, bn, rows in ((8, 16, 8), (16, 32, 16)):
+            policy = tuning.DenseTilePolicy(
+                "nax", bm, bn, 128, 8, 1, sched="register_fp32"
+            )
+            kernel = tile_dense._kernel(plan.face, policy)
+            base_x = _x((rows, k), seed=bits + bm)
+            base_out = tile_dense._launch(kernel, policy, base_x, plan.operands)
+            _assert_c2(base_out, stock(base_x), base_x, stock)
+            for offset in (1, 7):
+                padded = mx.concatenate(
+                    [mx.zeros((offset,), dtype=mx.bfloat16), base_x.reshape(-1)]
+                )
+                x = padded[offset:].reshape(rows, k)
+                assert _same_bits(
+                    tile_dense._launch(kernel, policy, x, plan.operands), base_out
+                )
+    for bits, gs, rows, split_k, inter in (
+        (4, 128, 64, 1, True),
+        (4, 128, 51, 2, True),
+        (5, 64, 51, 1, True),
+        (6, 64, 64, 1, False),
+        (8, 64, 64, 1, True),
+    ):
+        stock, layer = _layer(n, k, bits, gs, seed=40 + bits)
+        plan = tile_dense.build_plan(layer, tensor_units=True, chip="applegpu_g17s_c40")
+        policy = tuning.DenseTilePolicy(
+            "nax",
+            64,
+            64,
+            64,
+            4,
+            1,
+            sched="prefetch",
+            row_pad=0 if inter else 8,
+            split_k=split_k,
+            interleaved_weights=inter,
+        )
+        kernel = tile_dense._kernel(plan.face, policy)
+        base_x = _x((rows, k), seed=80 + bits + rows)
+        base_out = tile_dense._launch(kernel, policy, base_x, plan.operands)
+        _assert_c2(base_out, stock(base_x), base_x, stock)
+        x_off = mx.concatenate([mx.zeros((3,), dtype=mx.bfloat16), base_x.reshape(-1)])[
+            3:
+        ].reshape(rows, k)
+        assert _same_bits(
+            tile_dense._launch(kernel, policy, x_off, plan.operands), base_out
+        )
+
+
+@needs_steel
+def test_m3_steel_register_mma_fp32_parity():
+    k, n = 2048, 2048
+    for dtype, bits, gs, bm, bn, wm, rows in (
+        (mx.bfloat16, 4, 64, 16, 16, 8, 16),
+        (mx.bfloat16, 4, 128, 8, 16, 8, 4),
+        (mx.bfloat16, 5, 64, 16, 8, 8, 11),
+        (mx.bfloat16, 6, 64, 16, 16, 2, 16),
+        (mx.bfloat16, 8, 64, 16, 32, 1, 20),
+        (mx.float16, 4, 64, 16, 16, 4, 16),
+    ):
+        stock, layer = _layer(n, k, bits, gs, dtype=dtype, seed=50 + bits + rows)
+        plan = tile_dense.build_plan(
+            layer, tensor_units=False, chip="applegpu_g15d_c80"
+        )
+        policy = tuning.DenseTilePolicy(
+            "steel", bm, bn, 128, wm, 1, sched="register_fp32"
+        )
+        assert policy.is_legal(plan.face, k, n, rows, "applegpu_g15d_c80", dtype)
+        kernel = tile_dense._kernel(plan.face, policy)
+        base_x = _x((rows, k), dtype=dtype, seed=90 + bits + rows)
+        base_out = tile_dense._launch(kernel, policy, base_x, plan.operands)
+        _assert_c2(base_out, stock(base_x), base_x, stock)
+        for offset in (1, 3, 7):
+            padded = mx.concatenate(
+                [mx.zeros((offset,), dtype=dtype), base_x.reshape(-1)]
+            )
+            x = padded[offset:].reshape(rows, k)
+            assert _same_bits(
+                tile_dense._launch(kernel, policy, x, plan.operands), base_out
+            )
+    for dtype, bits, gs, n_q, k_q, bm, bn, bk, wm, rows, align_n in (
+        (mx.bfloat16, 4, 64, 256, 1024, 2, 1, 128, 2, 2, True),
+        (mx.bfloat16, 4, 128, 256, 1024, 2, 2, 128, 2, 2, True),
+        (mx.bfloat16, 4, 128, 256, 1024, 2, 1, 128, 2, 4, True),
+        (mx.bfloat16, 6, 64, 65, 576, 2, 2, 128, 2, 3, False),
+        (mx.float16, 4, 64, 128, 768, 2, 1, 64, 1, 2, True),
+    ):
+        stock, layer = _layer(n_q, k_q, bits, gs, dtype=dtype, seed=70 + bits + rows)
+        plan = tile_dense.build_plan(
+            layer, tensor_units=False, chip="applegpu_g15d_c80"
+        )
+        policy = tuning.DenseTilePolicy(
+            "steel", bm, bn, bk, wm, 1, align_n=align_n, sched="register_fp32"
+        )
+        assert policy.is_legal(plan.face, k_q, n_q, rows, "applegpu_g15d_c80", dtype)
+        kernel = tile_dense._kernel(plan.face, policy)
+        base_x = _x((rows, k_q), dtype=dtype, seed=110 + bits + rows)
+        base_out = tile_dense._launch(kernel, policy, base_x, plan.operands)
+        _assert_c2(base_out, stock(base_x), base_x, stock)
+        for offset in (1, 3, 7):
+            padded = mx.concatenate(
+                [mx.zeros((offset,), dtype=dtype), base_x.reshape(-1)]
+            )
+            x = padded[offset:].reshape(rows, k_q)
+            assert _same_bits(
+                tile_dense._launch(kernel, policy, x, plan.operands), base_out
+            )

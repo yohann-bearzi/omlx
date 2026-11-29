@@ -86,7 +86,7 @@ from omlx import formats
 from omlx.custom_kernels import nax_skinny_qmm
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.formats import kernels
-from omlx.formats.linear import _KEPT, FormatLinear, _TransformedFormatLinear
+from omlx.formats import linear as format_linear
 
 from . import m1_verify_mma, m1_verify_qmv
 
@@ -852,17 +852,17 @@ def _format_sg8_plan(linears, x, *, grouped, summed):
         _SG8_MIN_ROWS <= rows <= 8
         and group in (32, 64, 128)
         and dtype in (mx.bfloat16, mx.float16)
-        and not isinstance(first, _TransformedFormatLinear)
+        and not isinstance(first, format_linear._TransformedFormatLinear)
     ):
         return None
-    kept = first.__dict__.get(_KEPT) or first._keep()
+    kept = first.__dict__.get(format_linear._KEPT) or first._keep()
     records = []
     for layer in linears[1:]:
-        if not isinstance(layer, FormatLinear) or isinstance(
-            layer, _TransformedFormatLinear
+        if not isinstance(layer, format_linear.FormatLinear) or isinstance(
+            layer, format_linear._TransformedFormatLinear
         ):
             return None
-        records.append(layer.__dict__.get(_KEPT) or layer._keep())
+        records.append(layer.__dict__.get(format_linear._KEPT) or layer._keep())
     summed = summed and group == _SUM_GROUP
     slot = ("sg8", grouped, summed, rows, k, dtype)
     signature = (records, tuple(layer.training for layer in linears))
@@ -911,6 +911,24 @@ def _format_sg8_plan(linears, x, *, grouped, summed):
     return bound
 
 
+def warm_grouped_sg8(linears, rows, dtypes, warmed) -> None:
+    """Bind each projection group and evaluate each serving graph once per warm pass."""
+    first = linears[0]
+    sum_modes = (False, True) if first.group_size == _SUM_GROUP else (False,)
+    for m in rows:
+        for dtype in dtypes:
+            x = mx.zeros((m, first.input_dims), dtype)
+            for summed in sum_modes:
+                plan = _format_sg8_plan(linears, x, grouped=True, summed=summed)
+                if plan is None:
+                    break
+                graph, operands = plan
+                if graph not in warmed:
+                    args = (*operands, group_sums(x)) if summed else operands
+                    mx.eval(*graph(x, *args))
+                    warmed.add(graph)
+
+
 def _format_sg8_call(x2, linears, sums, *, grouped):
     summed = sums is not None and linears[0].group_size == _SUM_GROUP
     plan = _format_sg8_plan(linears, x2, grouped=grouped, summed=summed)
@@ -922,7 +940,7 @@ def _format_sg8_call(x2, linears, sums, *, grouped):
 
 def vk_swiglu_sg8(x2, gate, up, sums=None):
     """silu(x gate^T) * (x up^T) over the same codes traversal in one launch."""
-    if isinstance(gate, FormatLinear):
+    if isinstance(gate, format_linear.FormatLinear):
         return _format_sg8_call(x2, (gate, up), sums, grouped=False)[0]
     if not (
         isinstance(gate, nn.QuantizedLinear) and isinstance(up, nn.QuantizedLinear)
@@ -1021,7 +1039,7 @@ def sg8_swiglu_eligible(gate, up, x) -> bool:
 
     if not _is_armed() or x.ndim != 3:
         return False
-    if isinstance(gate, FormatLinear):
+    if isinstance(gate, format_linear.FormatLinear):
         return _format_sg8_plan((gate, up), x, grouped=False, summed=False) is not None
     if not (
         isinstance(gate, nn.QuantizedLinear)
@@ -1392,7 +1410,7 @@ def sg8_group_eligible(linears, x) -> bool:
     rows = x.shape[0] * x.shape[1]
     K = x.shape[2]
     first = linears[0]
-    if isinstance(first, FormatLinear):
+    if isinstance(first, format_linear.FormatLinear):
         return _format_sg8_plan(linears, x, grouped=True, summed=False) is not None
     if any(
         isinstance(linear, nn.QuantizedLinear)
@@ -1433,7 +1451,7 @@ def vk_group_sg8(x2, linears, sums=None):
     """Every projection of ``x2`` (M, K) in one launch; returns their outputs."""
     import mlx.core as mx
 
-    if linears and isinstance(linears[0], FormatLinear):
+    if linears and isinstance(linears[0], format_linear.FormatLinear):
         return _format_sg8_call(x2, linears, sums, grouped=True)
     ns_list = []
     bits_list = []
@@ -1550,7 +1568,10 @@ def _patch_verify_swiglu() -> None:
                 x.reshape(batch * length, K), gate, up, group_sums_for(x)
             )
             hidden = hidden.reshape(batch, length, -1)
-            if isinstance(down, FormatLinear) and down.group_size == _SUM_GROUP:
+            if (
+                isinstance(down, format_linear.FormatLinear)
+                and down.group_size == _SUM_GROUP
+            ):
                 plan = _format_sg8_plan((down,), hidden, grouped=False, summed=True)
                 if plan is not None:
                     sums = group_sums(hidden)
