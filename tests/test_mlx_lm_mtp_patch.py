@@ -6734,6 +6734,11 @@ def test_coarse_draft_head_builds_and_rescores_format_linear_affine_and_plugin(
                 {"codes": wq, "gain": sc, "offset": bi},
             )
 
+    from omlx.formats import kernels as fmt_kernels
+    from omlx.formats import linear as fmt_linear
+
+    monkeypatch.setattr(fmt_kernels, "_PROOFS", {})
+
     class Mtp(nn.Module):
         def __init__(self):
             super().__init__()
@@ -6763,23 +6768,37 @@ def test_coarse_draft_head_builds_and_rescores_format_linear_affine_and_plugin(
 
     def build(target_lang):
         gate.wait(timeout=20)
-        return bg._coarse_draft_head(SimpleNamespace(language_model=target_lang))
+        head = bg._coarse_draft_head(SimpleNamespace(language_model=target_lang))
+        kept = target_lang.mtp.fc.__dict__.get(fmt_linear._KEPT)
+        sig3 = ((1, 3, k_dim), mx.bfloat16)
+        dense = kept._slots.get("dense") if kept is not None else None
+        warmed3 = kept is not None and (
+            (kept.plan is not None and sig3 in kept.plan.proof.graphs)
+            or (
+                dense is not None
+                and dense.binding.kept is not None
+                and sig3 in dense.binding.kept.graphs
+            )
+        )
+        return head, warmed3
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        head1, head2 = [
+        (head1, w1), (head2, w2) = [
             f.result() for f in (pool.submit(build, lang), pool.submit(build, lang))
         ]
 
-    from omlx.formats import linear as fmt_linear
-
     assert head1 is not None and head2 is not None
     assert head1.coarse is head2.coarse
+    assert w1 or w2
     assert isinstance(lang.mtp.fc, FormatLinear)
     assert not isinstance(lang.mtp.fc, nn.QuantizedLinear)
     assert (lang.mtp.fc.bits, lang.mtp.fc.group_size) == (4, 64)
     assert lang.mtp.fc.__dict__.get(fmt_linear._KEPT) is not None
+    before = fmt_kernels.proof_count()
     fc_got = lang.mtp.fc(x1)
-    mx.eval(fc_got)
+    fc_got3 = lang.mtp.fc(mx.zeros((1, 3, k_dim), dtype=mx.bfloat16))
+    mx.eval(fc_got, fc_got3)
+    assert fmt_kernels.proof_count() == before
     assert fc_got.shape == fc_ref.shape
     assert mx.allclose(fc_got, fc_ref, atol=1e-2).item()
 

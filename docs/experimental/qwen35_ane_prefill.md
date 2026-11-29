@@ -26,7 +26,8 @@ logits remain on GPU.
   ANE instances 1 and 2.
 - The oMLX native custom kernels must be built (`OMLX_WITH_CUSTOM_KERNEL=1`).
 - Dense Qwen3.5/3.6/3.8 affine q4/q5/q6/q8 gate/up linears with group size 64
-  or 128. The optimized fused q4 path remains unchanged; compatible quantized
+  or 128 (format layers are not read by ANE prefill and remain on the GPU
+  route). The optimized fused q4 path remains unchanged; compatible quantized
   weights are retained for every GPU suffix. The down projection may use
   compatible affine q2/q4/q5/q6/q8 weights.
 - Optional GDN acceleration accepts affine q4/q5/q6/q8 projections with group

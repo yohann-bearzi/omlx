@@ -377,6 +377,8 @@ def test_qwen35_dense_plugin_and_oqh_still_isolated_in_phase1(tmp_path, monkeypa
         {"model_type": "qwen3_5", "text_config": {"model_type": "other"}},
         {"model_type": "other", "text_config": {"model_type": "qwen3_5_text"}},
         {"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_moe_text"}},
+        {"model_type": "qwen3_5", "text_config": {"model_type": "qwen4_exp"}},
+        {"model_type": "qwen4_exp", "text_config": {"model_type": "qwen3_5"}},
     ],
 )
 def test_qwen35_dense_custom_model_file_and_mismatched_text_config_refused(
@@ -387,6 +389,49 @@ def test_qwen35_dense_custom_model_file_and_mismatched_text_config_refused(
     with format_load.loading(tmp_path) as checkpoint:
         assert checkpoint.verified is False
         assert checkpoint.verified_modes == frozenset()
+
+
+def test_qwen35_oqh_affine_siblings_stay_mlx(tmp_path):
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    format_load.apply_format_load_patch()
+    cfg = {
+        "model_type": "qwen3_5",
+        "text_config": {"model_type": "qwen3_5_text"},
+        "omlx_oqh": {"version": 1},
+        "quantization": {"bits": 4, "group_size": 64},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    with mx.stream(mx.cpu), format_load.loading(tmp_path) as ckpt:
+        assert not ckpt.verified
+        assert ckpt.verified_modes == frozenset()
+        assert format_load._ported(ckpt) is False
+        linear = nn.Linear(128, 32, bias=False).to_quantized(group_size=64, bits=4)
+        embedding = nn.Embedding(32, 128).to_quantized(group_size=64, bits=4)
+    assert type(linear) is nn.QuantizedLinear
+    assert type(embedding) is nn.QuantizedEmbedding
+
+    q4_dir = tmp_path / "qwen4_oqh"
+    q4_dir.mkdir()
+    q4_cfg = {
+        "model_type": "qwen4_exp",
+        "text_config": {"model_type": "qwen4_exp_text"},
+        "omlx_oqh": {"version": 1},
+        "quantization": {"bits": 4, "group_size": 64},
+    }
+    (q4_dir / "config.json").write_text(json.dumps(q4_cfg))
+    with mx.stream(mx.cpu), format_load.loading(q4_dir) as q4_ckpt:
+        assert q4_ckpt.verified is True
+        q4_ckpt.apply_model_config(
+            {
+                "model_type": "qwen3_5",
+                "text_config": {"model_type": "qwen3_5_text"},
+            }
+        )
+        assert q4_ckpt.verified is False
+        assert q4_ckpt.verified_modes == frozenset()
+        assert format_load._ported(q4_ckpt) is False
 
 
 def test_ported_skips_decision_probe_for_unported_family(tmp_path, monkeypatch):

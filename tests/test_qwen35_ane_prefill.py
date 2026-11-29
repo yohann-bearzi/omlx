@@ -3519,7 +3519,7 @@ def test_tuner_floor_delegates_to_the_patch_rule():
 
 
 def test_ane_prefill_refuses_plugin_format_linear_and_declines_affine_format_linear(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ):
     import json
 
@@ -3605,7 +3605,9 @@ def test_ane_prefill_refuses_plugin_format_linear_and_declines_affine_format_lin
     monkeypatch.setattr(fast, "ane_available", lambda: True)
 
     affine_model = _AffineFormatMLP()
-    assert ane_patch.enable_qwen35_ane_prefill(affine_model) == 0
+    with caplog.at_level(logging.WARNING, logger="omlx.patches.qwen35_ane_prefill"):
+        assert ane_patch.enable_qwen35_ane_prefill(affine_model) == 0
+    assert "format layers" in caplog.text
     assert getattr(affine_model, "_omlx_ane_prefill_state", None) is None
 
 

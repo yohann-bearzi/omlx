@@ -3341,6 +3341,7 @@ def enable_qwen35_ane_prefill(
         )
     candidates = []
     scanned_mlp = 0
+    format_mlp = 0
     modules = model.modules() if hasattr(model, "modules") else ()
     for module in modules:
         if not all(
@@ -3348,6 +3349,10 @@ def enable_qwen35_ane_prefill(
         ):
             continue
         scanned_mlp += 1
+        format_mlp += any(
+            isinstance(getattr(module, n, None), FormatLinear)
+            for n in ("gate_proj", "up_proj", "down_proj")
+        )
         if not _eligible_pair(module):
             continue
         candidates.append(module)
@@ -3363,12 +3368,19 @@ def enable_qwen35_ane_prefill(
         config = replace(config, gpu_suffix_views=not packed)
 
     if not candidates:
-        logger.warning(
-            "Qwen ANE prefill requested but no eligible MLP layers found "
-            "(%d dense MLP module(s) scanned; ANE requires affine int4/5/6/8 "
-            "quantization with group_size 64 or 128)",
-            scanned_mlp,
-        )
+        if format_mlp:
+            logger.warning(
+                "Qwen ANE prefill requested but %d dense MLP module(s) use "
+                "format layers, which are not read by ANE prefill; continuing on GPU",
+                format_mlp,
+            )
+        else:
+            logger.warning(
+                "Qwen ANE prefill requested but no eligible MLP layers found "
+                "(%d dense MLP module(s) scanned; ANE requires affine int4/5/6/8 "
+                "quantization with group_size 64 or 128)",
+                scanned_mlp,
+            )
 
     if (
         cpu_fraction > 0 or cpu_down_fraction > 0 or cpu_gdn_fraction > 0

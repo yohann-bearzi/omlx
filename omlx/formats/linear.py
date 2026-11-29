@@ -1592,12 +1592,7 @@ def warm_model_dispatch(
                     )
                     if not grouped:
                         fused = bound
-            if (
-                fused
-                and down_rows
-                and "down_proj" in mod
-                and not hasattr(mod, "switch_mlp")
-            ):
+            if fused and down_rows:
                 down = mod.get("down_proj")
                 if (
                     isinstance(down, FormatLinear)

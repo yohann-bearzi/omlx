@@ -426,7 +426,11 @@ class _Checkpoint:
                 disk.get(oqh_format.CONFIG_KEY, _ABSENT),
                 effective.get(oqh_format.CONFIG_KEY, _ABSENT),
             )
-            if not ported_family(effective) or oqh_changed:
+            if (
+                not ported_family(effective)
+                or oqh_changed
+                or not _oqh_stock_allowed(effective, None)
+            ):
                 self._allow_stock_switch = False
                 self.verified = False
                 self.verified_modes = frozenset()
@@ -1097,10 +1101,18 @@ def ported_family(config) -> bool:
     if top is not None:
         # A wrapper's model type is the family's, with its text model's its
         # own spelling (or absent); another text model is another family.
-        return top in PORTED and (
-            inner is None or inner in PORTED or inner == f"{top}_text"
-        )
+        return top in PORTED and inner in (None, top, f"{top}_text")
     return inner in PORTED
+
+
+def _oqh_stock_allowed(config: dict, marked_mode: str | None) -> bool:
+    if not oqh_format.is_oqh_config(config):
+        return True
+    if marked_mode is not None:
+        return False
+    from .. import oq
+
+    return oq._unverified_family(config) is None
 
 
 def _ported(checkpoint: _Checkpoint) -> bool:
@@ -1113,12 +1125,11 @@ def _ported(checkpoint: _Checkpoint) -> bool:
         return False
     if not isinstance(config, dict):
         return False
-    if oqh_format.is_oqh_config(config) and checkpoint._marked_mode() is not None:
+    if not ported_family(config):
         return False
-    return (
-        ported_family(config)
-        and decision_kind(checkpoint.shown, config, use_name_hint=False) is None
-    )
+    if not _oqh_stock_allowed(config, checkpoint._marked_mode()):
+        return False
+    return decision_kind(checkpoint.shown, config, use_name_hint=False) is None
 
 
 def _checkpoint_modes(
@@ -1175,7 +1186,7 @@ def _refuse_family(checkpoint: _Checkpoint, mode: str | None = None) -> None:
         and sharded is None
         and ported_family(config)
         and decision_kind(checkpoint.shown, config, use_name_hint=False) is None
-        and (not is_oqh or declared is None)
+        and _oqh_stock_allowed(config, declared)
     )
     if mode is None and declared is None:
         # Stock checkpoint (no format record and no non-MLX mode): never

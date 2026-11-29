@@ -552,6 +552,29 @@ def test_warm_prepares_attention_and_swiglu(monkeypatch):
     assert not warmed("omlx_codes_sg8_k1536_n1072_m")
 
 
+def test_warm_skips_groups_without_mtp(monkeypatch):
+    model = nn.Module()
+    model.mlp = nn.Module()
+    with testing.verified("qwen4_exp"):
+        model.mlp["gate_proj"] = _layer(1544, 512, 4, 64, mx.bfloat16)
+        model.mlp["up_proj"] = _layer(1544, 512, 4, 64, mx.bfloat16)
+        monkeypatch.setattr(live, "is_nax_available", lambda: False)
+        warm_model_dispatch(
+            model,
+            dtypes=(mx.bfloat16,),
+            prefill_lengths=(),
+            decode_batch_sizes=(2, 4),
+            mtp_enabled=False,
+        )
+
+    warmed = {
+        name
+        for (name, *_), kernel in kernels._FACE_KERNELS.items()
+        if name.startswith("omlx_codes_sg8_k512_n1544_m") and kernel.instances()
+    }
+    assert not warmed
+
+
 def test_vk_group_sg8_builds_kernel_once_across_threads(monkeypatch):
     k = 512
     ns = (4136, 1032)
