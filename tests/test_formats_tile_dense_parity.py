@@ -81,10 +81,11 @@ def _dot(array: mx.array) -> str:
     return buf.getvalue()
 
 
-_DENSE_DIGEST = "73 3daf4d30c504c5a9302fa78a951eb8cc1c8c2c0aec2aad1b7216496fa1ae869e"
+_DENSE_DIGEST = "109 472c0893c50ed478811d17eec239a3b30ce7590e8b4e3989c59f62e1c8fce388"
 
 
 def test_dense_skeleton_source_digest_is_pinned():
+    assert tile_dense.source_digest().startswith("109 ")
     assert tile_dense.source_digest() == _DENSE_DIGEST
 
 

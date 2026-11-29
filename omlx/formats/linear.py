@@ -1505,7 +1505,8 @@ def warm_model_dispatch(
 
     Must run on the thread that will serve requests (``Proof._kept`` and MLX's
     compile cache are thread-local). Per-layer dispatch uses Metals warmed
-    in ``Proof.ran``. Grouped GDN verify graphs are evaluated on this thread.
+    in ``Proof.ran``. Grouped verify graphs are evaluated on this thread only
+    when ``mtp_enabled``.
     """
     if model is None or not mx.metal.is_available():
         return
@@ -1547,6 +1548,11 @@ def warm_model_dispatch(
     from ..patches import m5_gather_qmm
 
     group_rows = tuple(dict.fromkeys(b * s for b in (1, *batches) for s in verifies))
+    down_rows = (
+        tuple(m for m in group_rows if m >= qwen35_verify_qmm._SG8_SINGLE_MIN_ROWS_NAX)
+        if group_rows and qwen35_verify_qmm.is_nax_available()
+        else group_rows
+    )
     warmed_groups = set()
     for _, mod in named_modules():
         if isinstance(mod, FormatLinear):
@@ -1561,18 +1567,43 @@ def warm_model_dispatch(
             )
             continue
 
-        if group_rows and isinstance(mod, nn.Module) and "in_proj_qkv" in mod:
-            group = tuple(
-                mod.get(name)
-                for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
-            )
-            if all(isinstance(proj, FormatLinear) for proj in group):
-                group_dtypes = _layer_warm_dtypes(
-                    group[0], model_dtype, explicit, fp16_recast=fp16_recast
-                )
-                qwen35_verify_qmm.warm_grouped_sg8(
-                    group, group_rows, group_dtypes, warmed_groups
-                )
+        if group_rows and isinstance(mod, nn.Module):
+            for names, grouped in (
+                (("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"), True),
+                (("q_proj", "k_proj", "v_proj"), True),
+                (("gate_proj", "up_proj"), False),
+            ):
+                if names[0] not in mod or (not grouped and hasattr(mod, "switch_mlp")):
+                    continue
+                group = tuple(mod.get(name) for name in names)
+                if all(isinstance(proj, FormatLinear) for proj in group):
+                    group_dtypes = _layer_warm_dtypes(
+                        group[0], model_dtype, explicit, fp16_recast=fp16_recast
+                    )
+                    qwen35_verify_qmm.warm_grouped_sg8(
+                        group,
+                        group_rows,
+                        group_dtypes,
+                        warmed_groups,
+                        grouped=grouped,
+                    )
+            if down_rows and "down_proj" in mod and not hasattr(mod, "switch_mlp"):
+                down = mod.get("down_proj")
+                if (
+                    isinstance(down, FormatLinear)
+                    and down.group_size == qwen35_verify_qmm._SUM_GROUP
+                ):
+                    down_dtypes = _layer_warm_dtypes(
+                        down, model_dtype, explicit, fp16_recast=fp16_recast
+                    )
+                    qwen35_verify_qmm.warm_grouped_sg8(
+                        (down,),
+                        down_rows,
+                        down_dtypes,
+                        warmed_groups,
+                        grouped=False,
+                        modes=(True,),
+                    )
 
         # 4. MoE FormatSwitchLinear sorted prefill (+ M5 NAX mapped SwiGLU).
         switch_mlp = getattr(mod, "switch_mlp", None)

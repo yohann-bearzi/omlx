@@ -114,6 +114,7 @@ from ..formats.linear import (
     FormatSwitchLinear,
 )
 from . import qwen35_moe_router as _router
+from .mlx_lm_mtp.batch_generator import _resolve_mtp_chain_depth
 from .module_cache import cached_per_module
 from .qwen35_moe_router import (
     fused_router_topk,
@@ -3285,6 +3286,10 @@ def _hc_fused_module():
     )
 
 
+def _mtp_verify_rows(model) -> tuple[int, ...]:
+    return tuple(range(2, max(3, _resolve_mtp_chain_depth(model)[1]) + 2))
+
+
 def warm_engine_dispatch(
     model,
     stream,
@@ -3338,6 +3343,7 @@ def warm_engine_dispatch(
             model,
             prefill_lengths=resolved_lengths,
             mtp_enabled=mtp_enabled,
+            verify_rows=_mtp_verify_rows(model),
             extra_linears=extra_linears,
         )
         if hc_fused is not None:
@@ -3636,6 +3642,7 @@ def warm_moe_model(
             model,
             prefill_lengths=prefill_lengths,
             mtp_enabled=mtp_enabled,
+            verify_rows=_mtp_verify_rows(model),
             extra_linears=extra_linears,
         )
         hc_fused = _hc_fused_module()

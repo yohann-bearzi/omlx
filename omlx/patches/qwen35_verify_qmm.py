@@ -896,30 +896,36 @@ def _format_sg8_plan(linears, x, *, grouped, summed):
     if kernels.table_bytes(*faces) > formats.TABLE_BYTES:
         return None
     types = tuple(a.dtype for a in operands) + ((mx.float32,) if summed else ())
-    graph = _codes_graph(
-        tuple(faces),
-        rows,
-        k,
-        widths if grouped else widths[0],
-        group,
-        dtype,
-        summed,
-        types,
-    )
+    with _KERNEL_CACHE_LOCK:
+        graph = _codes_graph(
+            tuple(faces),
+            rows,
+            k,
+            widths if grouped else widths[0],
+            group,
+            dtype,
+            summed,
+            types,
+        )
     bound = (graph, tuple(operands))
     kept._slots[slot] = (signature, bound)
     return bound
 
 
-def warm_grouped_sg8(linears, rows, dtypes, warmed) -> None:
+def warm_grouped_sg8(
+    linears, rows, dtypes, warmed, *, grouped=True, modes=None
+) -> None:
     """Bind each projection group and evaluate each serving graph once per warm pass."""
     first = linears[0]
-    sum_modes = (False, True) if first.group_size == _SUM_GROUP else (False,)
+    if modes is None:
+        sum_modes = (False, True) if first.group_size == _SUM_GROUP else (False,)
+    else:
+        sum_modes = modes
     for m in rows:
         for dtype in dtypes:
             x = mx.zeros((m, first.input_dims), dtype)
             for summed in sum_modes:
-                plan = _format_sg8_plan(linears, x, grouped=True, summed=summed)
+                plan = _format_sg8_plan(linears, x, grouped=grouped, summed=summed)
                 if plan is None:
                     break
                 graph, operands = plan
@@ -1571,11 +1577,13 @@ def _patch_verify_swiglu() -> None:
             if (
                 isinstance(down, format_linear.FormatLinear)
                 and down.group_size == _SUM_GROUP
+                and not (
+                    batch * length < _SG8_SINGLE_MIN_ROWS_NAX and is_nax_available()
+                )
             ):
                 plan = _format_sg8_plan((down,), hidden, grouped=False, summed=True)
                 if plan is not None:
                     sums = group_sums(hidden)
-                    register_group_sums(hidden, sums)
                     kernel, operands = plan
                     return kernel(hidden.reshape(batch * length, -1), *operands, sums)[
                         0

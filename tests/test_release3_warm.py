@@ -4308,3 +4308,26 @@ def test_warm_moe_model_mtp_false_skips_coalesced_and_warms_routed_down(
         assert kernels.proof_count() == before_mtp
     finally:
         tuning.reset_cache()
+
+
+def test_warm_rows_follow_mtp_depth(monkeypatch):
+    seen = []
+
+    def spy_dispatch(model, **kwargs):
+        seen.append(kwargs.get("verify_rows", (2, 3, 4)))
+
+    monkeypatch.setattr(linear, "warm_model_dispatch", spy_dispatch)
+    model = nn.Module()
+    model._omlx_mtp_chain = True
+    model._omlx_mtp_depth = 4
+    qwen35_moe_routed_decode.warm_moe_model(model, mtp_enabled=True)
+    qwen35_moe_routed_decode.warm_engine_dispatch(model, None, mtp_enabled=True)
+    assert len(seen) == 2
+    for rows in seen:
+        assert 5 in rows
+        assert rows == (2, 3, 4, 5)
+    seen.clear()
+    plain = nn.Module()
+    qwen35_moe_routed_decode.warm_moe_model(plain, mtp_enabled=True)
+    qwen35_moe_routed_decode.warm_engine_dispatch(plain, None, mtp_enabled=True)
+    assert seen == [(2, 3, 4), (2, 3, 4)]

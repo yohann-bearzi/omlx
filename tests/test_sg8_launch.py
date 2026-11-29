@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The stock and bound routes can share launch metadata, but each gets its tensors."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from threading import Barrier
@@ -400,9 +401,154 @@ def test_sg8_down_consumes_the_registered_group_sums(monkeypatch):
     live._patch_verify_swiglu()
     verifier = Qwen3_5BatchInvariantForward()
     live.set_verify_qmm_armed(True)
+    live.clear_group_sums()
     try:
         got = verifier._feed_forward(model, x)
         _bits_equal(got.reshape(6, n), want)
+        assert not getattr(live._ROUTE_ARMED, "sums", None)
     finally:
         live.clear_group_sums()
         live.set_verify_qmm_armed(False)
+
+
+def test_m5_four_row_down_uses_dense_route(monkeypatch):
+    k, n = 512, 1024
+    with testing.verified("qwen4_exp"):
+        gate = _layer(n, k, 4, 64, mx.bfloat16)
+        up = _layer(n, k, 4, 64, mx.bfloat16)
+        down = _layer(n, n, 5, 64, mx.bfloat16)
+    x = mx.random.normal((1, 4, k), key=mx.random.key(31)).astype(mx.bfloat16)
+    monkeypatch.setattr(live, "is_nax_available", lambda: True)
+    orig_plan = live._format_sg8_plan
+    calls = []
+
+    def spy_plan(linears, x_in, *, grouped, summed):
+        calls.append(tuple(linears))
+        return orig_plan(linears, x_in, grouped=grouped, summed=summed)
+
+    monkeypatch.setattr(live, "_format_sg8_plan", spy_plan)
+    model = SimpleNamespace(gate_proj=gate, up_proj=up, down_proj=down)
+    live._patch_verify_swiglu()
+    verifier = Qwen3_5BatchInvariantForward()
+    live.set_verify_qmm_armed(True)
+    try:
+        got = verifier._feed_forward(model, x)
+        mx.eval(got)
+    finally:
+        live.set_verify_qmm_armed(False)
+    assert got.shape == (1, 4, n)
+    assert any(len(call) == 2 and call[0] is gate and call[1] is up for call in calls)
+    assert not any(len(call) == 1 and call[0] is down for call in calls)
+
+
+def test_codes_cold_bind_builds_once(monkeypatch):
+    k, n = 512, 4120
+    with testing.verified("qwen4_exp"):
+        a = _layer(n, k, 4, 64, mx.bfloat16)
+        b = _layer(1024, k, 5, 64, mx.bfloat16)
+    x = mx.ones((4, k), mx.bfloat16)
+    monkeypatch.setattr(live, "_codes_graph", cache(live._codes_graph.__wrapped__))
+    orig_launch = live._sg8_launch
+    calls = []
+
+    def slow_launch(*args, **kwargs):
+        calls.append(1)
+        time.sleep(0.05)
+        return orig_launch(*args, **kwargs)
+
+    monkeypatch.setattr(live, "_sg8_launch", slow_launch)
+    start = Barrier(2)
+
+    def bind():
+        start.wait(timeout=20)
+        return live._format_sg8_plan((a, b), x, grouped=True, summed=False)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        f0 = workers.submit(bind)
+        f1 = workers.submit(bind)
+        res = (f0.result(), f1.result())
+    assert len(calls) == 1
+    assert res[0] is not None and res[1] is not None
+    assert res[0][0] is res[1][0]
+
+
+def test_warm_prepares_attention_and_swiglu(monkeypatch):
+    model = nn.Module()
+    model.self_attn = nn.Module()
+    model.mlp = nn.Module()
+    model.mlp_g128 = nn.Module()
+    with testing.verified("qwen4_exp"):
+        model.self_attn["q_proj"] = _layer(4128, 512, 4, 64, mx.bfloat16)
+        model.self_attn["k_proj"] = _layer(1032, 512, 4, 64, mx.bfloat16)
+        model.self_attn["v_proj"] = _layer(1032, 512, 4, 64, mx.bfloat16)
+        model.mlp["gate_proj"] = _layer(1536, 512, 4, 64, mx.bfloat16)
+        model.mlp["up_proj"] = _layer(1536, 512, 4, 64, mx.bfloat16)
+        model.mlp["down_proj"] = _layer(1048, 1536, 5, 64, mx.bfloat16)
+        model.mlp_g128["down_proj"] = _layer(1064, 1024, 5, 128, mx.bfloat16)
+        monkeypatch.setattr(live, "is_nax_available", lambda: False)
+        warm_model_dispatch(
+            model,
+            dtypes=(mx.bfloat16,),
+            prefill_lengths=(),
+            decode_batch_sizes=(2, 4),
+            mtp_enabled=True,
+            verify_rows=(2, 3),
+        )
+        nax_model = nn.Module()
+        nax_model.mlp = nn.Module()
+        nax_model.mlp["down_proj"] = _layer(1056, 1536, 5, 64, mx.bfloat16)
+        monkeypatch.setattr(live, "is_nax_available", lambda: True)
+        warm_model_dispatch(
+            nax_model,
+            dtypes=(mx.bfloat16,),
+            prefill_lengths=(),
+            decode_batch_sizes=(2, 4),
+            mtp_enabled=True,
+            verify_rows=(2, 3),
+        )
+
+    def warmed(prefix):
+        return {
+            name
+            for (name, *_), kernel in kernels._FACE_KERNELS.items()
+            if name.startswith(prefix) and kernel.instances()
+        }
+
+    qkv = "omlx_codes_sg8_k512_n4128_1032_1032_m"
+    assert warmed(qkv) == {f"{qkv}{m}_g64{s}" for m in (4, 6, 8) for s in ("", "_xs")}
+    swiglu = "omlx_codes_sg8_k512_n1536_m"
+    assert warmed(swiglu) == {
+        f"{swiglu}{m}_g64{s}" for m in (4, 6, 8) for s in ("", "_xs")
+    }
+    down = "omlx_codes_sg8_k1536_n1048_m"
+    assert warmed(down) == {f"{down}{m}_g64_xs" for m in (4, 6, 8)}
+    down_nax = "omlx_codes_sg8_k1536_n1056_m"
+    assert warmed(down_nax) == {f"{down_nax}{m}_g64_xs" for m in (6, 8)}
+    assert not warmed("omlx_codes_sg8_k1024_n1064_m")
+
+
+def test_group_rebinds_changed_sibling():
+    k = 512
+    with testing.verified("qwen4_exp"):
+        linears = (
+            _layer(4096, k, 4, 64, mx.bfloat16),
+            _layer(1024, k, 5, 64, mx.bfloat16),
+        )
+    x2 = mx.random.normal((4, k), key=mx.random.key(77)).astype(mx.bfloat16)
+    before = live.vk_group_sg8(x2, linears)
+    mx.eval(*before)
+    linears[1].scales = linears[1].scales * mx.array(2, dtype=linears[1].scales.dtype)
+    mx.eval(linears[1].scales)
+    after = live.vk_group_sg8(x2, linears)
+    mx.eval(*after)
+    assert not mx.array_equal(before[1].view(mx.uint8), after[1].view(mx.uint8)).item()
+    for out, layer in zip(after, linears):
+        expect = oracle.vk_qmm_sg8(
+            x2,
+            layer.weight,
+            layer.scales,
+            layer.biases,
+            group_size=64,
+            bits=layer.bits,
+        )
+        _bits_equal(out, expect)

@@ -3398,7 +3398,7 @@ def source_digest() -> str:
         (*_nax_body(False), _NAX_SOURCE),
         (*_nax_body(True), _NAX_SOURCE),
     ):
-        for bits in (2, 3, 4, 8):
+        for bits in (2, 3, 4, 5, 6, 8):
             for gs in (32, 64, 128):
                 for dtype in (mx.bfloat16, mx.float16):
                     face = affine.tile_face(bits, gs, dtype)
