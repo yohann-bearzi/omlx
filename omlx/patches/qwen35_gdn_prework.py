@@ -2553,17 +2553,13 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             layer.head_v_dim,
             l2=l2_norm,
         )
-        run_norm_gate = not l2_norm and qwen35_gdn_verify_fused.fused_eligible(
+        recurrence = qwen35_gdn_verify_fused.recurrence_eligible(
             layer, q, cache, length
         )
-        fused = run_norm_gate or (
-            not l2_norm
-            and qwen35_gdn_verify_fused.recurrence_eligible(layer, q, cache, length)
-        )
+        fused = recurrence and not l2_norm
+        run_norm_gate = fused and qwen35_gdn_verify_fused.norm_gate_eligible(layer, q)
         # The stock recording keeps an fp32 state per position and row each cycle.
-        replayed = not fused and qwen35_gdn_verify_fused.replay_eligible(
-            layer, q, cache, length
-        )
+        replayed = recurrence and l2_norm
         if fused and 0 not in cache._speculation["records"]:
             qwen35_gdn_verify_fused.record_window(
                 cache, 0, cache[0], mixed_qkv, layer.conv_kernel_size - 1

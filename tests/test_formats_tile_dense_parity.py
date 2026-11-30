@@ -81,12 +81,16 @@ def _dot(array: mx.array) -> str:
     return buf.getvalue()
 
 
-_DENSE_DIGEST = "109 90f962e73268a98216d5c17dd298017b7570befd68cbad8452880f8f414929e1"
+_DENSE_DIGEST = "109 18aca706c3aa193701afee5d761f0b16fd130eda02424c8e32c25468842a9427"
 
 
 def test_dense_skeleton_source_digest_is_pinned():
     assert tile_dense.source_digest().startswith("109 ")
     assert tile_dense.source_digest() == _DENSE_DIGEST
+
+
+def test_register_compensation_is_bm8_only():
+    assert "else if constexpr (BM == 8)" in tile_dense._NAX_SOURCE
 
 
 def test_affine_tile_8b_uses_aligned_uint2_when_k_is_multiple_of_8():

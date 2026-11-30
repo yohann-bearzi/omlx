@@ -347,14 +347,18 @@ def recurrence_eligible(layer, q, cache, length) -> bool:
     return replay_eligible(layer, q, cache, length)
 
 
-def fused_eligible(layer, q, cache, length) -> bool:
-    """A replayable block whose stock norm the fused kernel also computes."""
+def norm_gate_eligible(layer, q) -> bool:
+    """Whether a block's stock gated norm can run inside the fused kernel."""
     return (
-        recurrence_eligible(layer, q, cache, length)
-        and type(layer.norm) is _NORM_CLASS
+        type(layer.norm) is _NORM_CLASS
         and layer.norm.weight.dtype == q.dtype
         and _sigmoid_exp() is not None
     )
+
+
+def fused_eligible(layer, q, cache, length) -> bool:
+    """A replayable block whose stock norm the fused kernel also computes."""
+    return recurrence_eligible(layer, q, cache, length) and norm_gate_eligible(layer, q)
 
 
 def replay_state(layer, base, rows, keep):

@@ -18,6 +18,7 @@ from omlx.formats import (
     Table,
     affine,
     mxfp,
+    oqh,
     tile_dense,
     tile_gather,
     tuning,
@@ -685,6 +686,92 @@ def test_27b_shapes_hit_tuned_entries_on_m3u_and_m5(monkeypatch):
     assert missing == []
 
 
+def test_27b_oqh_affine_and_row_scale_hit_tuning_tables_both_chips(monkeypatch):
+    monkeypatch.setattr(tuning, "_TABLE_DIRS", [tuning._V1])
+    monkeypatch.setattr(tuning, "_EXTRA_DIRS", [])
+    tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
+    tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
+    tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
+    tuning.reset_cache()
+
+    g128_shapes = {
+        (48, 5120): (4, 5, 6, 8),
+        (1024, 5120): (4, 5, 6, 8),
+        (5120, 6144): (4, 5),
+        (6144, 5120): (4, 5),
+        (10240, 5120): (4, 5),
+        (12288, 5120): (4, 5),
+        (5120, 17408): (4, 5),
+        (17408, 5120): (4, 5),
+    }
+    row_scale_shapes = (
+        (48, 5120),
+        (1024, 5120),
+        (5120, 6144),
+        (6144, 5120),
+        (10240, 5120),
+        (12288, 5120),
+        (5120, 17408),
+        (17408, 5120),
+        (248320, 5120),
+    )
+
+    missing = []
+    for chip in ("applegpu_g15d_c80", "applegpu_g17s_c40"):
+        g128_rows = (2, 4, 8, 16, 64, 512, 2048)
+        if chip == "applegpu_g17s_c40":
+            g128_rows += (9, 12, 15, 17, 24, 25, 32, 33, 48)
+        for (n, k), bit_list in g128_shapes.items():
+            for bits in bit_list:
+                face = affine.tile_face(bits, 128, mx.bfloat16)
+                for rows in g128_rows:
+                    pols = [
+                        tuning.lookup(
+                            route,
+                            face,
+                            dtype=mx.bfloat16,
+                            bits=bits,
+                            group=128,
+                            n=n,
+                            k=k,
+                            rows=rows,
+                            chip=chip,
+                        )
+                        for route in ("dense_tile", "mma_tile", "msg_tile")
+                    ]
+                    if not any(
+                        p is not None and getattr(p, "backend", None) != "mlx"
+                        for p in pols
+                    ):
+                        missing.append(("oqh_affine", chip, bits, n, k, rows))
+
+        row_rows = (2, 3, 4, 8, 12, 16, 24, 32, 48, 64, 128, 256, 512, 1024, 2048, 4096)
+        for n, k in row_scale_shapes:
+            for bits in (2, 3, 4):
+                face = oqh._row_tile(bits, mx.bfloat16)
+                for rows in row_rows:
+                    pols = [
+                        tuning.lookup(
+                            route,
+                            face,
+                            dtype=mx.bfloat16,
+                            bits=bits,
+                            group=128,
+                            n=n,
+                            k=k,
+                            rows=rows,
+                            chip=chip,
+                        )
+                        for route in ("dense_tile", "mma_tile", "msg_tile")
+                    ]
+                    if not any(
+                        p is not None and getattr(p, "backend", None) != "mlx"
+                        for p in pols
+                    ):
+                        missing.append(("oqh_row", chip, bits, n, k, rows))
+    assert missing == []
+
+
 def test_every_in_tree_entry_is_current(tmp_path):
     # Re-register all live skeletons (fresh_tuner swaps in a dummy digest) and
     # validate every shipped entry's skeleton_sha256, face_sha256, and legality
@@ -758,6 +845,10 @@ def test_every_in_tree_entry_is_current(tmp_path):
     for bits in (4, 8):
         face = mxfp._tile(bits)
         faces[face.key] = face
+    for dt in (mx.bfloat16, mx.float16):
+        for bits in (2, 3, 4, 5, 6, 8):
+            row_face = oqh._row_tile(bits, dt)
+            faces[row_face.key] = row_face
     vpt_shell = _FACE_SHELL.replace("};", "  __OMLX_READ_APPLY__ { return 0; }\n};")
     vpt_reads = DotReads(apply=ApplyRead())
     profile_faces = {

@@ -54,6 +54,8 @@ from functools import cache, wraps
 
 import mlx.core as mx
 
+from ..formats import transforms
+
 logger = logging.getLogger(__name__)
 
 _KERNEL = None
@@ -945,36 +947,39 @@ def _ensure_vlm_verify_patch() -> None:
     from ..formats.linear import _LINEAR_CLASSES
     from .row_exact_qmv import quantized_linear as row_exact_linear
 
-    original = Qwen3_5BatchInvariantForward._feed_forward
-    if getattr(original, "_omlx_router_fused", False):
-        return
+    with transforms._VERIFY_PATCH_LOCK:
+        original = Qwen3_5BatchInvariantForward._feed_forward
+        if getattr(original, "_omlx_router_fused", False):
+            return
 
-    @wraps(original)
-    def verify(self, feed_forward, x):
-        if not (
-            isinstance(feed_forward, Qwen3_5MoeSparseMoeBlock)
-            and x.ndim == 3
-            and router_eligible(x, feed_forward.num_experts)
-        ):
-            return original(self, feed_forward, x)
-        gate = feed_forward.gate
-        # A FormatLinear router feeds discrete top-k selection: keep its
-        # one-row arithmetic per row so composed verify matches both decode
-        # and routed_verify_window (rule 25, numerics contract).
-        logits = (
-            row_exact_linear(gate, x)
-            if type(gate) in _LINEAR_CLASSES
-            else self._linear(gate, x)
-        )
-        gates = mx.softmax(logits, axis=-1, precise=True)
-        indices, scores = fused_router_topk(gates, feed_forward.top_k)
-        shared = self._feed_forward(feed_forward.shared_expert, x)
-        shared = mx.sigmoid(self._linear(feed_forward.shared_expert_gate, x)) * shared
-        routed = self._switch_glu(feed_forward.switch_mlp, x, indices)
-        return (routed * scores[..., None]).sum(axis=-2) + shared
+        @wraps(original)
+        def verify(self, feed_forward, x):
+            if not (
+                isinstance(feed_forward, Qwen3_5MoeSparseMoeBlock)
+                and x.ndim == 3
+                and router_eligible(x, feed_forward.num_experts)
+            ):
+                return original(self, feed_forward, x)
+            gate = feed_forward.gate
+            # A FormatLinear router feeds discrete top-k selection: keep its
+            # one-row arithmetic per row so composed verify matches both decode
+            # and routed_verify_window (rule 25, numerics contract).
+            logits = (
+                row_exact_linear(gate, x)
+                if type(gate) in _LINEAR_CLASSES
+                else self._linear(gate, x)
+            )
+            gates = mx.softmax(logits, axis=-1, precise=True)
+            indices, scores = fused_router_topk(gates, feed_forward.top_k)
+            shared = self._feed_forward(feed_forward.shared_expert, x)
+            shared = (
+                mx.sigmoid(self._linear(feed_forward.shared_expert_gate, x)) * shared
+            )
+            routed = self._switch_glu(feed_forward.switch_mlp, x, indices)
+            return (routed * scores[..., None]).sum(axis=-2) + shared
 
-    verify._omlx_router_fused = True
-    Qwen3_5BatchInvariantForward._feed_forward = verify
+        verify._omlx_router_fused = True
+        Qwen3_5BatchInvariantForward._feed_forward = verify
 
 
 def apply_qwen35_moe_router_patch() -> bool:

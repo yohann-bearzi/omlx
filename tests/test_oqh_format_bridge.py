@@ -26,6 +26,7 @@ Covers:
 from __future__ import annotations
 
 import copy
+import importlib
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -1717,7 +1718,7 @@ def test_patch_verify_feed_forward_is_thread_safe(monkeypatch):
     )
 
     def bare(self, feed_forward, x):
-        return feed_forward(x)
+        return "stock"
 
     monkeypatch.setattr(Qwen3_5BatchInvariantForward, "_feed_forward", bare)
     barrier = threading.Barrier(4)
@@ -1732,6 +1733,69 @@ def test_patch_verify_feed_forward_is_thread_safe(monkeypatch):
     wrapped = Qwen3_5BatchInvariantForward._feed_forward
     assert getattr(wrapped, "_omlx_formats_fused_mlp", False) is True
     assert wrapped.__wrapped__ is bare
+    assert wrapped(None, lambda x: "called", None) == "stock"
+
+
+@pytest.mark.parametrize(
+    "patcher_name",
+    ["moe_router", "verify_qmm", "routed_decode", "oqh_runtime", "transforms"],
+)
+def test_verify_patchers_share_one_lock(monkeypatch, patcher_name):
+    importlib.import_module("mlx_vlm.models.qwen3_5_moe.language")
+    importlib.import_module("omlx.patches.row_exact_qmv")
+    from mlx_vlm.models.qwen3_5.speculative_verifier import (
+        Qwen3_5BatchInvariantForward,
+    )
+
+    from omlx.oqh import runtime as oqh_runtime
+    from omlx.patches import qwen35_moe_routed_decode as routed
+    from omlx.patches import qwen35_moe_router, qwen35_verify_qmm
+
+    def bare_ff(self, feed_forward, x):
+        return feed_forward(x)
+
+    monkeypatch.setattr(Qwen3_5BatchInvariantForward, "_feed_forward", bare_ff)
+    if patcher_name == "oqh_runtime":
+        monkeypatch.setattr(
+            Qwen3_5BatchInvariantForward, "__call__", lambda self, *a, **kw: None
+        )
+        monkeypatch.setattr(
+            Qwen3_5BatchInvariantForward,
+            "_switch_glu",
+            lambda self, m, x, idx: None,
+        )
+
+    def _run_routed_decode():
+        routed._ensure_verify_window_patch(object)
+
+    if patcher_name == "moe_router":
+        patcher = qwen35_moe_router._ensure_vlm_verify_patch
+    elif patcher_name == "verify_qmm":
+        patcher = qwen35_verify_qmm._patch_verify_swiglu
+    elif patcher_name == "routed_decode":
+        patcher = _run_routed_decode
+    elif patcher_name == "oqh_runtime":
+        patcher = oqh_runtime._patch_verifier
+    else:
+        patcher = transforms._patch_verify_feed_forward
+    errors: list[Exception] = []
+
+    def run():
+        try:
+            patcher()
+        except Exception as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=run)
+    with transforms._VERIFY_PATCH_LOCK:
+        t.start()
+        t.join(0.5)
+        assert t.is_alive(), f"{patcher_name} bypassed _VERIFY_PATCH_LOCK"
+        assert Qwen3_5BatchInvariantForward._feed_forward is bare_ff
+    t.join(5.0)
+    assert not t.is_alive()
+    assert errors == []
+    assert Qwen3_5BatchInvariantForward._feed_forward is not bare_ff
 
 
 def test_gdn_verify_fused_keeps_recurrence_with_dual_gated_norm(monkeypatch):
@@ -1838,6 +1902,17 @@ def test_gdn_verify_fused_keeps_recurrence_with_dual_gated_norm(monkeypatch):
     cache[0], cache[1] = init_conv, init_state
     verifier = Qwen3_5BatchInvariantForward()
 
+    replay_eligible_calls = []
+    orig_replay_eligible = qwen35_gdn_verify_fused.replay_eligible
+
+    def _count_replay_eligible(*a, **kw):
+        replay_eligible_calls.append(1)
+        return orig_replay_eligible(*a, **kw)
+
+    monkeypatch.setattr(
+        qwen35_gdn_verify_fused, "replay_eligible", _count_replay_eligible
+    )
+
     # Rollback test (keep 0) restores conv and recurrent state bit-for-bit.
     transforms.clear()
     tx_rb = start_speculative_cache([cache], seq)
@@ -1864,6 +1939,7 @@ def test_gdn_verify_fused_keeps_recurrence_with_dual_gated_norm(monkeypatch):
         )
         assert float(diff.max().item()) / scale < 5e-2
 
+    assert len(replay_eligible_calls) == 3
     assert (True, False) in replays
     assert (True, True) in replays
     assert norm_gate_calls == []
@@ -2078,3 +2154,171 @@ def test_27b_n48_and_k6144_k17408_dual_norm_and_gated_norm_exactness(
     _assert_close(got_mlp, want_mlp, "mlp_27b")
     assert rotate_calls == []
     transforms.clear()
+
+
+@pytest.mark.parametrize(
+    "fmt,bits,gs",
+    [(oqh.OQH_AFFINE, 4, 128), (oqh.OQH, 3, 0)],
+)
+def test_transformed_format_linear_fast_matches_reference_and_uses_memo(
+    monkeypatch, fmt, bits, gs
+):
+    from omlx.custom_kernels.quant_matmul import fast as qm_fast
+    from omlx.formats import linear as format_linear
+
+    if not qm_fast.has_symbol("FormatLinearFast"):
+        pytest.skip("requires native FormatLinearFast")
+
+    k, n = 256, 64
+    if gs > 0:
+        tensors, _ = _group_case(k, n, bits, gs, seed=41, block=256)
+    else:
+        tensors, _ = _row_case(k, n, bits, seed=42, block=256)
+    with testing.verified("example"):
+        layer = FormatLinear(fmt, bits, gs, k, tensors)
+    assert type(layer) is format_linear._TransformedFormatLinear
+
+    class _Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(k)
+            self.input_layernorm.weight = mx.ones((k,), mx.bfloat16)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = layer
+
+    blk = _Block()
+    assert transforms.install_producers(blk) == 1
+    assert isinstance(blk.input_layernorm, transforms._DualNorm)
+    mx.eval(blk.parameters())
+
+    mx.random.seed(91)
+    x1 = (mx.random.normal((1, 1, k)) * 0.25).astype(mx.bfloat16)
+    x4 = (mx.random.normal((1, 4, k)) * 0.25).astype(mx.bfloat16)
+    mx.eval(x1, x4)
+
+    # Warm both 1-row and multi-row routes and capture unaccelerated references.
+    transforms.clear()
+    n1 = blk.input_layernorm(x1)
+    n4 = blk.input_layernorm(x4)
+    y1_cold = layer(n1)
+    y4_cold = layer(n4)
+    mx.eval(y1_cold, y4_cold)
+
+    kept = layer.__dict__[format_linear._KEPT]
+    assert layer._fast is None and layer._fast2 is None
+    assert kept._tx_dot is not None
+    assert kept._tx_dense is not None or kept._tx_dot is not None
+
+    # Unaccelerated reference with fast dispatchers cleared.
+    saved_dot, saved_dense = kept._tx_dot, kept._tx_dense
+    kept._tx_dot = None
+    kept._tx_dense = None
+    transforms.clear()
+    unaccel1 = FormatLinear.__call__(layer, transforms.prepare_bound(kept.tx, n1))
+    unaccel4 = FormatLinear.__call__(layer, transforms.prepare_bound(kept.tx, n4))
+    mx.eval(unaccel1, unaccel4)
+    kept._tx_dot, kept._tx_dense = saved_dot, saved_dense
+
+    # Warm calls must replay via FormatLinearFast without entering FormatLinear.__call__,
+    # hit _DualNorm's memo with zero fast.rotate calls, and still rotate un-memoized inputs.
+    rotate_calls = []
+    orig_rotate = fast.rotate
+
+    def _spy_rotate(*a, **kw):
+        rotate_calls.append(a)
+        return orig_rotate(*a, **kw)
+
+    monkeypatch.setattr(fast, "rotate", _spy_rotate)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            FormatLinear,
+            "__call__",
+            lambda self, z: pytest.fail(
+                "warm transformed call missed FormatLinearFast"
+            ),
+        )
+        transforms.clear()
+        n1_m = blk.input_layernorm(x1)
+        got1_memo = layer(n1_m)
+        n4_m = blk.input_layernorm(x4)
+        got4_memo = layer(n4_m)
+        rx1 = transforms.recall(n1_m, kept.tx[2])
+        assert rx1 is not None
+        got1_prep = layer._call_prepared(rx1)
+        mx.eval(got1_memo, got4_memo, got1_prep)
+        assert rotate_calls == []
+
+        # Standalone input (no memo) must still run prepare_bound -> fast.rotate.
+        transforms.clear()
+        got1_plain = layer(x1)
+        mx.eval(got1_plain)
+        assert len(rotate_calls) == 1
+
+    assert mx.array_equal(got1_memo.view(mx.uint16), unaccel1.view(mx.uint16)).item()
+    assert mx.array_equal(got1_prep.view(mx.uint16), unaccel1.view(mx.uint16)).item()
+    assert mx.array_equal(got4_memo.view(mx.uint16), unaccel4.view(mx.uint16)).item()
+    ref1 = transforms.transform_reference(layer, x1)
+    mx.eval(ref1)
+    diff = mx.abs(got1_plain.astype(mx.float32) - ref1.astype(mx.float32))
+    scale = max(float(mx.abs(ref1.astype(mx.float32)).max().item()), 1e-6)
+    assert float(diff.max().item()) / scale < 5e-2
+
+    # Concurrent threads hitting 1-row and 4-row shapes match bit-for-bit.
+    def _worker(idx):
+        transforms.clear()
+        out = layer(x1 if idx % 2 == 0 else x4)
+        mx.eval(out)
+        return out
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [f.result() for f in [pool.submit(_worker, i) for i in range(8)]]
+    ref_x4 = layer(x4)
+    mx.eval(ref_x4)
+    for i, res in enumerate(results):
+        expected_out = got1_plain if i % 2 == 0 else ref_x4
+        assert mx.array_equal(res.view(mx.uint16), expected_out.view(mx.uint16)).item()
+
+    # Mutating oqh_signs retires _KEPT and updates the served output.
+    new_signs = -layer["oqh_signs"]
+    layer["oqh_signs"] = new_signs
+    assert format_linear._KEPT not in layer.__dict__
+    transforms.clear()
+    got_neg = layer(x1)
+    ref_neg = transforms.transform_reference(layer, x1)
+    mx.eval(got_neg, ref_neg)
+    diff_neg = mx.abs(got_neg.astype(mx.float32) - ref_neg.astype(mx.float32))
+    scale_neg = max(float(mx.abs(ref_neg.astype(mx.float32)).max().item()), 1e-6)
+    assert float(diff_neg.max().item()) / scale_neg < 5e-2
+    transforms.clear()
+
+    # A dense-routed layer must bind _tx_dense even if the shared dot proof
+    # already cached the same (shape, dtype) from another dot-routed layer.
+    with testing.verified("qwen4_exp"):
+        sibling = FormatLinear(fmt, bits, gs, k, dict(layer))
+    sibling_kept = sibling._keep()
+    sig4 = (x4.shape, x4.dtype)
+    had_prev = (
+        sibling_kept.plan is not None
+        and sibling_kept.plan.proof._kept is not None
+        and sig4 in sibling_kept.plan.proof._kept.graphs
+    )
+    prev_graph = (
+        sibling_kept.plan.proof._kept.graphs.get(sig4)
+        if sibling_kept.plan is not None and sibling_kept.plan.proof._kept is not None
+        else None
+    )
+    try:
+        if sibling_kept.plan is not None and sibling_kept.plan.proof._kept is not None:
+            sibling_kept.plan.proof._kept.graphs[sig4] = lambda z, *ops: mx.zeros(
+                (*z.shape[:-1], n), z.dtype
+            )
+        got_sib = sibling._call_prepared(x4)
+        mx.eval(got_sib)
+        assert sibling_kept._tx_dense is not None
+        assert sibling_kept._tx_dot is None
+    finally:
+        if sibling_kept.plan is not None and sibling_kept.plan.proof._kept is not None:
+            if had_prev:
+                sibling_kept.plan.proof._kept.graphs[sig4] = prev_graph
+            else:
+                sibling_kept.plan.proof._kept.graphs.pop(sig4, None)

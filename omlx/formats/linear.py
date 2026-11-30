@@ -1949,6 +1949,8 @@ class _Kept:
         "mlx_rows",
         "_slots",
         "tx",
+        "_tx_dot",
+        "_tx_dense",
     )
 
     def __init__(
@@ -1968,6 +1970,8 @@ class _Kept:
         self.mlx_rows = mlx_rows
         self._slots: dict[str, Any] = {}
         self.tx = None
+        self._tx_dot = None
+        self._tx_dense = None
 
     @property
     def dense(self):
@@ -3187,16 +3191,94 @@ class _TransformedFormatLinear(
     """``FormatLinear`` bound at construction for formats declaring an input
     transform."""
 
+    def _register_dot_fast(self, kept: _Kept, plan, signature: tuple) -> None:
+        if "no_tx_dot_fast" in kept._slots or plan is None or plan.proof.failed:
+            return
+        kept_local = plan.proof._kept
+        if kept_local is None or kept_local.graphs.get(signature) is None:
+            return
+        fast = self._native_fast(kept, "tx_dot_fast", plan.operands, vars(plan.proof))
+        if fast is None:
+            return
+        fast.__self__.register(signature)
+        if self.__dict__.get(_KEPT) is kept:
+            kept._tx_dot = fast
+
+    def _register_fast(self, kept: _Kept, plan, signature: tuple) -> None:
+        if "no_tx_dense_fast" in kept._slots or plan is None or plan.proof.failed:
+            return
+        kept_local = plan.binding.state.get("_kept")
+        if kept_local is None or kept_local.graphs.get(signature) is None:
+            return
+        fast = self._native_fast(
+            kept, "tx_dense_fast", plan.operands, plan.binding.state
+        )
+        if fast is None:
+            return
+        fast.__self__.register(signature)
+        if self.__dict__.get(_KEPT) is kept:
+            kept._tx_dense = fast
+
+    def _call_prepared(self, x: mx.array) -> mx.array:
+        kept = self.__dict__.get(_KEPT)
+        if kept is not None:
+            fast = kept._tx_dot
+            if fast is not None:
+                y = fast(self, x)
+                if y is not None:
+                    return y
+            fast = kept._tx_dense
+            if fast is not None:
+                y = fast(self, x)
+                if y is not None:
+                    return y
+        return FormatLinear.__call__(self, x)
+
     def __call__(self, x: mx.array) -> mx.array:
         kept = self.__dict__.get(_KEPT)
+        if kept is not None:
+            tx = kept.tx
+            fast = kept._tx_dot
+            fast2 = kept._tx_dense
+            if fast is not None or fast2 is not None:
+                if tx is None:
+                    x_rot = x
+                else:
+                    tx_key = tx[2]
+                    x_rot = transforms.take(tx_key, x)
+                    if x_rot is not None:
+                        transforms.remember(x, x_rot, tx_key, tx[1])
+                    else:
+                        x_rot = transforms.recall(x, tx_key)
+                if x_rot is not None:
+                    if fast is not None:
+                        y = fast(self, x_rot)
+                        if y is not None:
+                            return y
+                    if fast2 is not None:
+                        y = fast2(self, x_rot)
+                        if y is not None:
+                            return y
         if kept is None or kept.weight is not self[kept.weight_key]:
             kept = self._keep()
-        if kept.tx is not None:
+        tx = kept.tx
+        if tx is not None:
+            shape = x.shape
             k = self.input_dims
-            if not x.shape or x.shape[-1] != k:
-                raise ValueError(f"x is (..., {k}), not of shape {x.shape}")
+            if not shape or shape[-1] != k:
+                raise ValueError(f"x is (..., {k}), not of shape {shape}")
             if x.size > 0:
-                x = transforms.prepare_bound(kept.tx, x)
+                x = transforms.prepare_bound(tx, x)
+        fast = kept._tx_dot
+        if fast is not None:
+            y = fast(self, x)
+            if y is not None:
+                return y
+        fast = kept._tx_dense
+        if fast is not None:
+            y = fast(self, x)
+            if y is not None:
+                return y
         return FormatLinear.__call__(self, x)
 
 

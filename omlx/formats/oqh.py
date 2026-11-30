@@ -158,6 +158,74 @@ def _row_dot(bits: int, fast: bool, dtype: mx.Dtype) -> Dot:
     )
 
 
+_ROW2_PACKET = r"""
+    struct Packet {
+      uint2 words;
+      Codes run(uint index) const thread {
+        if (index == 0) return ushort(words.x);
+        if (index == 1) return ushort(words.x >> 16);
+        if (index == 2) return ushort(words.y);
+        return ushort(words.y >> 16);
+      }
+    };
+
+    Packet fetch_four(uint packet) const {
+      return {((const device uint2*)c)[packet]};
+    }"""
+
+_ROW3_PACKED = r"""
+    struct Packet {
+      uint words[3];
+      Codes run(uint index) const thread {
+        if (index == 0) return words[0];
+        if (index == 1) return (words[0] >> 24) | (words[1] << 8);
+        if (index == 2) return (words[1] >> 16) | (words[2] << 16);
+        return words[2] >> 8;
+      }
+    };
+
+    Packet fetch_four(uint packet) const {
+      const device uint* p = (const device uint*)(c + 12 * packet);
+      return {{p[0], p[1], p[2]}};
+    }
+
+    struct Pair {
+      uint words[2];
+    };
+
+    Pair fetch_two(uint pair) const {
+      const device uint16_t* p = (const device uint16_t*)(c + 6 * pair);
+      return {{uint(p[0]) | (uint(p[1]) << 16), uint(p[2])}};
+    }
+
+    static float weight_two(P p, Pair q, int i) {
+      const int bit = 3 * i;
+      const int w = bit >> 5;
+      const int sh = bit & 31;
+      uint v = q.words[w] >> sh;
+      if (sh + 3 > 32) {
+        v |= q.words[1] << (32 - sh);
+      }
+      return metal::fma(float(v & 0x7u), p.s, -(p.s * CENTER));
+    }"""
+
+_ROW4_PACKET = r"""
+    struct Packet {
+      uint4 words;
+      Codes run(uint index) const thread {
+        if (index == 0) return words.x;
+        if (index == 1) return words.y;
+        if (index == 2) return words.z;
+        return words.w;
+      }
+    };
+
+    Packet fetch_four(uint packet) const {
+      return {((const device uint4*)c)[packet]};
+    }"""
+
+_ROW_EXTRA = {2: _ROW2_PACKET, 3: _ROW3_PACKED, 4: _ROW4_PACKET}
+
 # The row-scale tile: one scale for the row, the center subtracted by the
 # reader. GROUP is 128 (a power of two that divides every oQh K), never a
 # wide placeholder: the skeleton distributes groups over lanes.
@@ -199,7 +267,7 @@ __RUNS__
       __FETCH__
     }
     __OMLX_READ_WEIGHT__ {
-      return p.s * (float(code_at(q, i)) - CENTER);
+      return metal::fma(float(code_at(q, i)), p.s, -(p.s * CENTER));
     }
   };
 };
@@ -212,11 +280,12 @@ def _row_tile(bits: int, dtype: mx.Dtype) -> Tile:
         raise ValueError(f"oQh tile face: no {bits} bits with {dtype} scales")
     suffix = "bf16" if dtype == mx.bfloat16 else "fp16"
     namespace = f"omlx_oqh_tile_b{bits}_{suffix}"
+    runs = affine._RUNS[bits] + _ROW_EXTRA.get(bits, "")
     source = (
-        _ROW_TILE.replace("__RUNS__", affine._RUNS[bits])
+        _ROW_TILE.replace("__RUNS__", runs)
         .replace(
             "__PAIR_WEIGHT__",
-            "p.s * (float(v & ((1u << __BITS__) - 1u)) - CENTER)",
+            "metal::fma(float(v & ((1u << __BITS__) - 1u)), p.s, -(p.s * CENTER))",
         )
         .replace("__FETCH__", affine._FETCH.get(bits, "return Codes(c[run]);"))
         .replace("__BITS__", str(bits))

@@ -3011,21 +3011,22 @@ def _ensure_verify_window_patch(cls) -> None:
     keep the wrapped body."""
     from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
-    original = Qwen3_5BatchInvariantForward._feed_forward
-    if getattr(original, "_omlx_routed_verify_window", False):
-        return
+    with transforms._VERIFY_PATCH_LOCK:
+        original = Qwen3_5BatchInvariantForward._feed_forward
+        if getattr(original, "_omlx_routed_verify_window", False):
+            return
 
-    @wraps(original)
-    def verify_window(self, feed_forward, x):
-        armed = is_row_exact_armed() or is_verify_armed()
-        if armed and isinstance(feed_forward, cls):
-            y = routed_verify_window(feed_forward, x)
-            if y is not None:
-                return mx.reshape(y, x.shape, stream=mx.gpu)
-        return original(self, feed_forward, x)
+        @wraps(original)
+        def verify_window(self, feed_forward, x):
+            armed = is_row_exact_armed() or is_verify_armed()
+            if armed and isinstance(feed_forward, cls):
+                y = routed_verify_window(feed_forward, x)
+                if y is not None:
+                    return mx.reshape(y, x.shape, stream=mx.gpu)
+            return original(self, feed_forward, x)
 
-    verify_window._omlx_routed_verify_window = True
-    Qwen3_5BatchInvariantForward._feed_forward = verify_window
+        verify_window._omlx_routed_verify_window = True
+        Qwen3_5BatchInvariantForward._feed_forward = verify_window
 
 
 def apply_qwen35_moe_routed_decode_patch() -> bool:

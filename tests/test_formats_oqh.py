@@ -12,7 +12,17 @@ import mlx.core as mx
 import pytest
 
 from omlx import formats
-from omlx.formats import affine, kernels, oqh, testing, tile_dense, transforms, tuning
+from omlx.formats import (
+    affine,
+    debug,
+    kernels,
+    oqh,
+    testing,
+    tile_dense,
+    transforms,
+    tuning,
+    verify_skeleton,
+)
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear
 from omlx.oqh import format as oqh_format
 from omlx.oqh import quantize
@@ -420,7 +430,7 @@ def test_row_dot_selects_fast_and_slow_keys_by_k_block():
         assert slow_face.key == f"oqh_b{bits}s"
 
 
-@pytest.mark.parametrize("bits", [5, 6])
+@pytest.mark.parametrize("bits", [3, 5, 6])
 def test_row_tile_pairs_match_weight(bits):
     tensors, _ = _row_case(128, 8, bits, seed=bits)
     face = oqh._row_tile(bits, mx.bfloat16)
@@ -428,7 +438,7 @@ def test_row_tile_pairs_match_weight(bits):
         "oqh_row_tile_pair_words",
         ("w",),
         {"w": face},
-        ("y", "z"),
+        ("y", "z", "q"),
         "",
         """
         using R = decltype(w)::Runs<128>;
@@ -436,20 +446,55 @@ def test_row_tile_pairs_match_weight(bits):
         const R reader(w, row);
         auto p = reader.params(k / 128);
         auto pair = reader.fetch_two(k / 16);
+        auto packet = reader.fetch_four(k / 32);
         auto run = reader.fetch(k / 8);
         y[row * 128 + k] = R::weight_two(p, pair, k % 16);
         z[row * 128 + k] = R::weight(p, run, k % 8);
+        q[row * 128 + k] = R::weight(p, packet.run((k / 8) % 4), k % 8);
         """,
     )
-    y, z = kernel(
+    y, z, q = kernel(
+        inputs=[tensors["weight"], tensors["rscale"]],
+        grid=(128, 8, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(8, 128), (8, 128), (8, 128)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    mx.eval(y, z, q)
+    assert mx.array_equal(y.view(mx.uint32), z.view(mx.uint32)).item()
+    assert mx.array_equal(q.view(mx.uint32), z.view(mx.uint32)).item()
+
+
+@pytest.mark.parametrize("bits", [2, 4])
+def test_row_tile_packets_match_weight(bits):
+    tensors, _ = _row_case(128, 8, bits, seed=bits + 20)
+    face = oqh._row_tile(bits, mx.bfloat16)
+    kernel = kernels.face_kernel(
+        "oqh_row_tile_packet_words",
+        ("w",),
+        {"w": face},
+        ("q", "z"),
+        "",
+        """
+        using R = decltype(w)::Runs<128>;
+        uint row = thread_position_in_grid.y, k = thread_position_in_grid.x;
+        const R reader(w, row);
+        auto p = reader.params(k / 128);
+        auto packet = reader.fetch_four(k / 32);
+        auto run = reader.fetch(k / 8);
+        q[row * 128 + k] = R::weight(p, packet.run((k / 8) % 4), k % 8);
+        z[row * 128 + k] = R::weight(p, run, k % 8);
+        """,
+    )
+    q, z = kernel(
         inputs=[tensors["weight"], tensors["rscale"]],
         grid=(128, 8, 1),
         threadgroup=(32, 1, 1),
         output_shapes=[(8, 128), (8, 128)],
         output_dtypes=[mx.float32, mx.float32],
     )
-    mx.eval(y, z)
-    assert mx.array_equal(y.view(mx.uint32), z.view(mx.uint32)).item()
+    mx.eval(q, z)
+    assert mx.array_equal(q.view(mx.uint32), z.view(mx.uint32)).item()
 
 
 def test_oqh_row_scale_layer_matches_tuning_table_entry(tmp_path, monkeypatch):
@@ -507,6 +552,7 @@ def test_oqh_row_scale_layer_matches_tuning_table_entry(tmp_path, monkeypatch):
             "oqh_signs": mx.ones((k // 256, 256), mx.bfloat16),
         },
     )
+    monkeypatch.setattr(tuning, "_TABLE_DIRS", [])
     monkeypatch.setattr(tuning, "_EXTRA_DIRS", list(tuning._EXTRA_DIRS))
     try:
         tuning.register_tuning_path(table_file)
@@ -515,5 +561,96 @@ def test_oqh_row_scale_layer_matches_tuning_table_entry(tmp_path, monkeypatch):
         assert plan is not None
         assert getattr(oqh.OqhFormat, "row_tile_group", None) == 128
         assert tile_dense.policy_for(plan, 96, mx.bfloat16) == expected
+        trace = debug.explain(layer, rows=(96,), chip=chip).row_traces[0]
+        assert trace.decision_source == "tuning_table"
+        assert trace.policy_repr == repr(expected)
+    finally:
+        tuning.reset_cache()
+
+
+def test_oqh_row_scale_ranks_exact_mma_over_bucketed_dense(tmp_path, monkeypatch):
+    verify_skeleton._register_tuning()
+    chip = "applegpu_g15d_c80"
+    bits, n, k = 3, 5120, 17408
+    face = oqh._row_tile(bits, mx.bfloat16)
+    dense_pol = tuning.DenseTilePolicy(
+        "steel", 32, 64, 64, 2, 2, pad_bytes=0, split_k=2
+    )
+    mma_pol = tuning.MmaTilePolicy(16, 32, 8)
+    assert dense_pol.is_legal(face, k, n, 24, chip, mx.bfloat16)
+    assert mma_pol.is_legal(face, k, n, 24, chip, mx.bfloat16)
+    table_file = tmp_path / f"{chip}.json"
+    table_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "chip": chip,
+                "entries": [
+                    {
+                        "key": {
+                            "route": "dense_tile",
+                            "face_id": face.key,
+                            "dtype": "bf16",
+                            "bits": bits,
+                            "group": 128,
+                            "n_bucket": "N4097-32768",
+                            "k_bucket": "K>4096",
+                            "rows_bucket": "17-24",
+                        },
+                        "face_sha256": tuning.face_digest(face),
+                        "skeleton_sha256": tuning.skeleton_digest("dense_tile"),
+                        "measured_at": "2026-11-29T00:00:00Z",
+                        "params": {
+                            "backend": "steel",
+                            "bm": 32,
+                            "bn": 64,
+                            "bk": 64,
+                            "wm": 2,
+                            "wn": 2,
+                            "pad_bytes": 0,
+                            "split_k": 2,
+                        },
+                        "exactness": "rule17_fp32",
+                    },
+                    {
+                        "key": {
+                            "route": "mma_tile",
+                            "face_id": face.key,
+                            "dtype": "bf16",
+                            "bits": bits,
+                            "group": 128,
+                            "n": n,
+                            "k": k,
+                            "rows_bucket": "24",
+                        },
+                        "face_sha256": tuning.face_digest(face),
+                        "skeleton_sha256": tuning.skeleton_digest("mma_tile"),
+                        "measured_at": "2026-11-29T00:00:00Z",
+                        "params": {"bn": 16, "bk": 32, "nsg": 8},
+                        "exactness": "rule17_fp32",
+                    },
+                ],
+            }
+        )
+    )
+    layer = _layer(
+        oqh.OQH,
+        bits,
+        0,
+        k,
+        {
+            "weight": mx.zeros((n, k * bits // 32), mx.uint32),
+            "rscale": mx.ones((n,), mx.bfloat16),
+            "oqh_signs": mx.ones((k // 256, 256), mx.bfloat16),
+        },
+    )
+    monkeypatch.setattr(tuning, "_TABLE_DIRS", [])
+    monkeypatch.setattr(tuning, "_EXTRA_DIRS", list(tuning._EXTRA_DIRS))
+    try:
+        tuning.register_tuning_path(table_file)
+        tuning.reset_cache()
+        plan = tile_dense.build_plan(layer, tensor_units=False, chip=chip)
+        assert plan is not None
+        assert tile_dense.policy_for(plan, 20, mx.bfloat16) == mma_pol
     finally:
         tuning.reset_cache()

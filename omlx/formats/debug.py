@@ -861,7 +861,15 @@ def _trace_route_candidates(
     table = tuning._index_for_chip(chip)
     dtype_name = tuning._dtype_name(dtype)
     entries = (
-        table.by_key.get((route_name, dtype_name, layer.bits, layer.group_size), ())
+        table.by_key.get(
+            (
+                route_name,
+                dtype_name,
+                layer.bits,
+                tile_dense.table_group(layer.fmt, layer.group_size),
+            ),
+            (),
+        )
         if table.by_key
         else table.entries
     )
@@ -871,7 +879,7 @@ def _trace_route_candidates(
         profile=tuning.table_profile(table_face),
         dtype=dtype_name,
         bits=layer.bits,
-        group=layer.group_size,
+        group=tile_dense.table_group(layer.fmt, layer.group_size),
         n=n,
         k=k,
         rows=sample,
@@ -2693,7 +2701,7 @@ def dump_metal(
                     backend=chosen_route,
                     dtype=dt,
                     bits=layer.bits,
-                    group=layer.group_size,
+                    group=tile_dense.table_group(layer.fmt, layer.group_size),
                     n=n,
                     k=k,
                     rows=rows,
@@ -2801,7 +2809,7 @@ def dump_metal(
                     forced_table_face,
                     dtype=dt,
                     bits=layer.bits,
-                    group=layer.group_size,
+                    group=tile_dense.table_group(layer.fmt, layer.group_size),
                     n=n,
                     k=k,
                     rows=rows,
@@ -2857,7 +2865,7 @@ def dump_metal(
                     forced_table_face,
                     dtype=dt,
                     bits=layer.bits,
-                    group=layer.group_size,
+                    group=tile_dense.table_group(layer.fmt, layer.group_size),
                     n=n,
                     k=k,
                     rows=rows,

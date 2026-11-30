@@ -2470,11 +2470,17 @@ _NAX_SOURCE = """
           omlx_nax_dense::register_tile<T, K, BM, BN, BK, false, WM, float>(
               w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
               simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-        } else if (BM == 8 && rows < 8 &&
-            (!__builtin_is_aligned(x, 16) || !__builtin_is_aligned(w_weight, 16))) {
-          omlx_nax_dense::register_tile<T, K, BM, BN, BK, true, WM>(
-              w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
-              simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        } else if constexpr (BM == 8) {
+          if (rows < 8 &&
+              (!__builtin_is_aligned(x, 16) || !__builtin_is_aligned(w_weight, 16))) {
+            omlx_nax_dense::register_tile<T, K, BM, BN, BK, true, WM>(
+                w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
+                simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+          } else {
+            omlx_nax_dense::register_tile<T, K, BM, BN, BK, false, WM>(
+                w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
+                simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+          }
         } else {
           omlx_nax_dense::register_tile<T, K, BM, BN, BK, false, WM>(
               w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
@@ -4031,6 +4037,11 @@ def _wide_legal(face: Tile, k: int, chip: str) -> bool:
 _UNSET = object()
 
 
+def table_group(fmt, group_size: int) -> int:
+    """The tuning-table group: a row-scale format declares its own."""
+    return group_size or getattr(fmt, "row_tile_group", 128)
+
+
 def _resolve_cell(
     layer,
     face: Tile,
@@ -4058,13 +4069,13 @@ def _resolve_cell(
         if layer.mode == "oqh_affine"
         else face
     )
-    table_group = layer.group_size or getattr(layer.fmt, "row_tile_group", 128)
+    group = table_group(layer.fmt, layer.group_size)
     pol = tuning.lookup(
         "dense_tile",
         table_face,
         dtype=dtype,
         bits=layer.bits,
-        group=table_group,
+        group=group,
         n=n,
         k=k,
         rows=sample,
@@ -4092,7 +4103,7 @@ def _resolve_cell(
             table_face,
             dtype=dtype,
             bits=layer.bits,
-            group=table_group,
+            group=group,
             n=n,
             k=k,
             rows=sample,
@@ -4112,7 +4123,7 @@ def _resolve_cell(
                     table_face,
                     dtype=dtype,
                     bits=layer.bits,
-                    group=table_group,
+                    group=group,
                     n=n,
                     k=k,
                     rows=sample,

@@ -20,6 +20,7 @@ from mlx_lm.models.switch_layers import _gather_sort, _scatter_unsort
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.oqh import fast
+from ..formats import transforms
 from .modules import (
     OQH_DENSE,
     OQH_MODULES,
@@ -339,6 +340,19 @@ def _install_qwen_layer(layer) -> None:
         _bind_readers(layer.post_attention_layernorm, readers)
 
 
+def _patch_verifier() -> None:
+    verifier = Qwen3_5BatchInvariantForward
+    with transforms._VERIFY_PATCH_LOCK:
+        for name, wrap in (
+            ("__call__", _exact_forward),
+            ("_switch_glu", _verify_switch_glu),
+            ("_feed_forward", _verify_feed_forward),
+        ):
+            original = getattr(verifier, name)
+            if not getattr(original, "_omlx_oqh", False):
+                setattr(verifier, name, wrap(original))
+
+
 def install(model: nn.Module) -> int:
     """Wire producer fusion into every decoder layer that holds oQh linears.
 
@@ -369,15 +383,7 @@ def install(model: nn.Module) -> int:
             _set(module, "_oqh_installed", True)
             count += 1
     if count:
-        verifier = Qwen3_5BatchInvariantForward
-        for name, wrap in (
-            ("__call__", _exact_forward),
-            ("_switch_glu", _verify_switch_glu),
-            ("_feed_forward", _verify_feed_forward),
-        ):
-            original = getattr(verifier, name)
-            if not getattr(original, "_omlx_oqh", False):
-                setattr(verifier, name, wrap(original))
+        _patch_verifier()
     return count
 
 

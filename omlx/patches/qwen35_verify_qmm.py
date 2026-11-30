@@ -85,7 +85,7 @@ import mlx.nn as nn
 from omlx import formats
 from omlx.custom_kernels import nax_skinny_qmm
 from omlx.custom_kernels.nax import is_nax_available
-from omlx.formats import kernels
+from omlx.formats import kernels, transforms
 from omlx.formats import linear as format_linear
 
 from . import m1_verify_mma, m1_verify_qmv
@@ -1556,59 +1556,60 @@ def _patch_verify_swiglu() -> None:
         )
     except ImportError:
         return
-    original = Qwen3_5BatchInvariantForward._feed_forward
-    if getattr(original, "_omlx_sg8_swiglu", False):
-        return
+    with transforms._VERIFY_PATCH_LOCK:
+        original = Qwen3_5BatchInvariantForward._feed_forward
+        if getattr(original, "_omlx_sg8_swiglu", False):
+            return
 
-    # Keep the inner markers visible: the router patch checks the outermost
-    # function on every load and would wrap over the verify window again.
-    @wraps(original)
-    def _feed_forward(self, feed_forward, x):
-        gate = getattr(feed_forward, "gate_proj", None)
-        up = getattr(feed_forward, "up_proj", None)
-        down = getattr(feed_forward, "down_proj", None)
-        if (
-            down is not None
-            and not hasattr(feed_forward, "switch_mlp")
-            and sg8_swiglu_eligible(gate, up, x)
-        ):
-            batch, length, K = x.shape
-            hidden = vk_swiglu_sg8(
-                x.reshape(batch * length, K), gate, up, group_sums_for(x)
-            )
-            hidden = hidden.reshape(batch, length, -1)
+        # Keep the inner markers visible: the router patch checks the outermost
+        # function on every load and would wrap over the verify window again.
+        @wraps(original)
+        def _feed_forward(self, feed_forward, x):
+            gate = getattr(feed_forward, "gate_proj", None)
+            up = getattr(feed_forward, "up_proj", None)
+            down = getattr(feed_forward, "down_proj", None)
             if (
-                isinstance(down, format_linear.FormatLinear)
-                and down.group_size == _SUM_GROUP
-                and not (
-                    batch * length < _SG8_SINGLE_MIN_ROWS_NAX and is_nax_available()
-                )
+                down is not None
+                and not hasattr(feed_forward, "switch_mlp")
+                and sg8_swiglu_eligible(gate, up, x)
             ):
-                plan = _format_sg8_plan((down,), hidden, grouped=False, summed=True)
-                if plan is not None:
-                    sums = group_sums(hidden)
-                    kernel, operands = plan
-                    return kernel(hidden.reshape(batch * length, -1), *operands, sums)[
-                        0
-                    ].reshape(batch, length, down.output_dims)
-            if (
-                isinstance(down, nn.QuantizedLinear)
-                and down.group_size == _SUM_GROUP
-                and sg8_eligible(
-                    batch * length,
-                    hidden.shape[-1],
-                    down.scales.shape[0],
-                    down.bits,
-                    down.group_size,
-                    hidden.dtype,
+                batch, length, K = x.shape
+                hidden = vk_swiglu_sg8(
+                    x.reshape(batch * length, K), gate, up, group_sums_for(x)
                 )
-            ):
-                register_group_sums(hidden, group_sums(hidden))
-            return self._linear(down, hidden)
-        return original(self, feed_forward, x)
+                hidden = hidden.reshape(batch, length, -1)
+                if (
+                    isinstance(down, format_linear.FormatLinear)
+                    and down.group_size == _SUM_GROUP
+                    and not (
+                        batch * length < _SG8_SINGLE_MIN_ROWS_NAX and is_nax_available()
+                    )
+                ):
+                    plan = _format_sg8_plan((down,), hidden, grouped=False, summed=True)
+                    if plan is not None:
+                        sums = group_sums(hidden)
+                        kernel, operands = plan
+                        return kernel(
+                            hidden.reshape(batch * length, -1), *operands, sums
+                        )[0].reshape(batch, length, down.output_dims)
+                if (
+                    isinstance(down, nn.QuantizedLinear)
+                    and down.group_size == _SUM_GROUP
+                    and sg8_eligible(
+                        batch * length,
+                        hidden.shape[-1],
+                        down.scales.shape[0],
+                        down.bits,
+                        down.group_size,
+                        hidden.dtype,
+                    )
+                ):
+                    register_group_sums(hidden, group_sums(hidden))
+                return self._linear(down, hidden)
+            return original(self, feed_forward, x)
 
-    _feed_forward._omlx_sg8_swiglu = True
-    Qwen3_5BatchInvariantForward._feed_forward = _feed_forward
+        _feed_forward._omlx_sg8_swiglu = True
+        Qwen3_5BatchInvariantForward._feed_forward = _feed_forward
 
 
 _FLUSH_LAYERS = 8
