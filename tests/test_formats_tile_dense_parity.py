@@ -2055,14 +2055,20 @@ def test_register_tile_compact_reduction_and_small_m_geometries_match_c2():
         (4, 64, 48, 32, 64, 4, "register", 33),
         (5, 64, 48, 32, 64, 4, "register", 33),
         (5, 64, 48, 32, 64, 8, "register", 48),
+        (4, 64, 32, 32, 64, 2, "register", 24),
+        (4, 64, 32, 32, 64, 4, "register", 32),
         (6, 64, 32, 32, 64, 8, "register", 24),
         (4, 64, 16, 16, 128, 8, "register", 16),
         (4, 64, 16, 32, 128, 2, "register", 12),
         (5, 64, 16, 32, 64, 4, "register", 12),
+        (6, 64, 16, 32, 64, 8, "register", 16),
         (4, 64, 16, 16, 128, 4, "register_fp32", 15),
+        (5, 64, 16, 16, 64, 8, "register_fp32", 12),
+        (6, 64, 16, 16, 64, 8, "register_fp32", 12),
         (4, 64, 16, 32, 128, 4, "register_fp32", 12),
         (4, 64, 16, 32, 64, 4, "register_fp32", 12),
         (5, 64, 16, 32, 64, 4, "register_fp32", 9),
+        (8, 64, 16, 32, 64, 8, "register_fp32", 33),
     ):
         stock, layer = _layer(n, k, bits, gs, seed=bits + bm + rows)
         plan = tile_dense.build_plan(layer, tensor_units=True, chip="applegpu_g17s_c40")

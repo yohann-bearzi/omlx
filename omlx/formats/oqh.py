@@ -214,6 +214,10 @@ def _row_tile(bits: int, dtype: mx.Dtype) -> Tile:
     namespace = f"omlx_oqh_tile_b{bits}_{suffix}"
     source = (
         _ROW_TILE.replace("__RUNS__", affine._RUNS[bits])
+        .replace(
+            "__PAIR_WEIGHT__",
+            "p.s * (float(v & ((1u << __BITS__) - 1u)) - CENTER)",
+        )
         .replace("__FETCH__", affine._FETCH.get(bits, "return Codes(c[run]);"))
         .replace("__BITS__", str(bits))
         .replace("__CENTER__", repr(_CENTER[bits]))
@@ -474,6 +478,7 @@ class OqhFormat(QuantFormat):
     tensors = ("rscale",)
     shared_tensors = ("oqh_signs",)
     contract = 1
+    row_tile_group = _ROW_GROUP
 
     def layout(self, k: int, n: int, bits: int, group_size: int):
         """The tensors of one matrix; ``oqh_signs`` is a layer's own, one

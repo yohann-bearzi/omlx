@@ -29,7 +29,7 @@ import threading
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, wraps
 from typing import Any
 
 import mlx.core as mx
@@ -467,6 +467,7 @@ def check_transform_applied(layer, x: mx.array, *, atol=1e-2) -> None:
 
 _SUBCLASSES_LOCK = threading.Lock()
 _SUBCLASSES: dict[tuple[type, type], type] = {}
+_VERIFY_PATCH_LOCK = threading.Lock()
 _MIXER_INPUTS = (
     "in_proj_qkv",
     "in_proj_z",
@@ -748,6 +749,30 @@ def _install_dense_mlp(mlp, fusable: frozenset[type]) -> tuple[bool, list]:
     return True, readers
 
 
+def _patch_verify_feed_forward() -> bool:
+    """Route _FusedMLP through its fused forward in Qwen3.5 MTP verify."""
+    try:
+        from mlx_vlm.models.qwen3_5.speculative_verifier import (
+            Qwen3_5BatchInvariantForward,
+        )
+    except ImportError:
+        return False
+    with _VERIFY_PATCH_LOCK:
+        original = Qwen3_5BatchInvariantForward._feed_forward
+        if getattr(original, "_omlx_formats_fused_mlp", False):
+            return True
+
+        @wraps(original)
+        def _feed_forward(self, feed_forward, x):
+            if isinstance(feed_forward, _FusedMLP):
+                return feed_forward(x)
+            return original(self, feed_forward, x)
+
+        _feed_forward._omlx_formats_fused_mlp = True
+        Qwen3_5BatchInvariantForward._feed_forward = _feed_forward
+        return True
+
+
 def install_producers(model: nn.Module) -> int:
     """Install generalized producer fusion (RMSNorm, GDN gated norm, dense MLP)
     on ``model`` for every format layer whose ``InputTransform.producer_spec``
@@ -756,6 +781,7 @@ def install_producers(model: nn.Module) -> int:
 
     fusable = _fusable_mlp_types()
     count = 0
+    fused_mlp = False
     for _, module in model.named_modules():
         if getattr(module, "_omlx_tx_producers_installed", False):
             continue
@@ -783,10 +809,12 @@ def install_producers(model: nn.Module) -> int:
                 shared = getattr(mlp, "shared_expert", None)
                 if shared is not None:
                     ok, shared_readers = _install_dense_mlp(shared, fusable)
+                    fused_mlp = fused_mlp or ok
                     installed_here += int(ok)
                     readers += shared_readers
             else:
                 ok, readers = _install_dense_mlp(mlp, fusable)
+                fused_mlp = fused_mlp or ok
                 installed_here += int(ok)
             post_norm = getattr(module, "post_attention_layernorm", None)
             if post_norm is not None and _bind_dual_norm(post_norm, readers):
@@ -799,10 +827,13 @@ def install_producers(model: nn.Module) -> int:
             and not isinstance(module, _FusedMLP)
         ):
             ok, _ = _install_dense_mlp(module, fusable)
+            fused_mlp = fused_mlp or ok
             installed_here += int(ok)
         if installed_here:
             _set(module, "_omlx_tx_producers_installed", True)
             count += installed_here
+    if fused_mlp:
+        _patch_verify_feed_forward()
     return count
 
 

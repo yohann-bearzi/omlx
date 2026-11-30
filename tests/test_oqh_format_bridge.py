@@ -1572,3 +1572,509 @@ def test_verified_format_family_single_node_v41_and_tp_isolation():
     assert "deepseek_v41" not in oq._QUANT_FORMAT_VERIFIED
     assert "deepseek_v41_text" not in oq._QUANT_FORMAT_VERIFIED
     assert "deepseek_v41" not in {fam for fam, _ in format_load.PLUGIN_ALLOWLIST}
+
+
+def _fast_oqh_linear(
+    fmt, k: int, n: int, bits: int, gs: int, block: int, seed: int, signs=None
+):
+    from omlx.oqh import format as oqh_format
+
+    mx.random.seed(seed)
+    packed = mx.random.randint(0, 1 << 30, (n, k * bits // 32), dtype=mx.uint32)
+    if signs is None:
+        signs = (
+            mx.array(oqh_format.make_signs(f"w_{seed}_{k}_{n}", k))
+            .reshape(-1, block)
+            .astype(mx.bfloat16)
+        )
+    else:
+        signs = mx.array(signs)
+    if fmt is oqh.OQH_AFFINE:
+        scales = mx.random.uniform(0.01, 0.04, (n, k // gs)).astype(mx.bfloat16)
+        biases = mx.random.uniform(-0.04, 0.04, (n, k // gs)).astype(mx.bfloat16)
+        tensors = {
+            "weight": packed,
+            "oqh_scales": scales,
+            "oqh_biases": biases,
+            "oqh_signs": signs,
+        }
+    else:
+        rscale = mx.random.uniform(0.01, 0.04, (n,)).astype(mx.bfloat16)
+        tensors = {
+            "weight": packed,
+            "rscale": rscale,
+            "oqh_signs": signs,
+        }
+    reader = copy.copy(fmt)
+    reader.block = block
+    with testing.verified("example"):
+        return FormatLinear(reader, bits, gs, k, tensors)
+
+
+def _fp32_plain_linear_ref(layer, x):
+    bound = transforms.bind(layer)
+    assert bound is not None
+    w_plain = transforms.inverse_weight(layer._decoded(), *bound)
+    return x.astype(mx.float32) @ w_plain.T
+
+
+@pytest.mark.parametrize(
+    "order",
+    [("transforms", "swiglu"), ("swiglu", "transforms")],
+)
+def test_verify_feed_forward_runs_transforms_fused_mlp_and_skips_extra_rotate(
+    monkeypatch, order
+):
+    from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
+    from mlx_vlm.models.qwen3_5.speculative_verifier import (
+        Qwen3_5BatchInvariantForward,
+    )
+
+    from omlx.patches import qwen35_verify_qmm
+
+    # Unwrap to the base class method so both patch orders start clean.
+    base_ff = Qwen3_5BatchInvariantForward._feed_forward
+    while hasattr(base_ff, "__wrapped__"):
+        base_ff = base_ff.__wrapped__
+    monkeypatch.setattr(Qwen3_5BatchInvariantForward, "_feed_forward", base_ff)
+
+    signs_mlp = _group_case(256, 128, 4, 128, seed=41, block=256)[0]["oqh_signs"]
+    mlp = Qwen3_5MLP(256, 128)
+    mlp.gate_proj = _oqh_linear(256, 128, block=256, seed=42, signs=signs_mlp)
+    mlp.up_proj = _oqh_linear(256, 128, block=256, seed=43, signs=signs_mlp)
+    mlp.down_proj = _oqh_linear(128, 256, block=128, seed=44)
+
+    class _Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(256)
+            self.post_attention_layernorm.weight = mx.ones((256,), mx.bfloat16)
+            self.mlp = mlp
+
+    block = _Block()
+    mx.eval(block.parameters())
+
+    for step in order:
+        if step == "transforms":
+            assert transforms.install_producers(block) == 2
+            assert transforms._patch_verify_feed_forward() is True
+        else:
+            qwen35_verify_qmm._patch_verify_swiglu()
+
+    patched_ff = Qwen3_5BatchInvariantForward._feed_forward
+    assert getattr(patched_ff, "_omlx_formats_fused_mlp", False) is True
+    assert getattr(patched_ff, "_omlx_sg8_swiglu", False) is True
+    # Idempotence after both patches are installed in either order.
+    assert transforms._patch_verify_feed_forward() is True
+    qwen35_verify_qmm._patch_verify_swiglu()
+    assert Qwen3_5BatchInvariantForward._feed_forward is patched_ff
+
+    assert isinstance(block.post_attention_layernorm, transforms._DualNorm)
+    assert isinstance(block.mlp, transforms._FusedMLP)
+
+    mx.random.seed(51)
+    x = (mx.random.normal((1, 4, 256)) * 0.5).astype(mx.bfloat16)
+    mx.eval(x)
+
+    normed_ref = mx.fast.rms_norm(
+        x.astype(mx.float32),
+        block.post_attention_layernorm.weight.astype(mx.float32),
+        block.post_attention_layernorm.eps,
+    )
+    g_ref = _fp32_plain_linear_ref(block.mlp.gate_proj, normed_ref)
+    u_ref = _fp32_plain_linear_ref(block.mlp.up_proj, normed_ref)
+    w_down = transforms.inverse_weight(
+        block.mlp.down_proj._decoded(), *transforms.bind(block.mlp.down_proj)
+    )
+    want = (nn.silu(g_ref) * u_ref) @ w_down.T
+    mx.eval(want)
+
+    rotate_calls = []
+    orig_rotate = fast.rotate
+    monkeypatch.setattr(
+        fast, "rotate", lambda *a, **kw: rotate_calls.append(a) or orig_rotate(*a, **kw)
+    )
+
+    qwen35_verify_qmm.set_verify_qmm_armed(True)
+    try:
+        transforms.clear()
+        normed = block.post_attention_layernorm(x)
+        got = Qwen3_5BatchInvariantForward()._feed_forward(block.mlp, normed)
+        mx.eval(got)
+    finally:
+        qwen35_verify_qmm.set_verify_qmm_armed(False)
+        transforms.clear()
+
+    assert rotate_calls == []
+    diff = mx.abs(got.astype(mx.float32) - want)
+    scale = max(float(mx.abs(want).max().item()), 1e-6)
+    assert float(diff.max().item()) / scale < 5e-2
+
+
+def test_patch_verify_feed_forward_is_thread_safe(monkeypatch):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import (
+        Qwen3_5BatchInvariantForward,
+    )
+
+    def bare(self, feed_forward, x):
+        return feed_forward(x)
+
+    monkeypatch.setattr(Qwen3_5BatchInvariantForward, "_feed_forward", bare)
+    barrier = threading.Barrier(4)
+
+    def worker():
+        barrier.wait()
+        return transforms._patch_verify_feed_forward()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [f.result() for f in [pool.submit(worker) for _ in range(4)]]
+    assert results == [True, True, True, True]
+    wrapped = Qwen3_5BatchInvariantForward._feed_forward
+    assert getattr(wrapped, "_omlx_formats_fused_mlp", False) is True
+    assert wrapped.__wrapped__ is bare
+
+
+def test_gdn_verify_fused_keeps_recurrence_with_dual_gated_norm(monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen3_5 import language as q35
+    from mlx_vlm.models.qwen3_5.speculative_verifier import (
+        Qwen3_5BatchInvariantForward,
+    )
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    from omlx.patches import qwen35_gdn_prework, qwen35_gdn_verify_fused
+
+    args = SimpleNamespace(
+        hidden_size=256,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        rms_norm_eps=1e-6,
+    )
+    mx.random.seed(77)
+    gdn = q35.Qwen3_5GatedDeltaNet(args)
+    gdn.set_dtype(mx.bfloat16)
+    gdn.out_proj = _oqh_linear(512, 256, bits=4, gs=128, block=256, seed=78)
+    gdn.eval()
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear_attn = gdn
+
+    wrapper = _Layer()
+    assert transforms.install_producers(wrapper) == 1
+    assert isinstance(gdn.norm, transforms._DualGatedNorm)
+    assert isinstance(gdn.norm, q35.Qwen3_5RMSNormGated)
+    mx.eval(wrapper.parameters())
+
+    monkeypatch.setattr(qwen35_gdn_prework, "_PATCHED", False)
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+
+    seq = 4
+    mx.random.seed(79)
+    blocks = [
+        (mx.random.normal((1, seq, 256)) * 0.25).astype(mx.bfloat16) for _ in range(2)
+    ]
+    init_conv = (mx.random.normal((1, 3, gdn.conv_dim)) * 0.25).astype(mx.bfloat16)
+    init_state = mx.random.normal((1, 4, 128, 128)) * 0.01
+    mx.eval(*blocks, init_conv, init_state)
+
+    # Eligibility split: _DualGatedNorm declines fused norm-gate, keeps recurrence.
+    probe_cache = ArraysCache(size=2)
+    probe_cache[0], probe_cache[1] = init_conv, init_state
+    probe_tx = start_speculative_cache([probe_cache], seq)
+    try:
+        q_probe = mx.zeros((1, seq, 2, 128), mx.bfloat16)
+        assert qwen35_gdn_verify_fused.recurrence_eligible(
+            gdn, q_probe, probe_cache, seq
+        )
+        assert not qwen35_gdn_verify_fused.fused_eligible(
+            gdn, q_probe, probe_cache, seq
+        )
+    finally:
+        probe_tx.abort()
+
+    # Serial 1-token reference across block 0 (keep 2) then block 1 (keep 3).
+    serial_cache = ArraysCache(size=2)
+    serial_cache[0], serial_cache[1] = init_conv, init_state
+    serial_outs = []
+    for block_idx, keep in ((0, 2), (1, 3)):
+        step_outs = []
+        step_cache = copy.deepcopy(serial_cache)
+        for t in range(seq):
+            transforms.clear()
+            y_t = gdn(blocks[block_idx][:, t : t + 1, :], cache=step_cache)
+            mx.eval(y_t, step_cache.state)
+            step_outs.append(y_t)
+            if t + 1 == keep:
+                serial_cache = copy.deepcopy(step_cache)
+        serial_outs.append(mx.concatenate(step_outs, axis=1))
+
+    replays = []
+    orig_kernel = qwen35_gdn_verify_fused._kernel
+    monkeypatch.setattr(
+        qwen35_gdn_verify_fused,
+        "_kernel",
+        lambda main, replay: replays.append((main, replay))
+        or orig_kernel(main, replay),
+    )
+    norm_gate_calls = []
+    orig_norm_gate = qwen35_gdn_verify_fused._norm_gate_kernel
+    monkeypatch.setattr(
+        qwen35_gdn_verify_fused,
+        "_norm_gate_kernel",
+        lambda eps: norm_gate_calls.append(eps) or orig_norm_gate(eps),
+    )
+    rotate_calls = []
+    orig_rotate = fast.rotate
+    monkeypatch.setattr(
+        fast, "rotate", lambda *a, **kw: rotate_calls.append(a) or orig_rotate(*a, **kw)
+    )
+
+    cache = ArraysCache(size=2)
+    cache[0], cache[1] = init_conv, init_state
+    verifier = Qwen3_5BatchInvariantForward()
+
+    # Rollback test (keep 0) restores conv and recurrent state bit-for-bit.
+    transforms.clear()
+    tx_rb = start_speculative_cache([cache], seq)
+    out_rb = verifier._gated_delta(gdn, blocks[0], None, cache)
+    mx.eval(out_rb)
+    tx_rb.commit([0])
+    mx.eval(cache[0], cache[1])
+    assert mx.array_equal(cache[0].view(mx.uint16), init_conv.view(mx.uint16)).item()
+    assert mx.array_equal(cache[1].view(mx.uint32), init_state.view(mx.uint32)).item()
+
+    # Two chained verify blocks: block 1 folds block 0's pending replay in registers.
+    for block_idx, keep in ((0, 2), (1, 3)):
+        transforms.clear()
+        tx = start_speculative_cache([cache], seq)
+        got = verifier._gated_delta(gdn, blocks[block_idx], None, cache)
+        mx.eval(got)
+        tx.commit([keep])
+        mx.eval(cache[0], cache[1])
+        diff = mx.abs(
+            got.astype(mx.float32) - serial_outs[block_idx].astype(mx.float32)
+        )
+        scale = max(
+            float(mx.abs(serial_outs[block_idx].astype(mx.float32)).max().item()), 1e-6
+        )
+        assert float(diff.max().item()) / scale < 5e-2
+
+    assert (True, False) in replays
+    assert (True, True) in replays
+    assert norm_gate_calls == []
+    assert rotate_calls == []
+    assert mx.array_equal(
+        cache[0].view(mx.uint16), serial_cache[0].view(mx.uint16)
+    ).item()
+    assert mx.array_equal(
+        cache[1].view(mx.uint32), serial_cache[1].view(mx.uint32)
+    ).item()
+    transforms.clear()
+
+
+@pytest.mark.parametrize(
+    "fmt,bits,gs",
+    [(oqh.OQH_AFFINE, 4, 128), (oqh.OQH_AFFINE, 5, 128), (oqh.OQH, 3, 0)],
+)
+def test_27b_n48_and_k6144_k17408_dual_norm_and_gated_norm_exactness(
+    monkeypatch, fmt, bits, gs
+):
+    from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP, Qwen3_5RMSNormGated
+    from mlx_vlm.models.qwen3_5.speculative_verifier import (
+        Qwen3_5BatchInvariantForward,
+    )
+
+    from omlx.oqh import format as oqh_format
+
+    def _assert_close(got, want, label):
+        mx.eval(got, want)
+        diff = mx.abs(got.astype(mx.float32) - want.astype(mx.float32))
+        scale = max(float(mx.abs(want.astype(mx.float32)).max().item()), 1e-6)
+        assert (
+            float(diff.max().item()) / scale < 5e-2
+        ), f"{label}: rel_err={float(diff.max().item()) / scale:.4f}"
+
+    signs_5120 = (
+        mx.array(oqh_format.make_signs("27b_5120", 5120))
+        .reshape(-1, 256)
+        .astype(mx.bfloat16)
+    )
+    signs_6144 = (
+        mx.array(oqh_format.make_signs("27b_6144", 6144))
+        .reshape(-1, 256)
+        .astype(mx.bfloat16)
+    )
+    signs_17408 = (
+        mx.array(oqh_format.make_signs("27b_17408", 17408))
+        .reshape(-1, 256)
+        .astype(mx.bfloat16)
+    )
+
+    # Group 1: GDN input_layernorm -> in_proj_{qkv,z,b,a} (incl. N=48) + GDN norm -> out_proj (K=6144)
+    class _GdnMixer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.in_proj_qkv = _fast_oqh_linear(
+                fmt, 5120, 10240, bits, gs, 256, 101, signs_5120
+            )
+            self.in_proj_z = _fast_oqh_linear(
+                fmt, 5120, 6144, bits, gs, 256, 102, signs_5120
+            )
+            self.in_proj_b = _fast_oqh_linear(
+                fmt, 5120, 48, bits, gs, 256, 103, signs_5120
+            )
+            self.in_proj_a = _fast_oqh_linear(
+                fmt, 5120, 48, bits, gs, 256, 104, signs_5120
+            )
+            self.norm = Qwen3_5RMSNormGated(128, eps=1e-6)
+            self.norm.weight = mx.ones((128,), mx.bfloat16)
+            self.out_proj = _fast_oqh_linear(
+                fmt, 6144, 5120, bits, gs, 256, 105, signs_6144
+            )
+
+    class _GdnBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(5120)
+            self.input_layernorm.weight = mx.ones((5120,), mx.bfloat16)
+            self.linear_attn = _GdnMixer()
+
+    gdn_blk = _GdnBlock()
+    assert transforms.install_producers(gdn_blk) == 2
+    assert isinstance(gdn_blk.input_layernorm, transforms._DualNorm)
+    assert isinstance(gdn_blk.linear_attn.norm, transforms._DualGatedNorm)
+
+    rotate_calls = []
+    orig_rotate = fast.rotate
+    monkeypatch.setattr(
+        fast, "rotate", lambda *a, **kw: rotate_calls.append(a) or orig_rotate(*a, **kw)
+    )
+
+    mx.random.seed(201)
+    for rows in (1, 4):
+        x = (mx.random.normal((1, rows, 5120)) * 0.25).astype(mx.bfloat16)
+        h = (mx.random.normal((1, rows, 48, 128)) * 0.25).astype(mx.bfloat16)
+        z = (mx.random.normal((1, rows, 48, 128)) * 0.25).astype(mx.bfloat16)
+        mx.eval(x, h, z)
+
+        transforms.clear()
+        normed = gdn_blk.input_layernorm(x)
+        normed_fp32 = mx.fast.rms_norm(
+            x.astype(mx.float32),
+            gdn_blk.input_layernorm.weight.astype(mx.float32),
+            gdn_blk.input_layernorm.eps,
+        )
+        for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"):
+            proj = getattr(gdn_blk.linear_attn, name)
+            _assert_close(
+                proj(normed),
+                _fp32_plain_linear_ref(proj, normed_fp32),
+                f"{name}_m{rows}",
+            )
+        gn_out = gdn_blk.linear_attn.norm(h, z).reshape(1, rows, 6144)
+        gn_ref = (
+            mx.fast.rms_norm(
+                h.astype(mx.float32),
+                gdn_blk.linear_attn.norm.weight.astype(mx.float32),
+                gdn_blk.linear_attn.norm.eps,
+            )
+            * nn.silu(z.astype(mx.float32))
+        ).reshape(1, rows, 6144)
+        _assert_close(
+            gdn_blk.linear_attn.out_proj(gn_out),
+            _fp32_plain_linear_ref(gdn_blk.linear_attn.out_proj, gn_ref),
+            f"out_proj_m{rows}",
+        )
+    assert rotate_calls == []
+    del gdn_blk
+
+    # Group 2: Attn input_layernorm -> q/k/v_proj (K=5120) + o_proj (K=6144, standalone rotate)
+    class _AttnMixer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = _fast_oqh_linear(
+                fmt, 5120, 12288, bits, gs, 256, 106, signs_5120
+            )
+            self.k_proj = _fast_oqh_linear(
+                fmt, 5120, 1024, bits, gs, 256, 107, signs_5120
+            )
+            self.v_proj = _fast_oqh_linear(
+                fmt, 5120, 1024, bits, gs, 256, 108, signs_5120
+            )
+            self.o_proj = _fast_oqh_linear(
+                fmt, 6144, 5120, bits, gs, 256, 109, signs_6144
+            )
+
+    class _AttnBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(5120)
+            self.input_layernorm.weight = mx.ones((5120,), mx.bfloat16)
+            self.self_attn = _AttnMixer()
+
+    attn_blk = _AttnBlock()
+    assert transforms.install_producers(attn_blk) == 1
+    assert isinstance(attn_blk.input_layernorm, transforms._DualNorm)
+
+    x_attn = (mx.random.normal((1, 2, 5120)) * 0.25).astype(mx.bfloat16)
+    x_o = (mx.random.normal((1, 2, 6144)) * 0.25).astype(mx.bfloat16)
+    mx.eval(x_attn, x_o)
+    transforms.clear()
+    normed_a = attn_blk.input_layernorm(x_attn)
+    normed_a_fp32 = mx.fast.rms_norm(
+        x_attn.astype(mx.float32),
+        attn_blk.input_layernorm.weight.astype(mx.float32),
+        attn_blk.input_layernorm.eps,
+    )
+    for name in ("q_proj", "k_proj", "v_proj"):
+        proj = getattr(attn_blk.self_attn, name)
+        _assert_close(proj(normed_a), _fp32_plain_linear_ref(proj, normed_a_fp32), name)
+    assert rotate_calls == []
+    _assert_close(
+        attn_blk.self_attn.o_proj(x_o),
+        _fp32_plain_linear_ref(attn_blk.self_attn.o_proj, x_o),
+        "o_proj",
+    )
+    assert len(rotate_calls) == 1
+    rotate_calls.clear()
+    del attn_blk
+
+    # Group 3: MLP post_attention_layernorm -> gate/up (17408x5120) + down (5120x17408, b=256)
+    mlp = Qwen3_5MLP(5120, 17408)
+    mlp.gate_proj = _fast_oqh_linear(fmt, 5120, 17408, bits, gs, 256, 110, signs_5120)
+    mlp.up_proj = _fast_oqh_linear(fmt, 5120, 17408, bits, gs, 256, 111, signs_5120)
+    mlp.down_proj = _fast_oqh_linear(fmt, 17408, 5120, bits, gs, 256, 112, signs_17408)
+
+    class _MlpBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(5120)
+            self.post_attention_layernorm.weight = mx.ones((5120,), mx.bfloat16)
+            self.mlp = mlp
+
+    mlp_blk = _MlpBlock()
+    assert transforms.install_producers(mlp_blk) == 2
+    assert isinstance(mlp_blk.post_attention_layernorm, transforms._DualNorm)
+    assert isinstance(mlp_blk.mlp, transforms._FusedMLP)
+
+    x_mlp = (mx.random.normal((1, 2, 5120)) * 0.25).astype(mx.bfloat16)
+    mx.eval(x_mlp)
+    transforms.clear()
+    normed_m = mlp_blk.post_attention_layernorm(x_mlp)
+    got_mlp = Qwen3_5BatchInvariantForward()._feed_forward(mlp_blk.mlp, normed_m)
+    normed_m_fp32 = mx.fast.rms_norm(
+        x_mlp.astype(mx.float32),
+        mlp_blk.post_attention_layernorm.weight.astype(mx.float32),
+        mlp_blk.post_attention_layernorm.eps,
+    )
+    g_fp32 = _fp32_plain_linear_ref(mlp_blk.mlp.gate_proj, normed_m_fp32)
+    u_fp32 = _fp32_plain_linear_ref(mlp_blk.mlp.up_proj, normed_m_fp32)
+    want_mlp = _fp32_plain_linear_ref(mlp_blk.mlp.down_proj, nn.silu(g_fp32) * u_fp32)
+    _assert_close(got_mlp, want_mlp, "mlp_27b")
+    assert rotate_calls == []
+    transforms.clear()

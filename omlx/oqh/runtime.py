@@ -55,7 +55,7 @@ class _DualNorm:
     """RMSNorm that also writes the rotated input of its oQh readers."""
 
     def __call__(self, x):
-        rot, plain = fast.rmsnorm_had(x, self["weight"], self._oqh_signs, self.eps)
+        rot, plain = fast.rmsnorm_had(x, self.get("weight"), self._oqh_signs, self.eps)
         remember(plain, rot, self._oqh_key)
         return plain
 
@@ -73,7 +73,7 @@ class _DualGatedNorm:
         ):
             return super().__call__(x, gate)
         rot, plain = fast.gnorm_had(
-            x, gate, self["weight"], out_proj.signs, self.eps, out_proj.block
+            x, gate, self.get("weight"), out_proj.signs, self.eps, out_proj.block
         )
         hand_off(self._oqh_handoff, rot)
         return plain
@@ -264,17 +264,18 @@ def _bind_readers(norm, readers) -> None:
             _set(m, "_oqh_key", key)
     first = groups[0][0] if len(groups) == 1 else None
     width = None if first is None else first.input_dims
+    weight = norm.get("weight") if isinstance(norm, nn.RMSNorm) else None
     if (
         first is None
-        or not isinstance(norm, nn.RMSNorm)
+        or not isinstance(weight, mx.array)
         # Hy4-flash's experts read a latent projection of the norm output.
-        or norm["weight"].shape[-1] != width
+        or weight.shape[-1] != width
         or width % 256
         or width > 8192
         or first.block != 256
     ):
         return
-    _set(norm, "_oqh_signs", first.signs.astype(norm["weight"].dtype))
+    _set(norm, "_oqh_signs", first.signs.astype(weight.dtype))
     _set(norm, "_oqh_key", first._oqh_key)
     _rebase(norm, _DualNorm)
 

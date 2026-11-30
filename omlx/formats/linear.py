@@ -86,8 +86,9 @@ _DECODE_AT_ONCE_BYTES = 1 << 31
 _DECODE_BYTES = 1 << 28
 
 # One threadgroup per pair (a row of x and the matrix it meets) and tile of 8
-# of the pair's outputs: 4 for each of the threadgroup's two simdgroups.
-# __MATRIX__ is the pair's matrix in the stack, __X_ROW__ its row of x.
+# of the pair's outputs: 4 for each of the threadgroup's two simdgroups. On M3
+# Ultra, unstacked K>=4096 and N>=16 run one simdgroup per threadgroup on the X
+# grid. __MATRIX__ is the pair's matrix in the stack, __X_ROW__ its row of x.
 _STACKED = r"""
     static_assert(
         PAIRS_PER_ROW >= 1,
@@ -388,7 +389,7 @@ def _dot_output_x(stacked: bool, n: int, k: int, architecture: str | None) -> bo
 
 
 def _dot_grid(tiles: int, pairs: int, output_x: bool):
-    if tiles > 1 and output_x:
+    if output_x:
         return (64 * tiles, pairs, 1), (32, 1, 1)
     return (32, 2 * pairs, tiles), (32, 2, 1)
 
@@ -956,13 +957,17 @@ def _plan_dense_warm(
                     template=[("T", dtype), ("K_SIZE", k), ("N_SIZE", n)],
                 )
 
-                def row_recipe(in_shapes=in_shapes):
-                    # One tile of outputs: the rows kernel's first 8, one threadgroup.
+                grid, threadgroup = _dot_grid(
+                    1, 1, _dot_output_x(False, n, k, _metal_architecture())
+                )
+
+                def row_recipe(in_shapes=in_shapes, grid=grid, threadgroup=threadgroup):
+                    # One tile of outputs: the rows kernel's first 8.
                     return kernels.StandIn(
                         input_shapes=in_shapes,
                         output_shapes=((8,),),
-                        grid=(32, 2, 1),
-                        threadgroup=(32, 2, 1),
+                        grid=grid,
+                        threadgroup=threadgroup,
                     )
 
                 instances.setdefault(inst, row_recipe)

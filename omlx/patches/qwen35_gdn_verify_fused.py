@@ -342,11 +342,16 @@ def replay_eligible(layer, q, cache, length) -> bool:
     )
 
 
+def recurrence_eligible(layer, q, cache, length) -> bool:
+    """One replayable block whose recurrence kernel can run fused."""
+    return replay_eligible(layer, q, cache, length)
+
+
 def fused_eligible(layer, q, cache, length) -> bool:
     """A replayable block whose stock norm the fused kernel also computes."""
     return (
-        replay_eligible(layer, q, cache, length)
-        and isinstance(layer.norm, _NORM_CLASS)
+        recurrence_eligible(layer, q, cache, length)
+        and type(layer.norm) is _NORM_CLASS
         and layer.norm.weight.dtype == q.dtype
         and _sigmoid_exp() is not None
     )
@@ -374,12 +379,14 @@ def replay_state(layer, base, rows, keep):
     return state
 
 
-def verify_block(layer, cache, q, k, v, a, b, z):
+def verify_block(layer, cache, q, k, v, a, b, z, *, run_norm_gate: bool = True):
     """Gated RMSNorm output of one verify block; records the block for commit.
 
-    Returns ``(B, T, Hv * Dv)`` with its per-64 sums registered for the out
-    projection. ``cache[1]`` becomes the lazy state after
-    the whole block, and the speculative record keeps the block rows.
+    Returns ``(B, T, Hv * Dv)``. With ``run_norm_gate=True``, runs the fused
+    norm-gate kernel and registers its per-64 sums for the out projection; with
+    ``run_norm_gate=False``, calls ``layer.norm(outs[0], z)`` so producer-fused
+    norms keep their handoff. ``cache[1]`` becomes the lazy state after the
+    whole block, and the speculative record keeps the block rows.
     """
     batch, length = q.shape[:2]
     geo = _geometry(layer, batch)
@@ -417,17 +424,20 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         output_shapes=output_shapes,
         output_dtypes=output_dtypes,
     )
-    rows_total = batch * length * geo["Hv"]
     width = geo["Hv"] * geo["Dv"]
-    out, sums = _norm_gate_kernel(layer.norm.eps)(
-        inputs=[outs[0], z, layer.norm.weight],
-        template=[("InT", q.dtype)],
-        grid=(32, rows_total, 1),
-        threadgroup=(32, 8, 1),
-        output_shapes=[(batch, length, width), (batch * length, width // 64)],
-        output_dtypes=[q.dtype, mx.float32],
-    )
-    qwen35_verify_qmm.register_group_sums(out, sums)
+    if run_norm_gate:
+        rows_total = batch * length * geo["Hv"]
+        out, sums = _norm_gate_kernel(layer.norm.eps)(
+            inputs=[outs[0], z, layer.norm.weight],
+            template=[("InT", q.dtype)],
+            grid=(32, rows_total, 1),
+            threadgroup=(32, 8, 1),
+            output_shapes=[(batch, length, width), (batch * length, width // 64)],
+            output_dtypes=[q.dtype, mx.float32],
+        )
+        qwen35_verify_qmm.register_group_sums(out, sums)
+    else:
+        out = layer.norm(outs[0], z).reshape(batch, length, width)
     start = outs[1] if replay else state
     rows = (k, v, a, b)
     record_block(cache, 1, layer, start, rows, length)

@@ -1647,6 +1647,60 @@ def test_m3_ultra_single_row_dot_covers_outputs_with_one_simdgroup(toy, monkeypa
     assert shallow_launches == [((32, 2, 5), (32, 2, 1))]
 
 
+def test_m3_ultra_x_grid_runs_each_row(toy, monkeypatch):
+    monkeypatch.setattr(linear, "_metal_architecture", lambda: "applegpu_g15d")
+    toy(_toy("single_simd_multi"))
+
+    layer, _, _ = _toy_linear(40, 4096)
+    plan = linear._plan(layer)
+    x = _ints((3, 4096))
+    launches = []
+
+    def record(**kwargs):
+        launches.append((kwargs["grid"], kwargs["threadgroup"]))
+        return plan.kernel(**kwargs)
+
+    got = linear._rows(record, 4096, 40, x, plan.operands, 3, (3, 40))
+    want = mx.stack(
+        [
+            linear._rows(plan.kernel, 4096, 40, x[i], plan.operands, 1, (40,))
+            for i in range(3)
+        ]
+    )
+    mx.eval(got, want)
+    assert mx.array_equal(got.view(mx.uint32), want.view(mx.uint32)).item()
+    assert launches == [((320, 3, 1), (32, 1, 1))]
+
+
+def test_dot_grid_and_warm_stand_in_match_x_grid_threadgroup(toy, monkeypatch):
+    assert linear._dot_grid(1, 1, True) == ((64, 1, 1), (32, 1, 1))
+    assert linear._dot_grid(1, 1, False) == ((32, 2, 1), (32, 2, 1))
+
+    monkeypatch.setattr(linear, "_metal_architecture", lambda: "applegpu_g15d")
+    toy(_toy("single_simd_warm"))
+    deep, _, _ = _toy_linear(40, 4096)
+    instances, proofs = {}, {}
+    linear._plan_dense_warm(
+        deep,
+        deep.fmt,
+        deep.bits,
+        deep.group_size,
+        4096,
+        (mx.float32,),
+        instances,
+        proofs,
+    )
+    plan_kernel = linear._plan(deep).kernel
+    row_stand_ins = [
+        recipe()
+        for inst, recipe in instances.items()
+        if getattr(inst.kernel, "native", inst.kernel) is plan_kernel
+    ]
+    assert len(row_stand_ins) == 1
+    assert row_stand_ins[0].grid == (64, 1, 1)
+    assert row_stand_ins[0].threadgroup == (32, 1, 1)
+
+
 def test_a_launch_its_tiles_do_not_cover_is_refused_in_words(toy):
     """A layer plans no such launch; the kernel does not rely on it."""
     toy(_toy("linear"))

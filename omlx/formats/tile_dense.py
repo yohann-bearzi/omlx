@@ -4058,12 +4058,13 @@ def _resolve_cell(
         if layer.mode == "oqh_affine"
         else face
     )
+    table_group = layer.group_size or getattr(layer.fmt, "row_tile_group", 128)
     pol = tuning.lookup(
         "dense_tile",
         table_face,
         dtype=dtype,
         bits=layer.bits,
-        group=layer.group_size,
+        group=table_group,
         n=n,
         k=k,
         rows=sample,
@@ -4091,7 +4092,7 @@ def _resolve_cell(
             table_face,
             dtype=dtype,
             bits=layer.bits,
-            group=layer.group_size,
+            group=table_group,
             n=n,
             k=k,
             rows=sample,
@@ -4111,7 +4112,7 @@ def _resolve_cell(
                     table_face,
                     dtype=dtype,
                     bits=layer.bits,
-                    group=layer.group_size,
+                    group=table_group,
                     n=n,
                     k=k,
                     rows=sample,

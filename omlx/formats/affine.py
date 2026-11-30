@@ -748,7 +748,7 @@ _PAIR = r"""
       if (sh + __BITS__ > 32) {
         v |= q.words[w + 1] << (32 - sh);
       }
-      return p.s * float(v & ((1u << __BITS__) - 1u)) + p.b;
+      return __PAIR_WEIGHT__;
     }"""
 _RUNS = {
     2: r"""    using Codes = ushort;
@@ -819,6 +819,7 @@ def _tile_source(bits: int, group_size: int) -> str:
     namespace = f"omlx_affine_tile_b{bits}g{group_size}"
     tile = (
         _TILE.replace("__RUNS__", _RUNS[bits])
+        .replace("__PAIR_WEIGHT__", "p.s * float(v & ((1u << __BITS__) - 1u)) + p.b")
         .replace("__BITS__", str(bits))
         .replace("__GS__", str(group_size))
         .replace("__FETCH__", _FETCH.get(bits, "return Codes(c[run]);"))
