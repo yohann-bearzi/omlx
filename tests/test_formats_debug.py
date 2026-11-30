@@ -671,10 +671,24 @@ def test_dump_metal_byte_identical_to_live_emitters(monkeypatch):
         assert len(captured) == 1, f"expected 1 metal_kernel call, got {len(captured)}"
         return captured[0]
 
-    # 1. dot
+    # 1. dot (Z-grid for shallow K, X-grid for deep K on M3 Ultra)
     linear._kernel.cache_clear()
-    cap_dot = _capture(lambda: linear._kernel(dot_face, False))
+    cap_dot = _capture(lambda: linear._kernel(dot_face, False, False))
     res_dot = debug.dump_metal(dense, rows=1, route="dot", chip="applegpu_g15d_c80")
+    assert res_dot.launch.grid == (32, 2, 32)
+    assert res_dot.launch.threadgroup == (32, 2, 1)
+
+    deep_dense = debug.make_layer("affine", bits=4, group_size=64, k=4096, n=256)
+    dot_face_deep = formats._checked_face(
+        deep_dense.fmt, deep_dense, 4096, 256, Dot, "dot"
+    )
+    assert dot_face_deep is not None
+    cap_dot_x = _capture(lambda: linear._kernel(dot_face_deep, False, True))
+    res_dot_x = debug.dump_metal(
+        deep_dense, rows=1, route="dot", chip="applegpu_g15d_c80"
+    )
+    assert res_dot_x.launch.grid == (2048, 1, 1)
+    assert res_dot_x.launch.threadgroup == (32, 1, 1)
 
     # 2. dot_shared
     linear._shared_kernel.cache_clear()
@@ -749,6 +763,7 @@ def test_dump_metal_byte_identical_to_live_emitters(monkeypatch):
 
     pairs = [
         ("dot", res_dot, cap_dot),
+        ("dot_x", res_dot_x, cap_dot_x),
         ("dot_shared", res_sh, cap_sh),
         ("steel", res_steel, cap_steel),
         ("nax", res_nax, cap_nax),

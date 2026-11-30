@@ -81,7 +81,7 @@ def _dot(array: mx.array) -> str:
     return buf.getvalue()
 
 
-_DENSE_DIGEST = "109 472c0893c50ed478811d17eec239a3b30ce7590e8b4e3989c59f62e1c8fce388"
+_DENSE_DIGEST = "109 90f962e73268a98216d5c17dd298017b7570befd68cbad8452880f8f414929e1"
 
 
 def test_dense_skeleton_source_digest_is_pinned():
@@ -2025,6 +2025,57 @@ def test_register_tile_matches_packed_linear_error_on_aligned_verify_rows():
         tile_dense._kernel(plan.face, policy), policy, x, plan.operands
     )
     _assert_c2(out, packed(x), x, stock)
+
+
+@needs_nax
+def test_register_tile_reuses_weight_fragments_across_partial_verify_rows():
+    k, n = 5120, 1024
+    stock, layer = _layer(n, k, 5, 64)
+    plan = tile_dense.build_plan(layer, tensor_units=True, chip="applegpu_g17s_c40")
+    for bm, rows, wm in ((32, 24, 4), (48, 33, 2)):
+        policy = tuning.DenseTilePolicy("nax", bm, 32, 64, wm, 1, sched="register")
+        assert policy.is_legal(plan.face, k, n, rows, "applegpu_g17s_c40")
+        x = _x((rows, k))
+        out = tile_dense._launch(
+            tile_dense._kernel(plan.face, policy), policy, x, plan.operands
+        )
+        if bm == 32:
+            single = replace(policy, bm=16)
+            expected = tile_dense._launch(
+                tile_dense._kernel(plan.face, single), single, x, plan.operands
+            )
+            assert _same_bits(out, expected)
+        _assert_c2(out, stock(x), x, stock)
+
+
+@needs_nax
+def test_register_tile_compact_reduction_and_small_m_geometries_match_c2():
+    k, n = 2048, 2048
+    for bits, gs, bm, bn, bk, wm, sched, rows in (
+        (4, 64, 48, 32, 64, 4, "register", 33),
+        (5, 64, 48, 32, 64, 4, "register", 33),
+        (5, 64, 48, 32, 64, 8, "register", 48),
+        (6, 64, 32, 32, 64, 8, "register", 24),
+        (4, 64, 16, 16, 128, 8, "register", 16),
+        (4, 64, 16, 32, 128, 2, "register", 12),
+        (5, 64, 16, 32, 64, 4, "register", 12),
+        (4, 64, 16, 16, 128, 4, "register_fp32", 15),
+        (4, 64, 16, 32, 128, 4, "register_fp32", 12),
+        (4, 64, 16, 32, 64, 4, "register_fp32", 12),
+        (5, 64, 16, 32, 64, 4, "register_fp32", 9),
+    ):
+        stock, layer = _layer(n, k, bits, gs, seed=bits + bm + rows)
+        plan = tile_dense.build_plan(layer, tensor_units=True, chip="applegpu_g17s_c40")
+        policy = tuning.DenseTilePolicy("nax", bm, bn, bk, wm, 1, sched=sched)
+        assert policy.is_legal(plan.face, k, n, rows, "applegpu_g17s_c40")
+        kernel = tile_dense._kernel(plan.face, policy)
+        base_x = _x((rows, k), seed=bits + bn + wm)
+        out = tile_dense._launch(kernel, policy, base_x, plan.operands)
+        _assert_c2(out, stock(base_x), base_x, stock)
+        x_off = mx.concatenate([mx.zeros((3,), dtype=mx.bfloat16), base_x.reshape(-1)])[
+            3:
+        ].reshape(rows, k)
+        assert _same_bits(tile_dense._launch(kernel, policy, x_off, plan.operands), out)
 
 
 @needs_nax

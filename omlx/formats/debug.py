@@ -1343,7 +1343,11 @@ def _explain_dense_row(
                 schedule_bucket=(1, 1),
                 selected_route="dot",
                 selected_backend="dot",
-                kernel_name=f"omlx_format_linear_{dot_face.key}",
+                kernel_name=linear._dot_kernel_name(
+                    dot_face,
+                    False,
+                    linear._dot_output_x(False, n, k, architecture),
+                ),
                 policy_repr=None,
                 effective_policy_repr=None,
                 split_k=None,
@@ -1426,7 +1430,11 @@ def _explain_dense_row(
                     kernel_name=(
                         f"omlx_format_linear_rows_{dot_face.key}"
                         if use_shared
-                        else f"omlx_format_linear_{dot_face.key}"
+                        else linear._dot_kernel_name(
+                            dot_face,
+                            False,
+                            linear._dot_output_x(False, n, k, architecture),
+                        )
                     ),
                     policy_repr=repr(route.policy) if route.policy else None,
                     effective_policy_repr=None,
@@ -1595,7 +1603,11 @@ def _explain_dense_row(
             kernel_name=(
                 f"omlx_format_linear_rows_{dot_face.key}"
                 if use_shared
-                else f"omlx_format_linear_{dot_face.key}"
+                else linear._dot_kernel_name(
+                    dot_face,
+                    False,
+                    linear._dot_output_x(False, n, k, architecture),
+                )
             ),
             policy_repr=None,
             effective_policy_repr=None,
@@ -2613,14 +2625,13 @@ def dump_metal(
         backend = "dot"
         matrices = _make_matrices(face, target_selects=target_selects)
         input_names = tuple(["x", *matrices.add("m", face)])
-        kernel_name = f"omlx_format_linear_{face.key}"
+        output_x = linear._dot_output_x(False, n, k, arch)
+        kernel_name = linear._dot_kernel_name(face, False, output_x)
         skeleton_header = kernels.STORE_ROWS
-        skeleton_body = linear._SOURCE.replace("__MATRIX__", "0").replace(
-            "__X_ROW__", "pair"
-        )
+        source = linear._SOURCE_X if output_x else linear._SOURCE
+        skeleton_body = source.replace("__MATRIX__", "0").replace("__X_ROW__", "pair")
         template: list[tuple[str, Any]] = [("T", dt), ("K_SIZE", k), ("N_SIZE", n)]
-        grid = (32, 2 * rows, n // 8)
-        threadgroup = (32, 2, 1)
+        grid, threadgroup = linear._dot_grid(n // 8, rows, output_x)
         input_specs = [
             ("x", mtype_x, x_shape, _addr_space(x_shape)),
             *_operand_specs(layer, "m", face),
@@ -3829,20 +3840,18 @@ def _register_raw_names_for_layer(
     is_switch = isinstance(layer, FormatSwitchLinear)
     dot_face = formats.dot(layer, k, n) if k >= 8 else None
     if dot_face is not None:
-        if is_switch:
-            if n % 8 == 0:
-                raw_name_map[id(linear._kernel(dot_face, True))] = (
-                    f"omlx_format_switch_linear_{dot_face.key}"
-                )
-        else:
-            if n % 8 == 0:
-                raw_name_map[id(linear._kernel(dot_face, False))] = (
-                    f"omlx_format_linear_{dot_face.key}"
-                )
-            if dot_face.vpt >= 1:
-                raw_name_map[id(linear._shared_kernel(dot_face))] = (
-                    f"omlx_format_linear_rows_{dot_face.key}"
-                )
+        if n % 8 == 0:
+            output_x = linear._dot_output_x(
+                is_switch, n, k, linear._metal_architecture()
+            )
+            kernel = linear._kernel(dot_face, is_switch, output_x)
+            raw_name_map[id(kernel)] = linear._dot_kernel_name(
+                dot_face, is_switch, output_x
+            )
+        if not is_switch and dot_face.vpt >= 1:
+            raw_name_map[id(linear._shared_kernel(dot_face))] = (
+                f"omlx_format_linear_rows_{dot_face.key}"
+            )
     if not is_switch:
         tile_face = formats.tile(layer, k, n)
         if tile_face is not None:
@@ -3916,7 +3925,7 @@ def warm_report(
     warm_dispatch: bool = False,
     per_rows: Sequence[int] = (1,),
     prefill_lengths: Sequence[int] = (2047, 2048),
-    decode_batch_sizes: Sequence[int] = (1, 2, 4),
+    decode_batch_sizes: Sequence[int] = linear.DECODE_BATCH_SIZES,
     mtp_enabled: bool = False,
     verify_rows: Sequence[int] = (2, 3, 4),
     isolated_proofs: bool = False,

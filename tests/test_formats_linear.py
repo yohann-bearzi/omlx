@@ -1615,6 +1615,38 @@ def test_a_matrix_of_8_activations_is_the_narrowest_launch(toy):
     assert proof.ran == {mx.float32} and not proof.failed
 
 
+def test_m3_ultra_single_row_dot_covers_outputs_with_one_simdgroup(toy, monkeypatch):
+    monkeypatch.setattr(linear, "_metal_architecture", lambda: "applegpu_g15d")
+    toy(_toy("single_simd"))
+
+    deep, x_deep, want_deep = _toy_linear(40, 4096)
+    plan_deep = linear._plan(deep)
+    deep_launches = []
+
+    def record_deep(**kwargs):
+        deep_launches.append((kwargs["grid"], kwargs["threadgroup"]))
+        return plan_deep.kernel(**kwargs)
+
+    y_deep = linear._rows(record_deep, 4096, 40, x_deep, plan_deep.operands, 1, (40,))
+    assert _equal(y_deep, want_deep)
+    assert deep_launches == [((320, 1, 1), (32, 1, 1))]
+
+    shallow, x_shallow, want_shallow = _toy_linear(40, 2560)
+    plan_shallow = linear._plan(shallow)
+    assert plan_shallow.kernel is not plan_deep.kernel
+    shallow_launches = []
+
+    def record_shallow(**kwargs):
+        shallow_launches.append((kwargs["grid"], kwargs["threadgroup"]))
+        return plan_shallow.kernel(**kwargs)
+
+    y_shallow = linear._rows(
+        record_shallow, 2560, 40, x_shallow, plan_shallow.operands, 1, (40,)
+    )
+    assert _equal(y_shallow, want_shallow)
+    assert shallow_launches == [((32, 2, 5), (32, 2, 1))]
+
+
 def test_a_launch_its_tiles_do_not_cover_is_refused_in_words(toy):
     """A layer plans no such launch; the kernel does not rely on it."""
     toy(_toy("linear"))
@@ -2107,15 +2139,23 @@ def _launched(monkeypatch, tiles=None):
         launched.append((x, list(operands), rhs))
 
         def gridded(grid, **named):
-            assert grid[:2] == (32, 2 * pairs) and 0 < grid[2] <= n // 8
+            if named["threadgroup"] == (32, 1, 1):
+                assert rhs is None
+                assert grid[1:] == (pairs, 1) and grid[0] % 64 == 0
+                tile_count = grid[0] // 64
+            else:
+                assert named["threadgroup"] == (32, 2, 1)
+                assert grid[:2] == (32, 2 * pairs)
+                tile_count = grid[2]
+            assert 0 < tile_count <= n // 8
             # The output holds this grid's last tile of every pair and no
             # more than a row of N for each. Pairs stride by N, so from the
             # second pair on they reach N: a stand-in may declare only its
             # first tile of 8 only when it is one pair.
-            written = (pairs - 1) * n + grid[2] * 8 if pairs else 0
+            written = (pairs - 1) * n + tile_count * 8 if pairs else 0
             assert written <= math.prod(shape) <= pairs * n
             if tiles is not None:
-                tiles.append(grid[2])
+                tiles.append(tile_count)
             return kernel(grid=grid, **named)
 
         return rows(gridded, k, n, x, operands, pairs, shape, *launch)

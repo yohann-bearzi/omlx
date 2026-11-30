@@ -16162,8 +16162,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T07:04:12.657486+00:00",
       "params": {
@@ -16181,8 +16181,8 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T07:07:55.515512+00:00",
       "params": {
@@ -16200,8 +16200,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T07:26:19.810958+00:00",
       "params": {
@@ -16226,8 +16226,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-3"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T07:05:55.413743+00:00",
       "params": {
@@ -16245,8 +16245,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T07:06:51.986760+00:00",
       "params": {
@@ -16288,8 +16288,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T07:50:33.527810+00:00",
       "params": {
@@ -16333,8 +16333,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-3"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T07:59:14.944779+00:00",
       "params": {
@@ -16352,8 +16352,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-3"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T08:04:12.579441+00:00",
       "params": {
@@ -16371,8 +16371,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T08:01:47.183076+00:00",
       "params": {
@@ -16409,8 +16409,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T08:06:34.368871+00:00",
       "params": {
@@ -16466,8 +16466,8 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T14:42:20.554499+00:00",
       "params": {
@@ -16511,8 +16511,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T14:45:19.842644+00:00",
       "params": {
@@ -16530,8 +16530,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T14:46:59.518960+00:00",
       "params": {
@@ -16556,8 +16556,8 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T14:43:50.344340+00:00",
       "params": {
@@ -16575,8 +16575,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T14:44:14.852363+00:00",
       "params": {
@@ -16670,8 +16670,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-2"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T21:51:58.773492+00:00",
       "params": {
@@ -16689,8 +16689,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T01:26:39.374028+00:00",
       "params": {
@@ -16819,8 +16819,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-2"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:59:40.789459+00:00",
       "params": {
@@ -16838,8 +16838,8 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T18:51:40.116942+00:00",
       "params": {
@@ -16965,8 +16965,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:46:44.250592+00:00",
       "params": {
@@ -17087,8 +17087,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T22:58:53.138956+00:00",
       "params": {
@@ -17138,7 +17138,7 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "65c955179a9f",
+      "face_sha256": "cc5a3fcdc8cb",
       "skeleton_sha256": "475960940d28",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:53:53.477586+00:00",
@@ -17185,8 +17185,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:56:21.149023+00:00",
       "params": {
@@ -17262,8 +17262,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T04:26:58.617598+00:00",
       "params": {
@@ -17313,7 +17313,7 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "388a9c334c04",
+      "face_sha256": "e7f1c2d644ff",
       "skeleton_sha256": "475960940d28",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:33:15.174226+00:00",
@@ -17379,8 +17379,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T21:18:32.548392+00:00",
       "params": {
@@ -17405,8 +17405,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-2"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:57:42.602729+00:00",
       "params": {
@@ -17424,8 +17424,8 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T21:07:42.113026+00:00",
       "params": {
@@ -17475,8 +17475,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T18:03:33.149923+00:00",
       "params": {
@@ -17520,8 +17520,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-2"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T21:20:49.765000+00:00",
       "params": {
@@ -17564,8 +17564,8 @@
         "dtype": "bf16",
         "rows_bucket": "8-8"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T00:45:08.026443+00:00",
       "params": {
@@ -17684,8 +17684,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T19:22:12.873210+00:00",
       "params": {
@@ -17953,8 +17953,8 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T18:58:38.413017+00:00",
       "params": {
@@ -18127,8 +18127,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T22:33:55.612594+00:00",
       "params": {
@@ -18204,8 +18204,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T00:01:18.324296+00:00",
       "params": {
@@ -18230,8 +18230,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:40:47.876474+00:00",
       "params": {
@@ -18346,8 +18346,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:32:40.872727+00:00",
       "params": {
@@ -18371,8 +18371,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:30:27.680288+00:00",
       "params": {
@@ -18484,8 +18484,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T21:54:38.303971+00:00",
       "params": {
@@ -18510,8 +18510,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:52:36.822016+00:00",
       "params": {
@@ -18562,8 +18562,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-2"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T19:10:44.516074+00:00",
       "params": {
@@ -18607,8 +18607,8 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T22:30:22.987574+00:00",
       "params": {
@@ -18729,8 +18729,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:57:13.804479+00:00",
       "params": {
@@ -18781,8 +18781,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T19:06:11.295692+00:00",
       "params": {
@@ -18807,8 +18807,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T21:56:45.876592+00:00",
       "params": {
@@ -18852,8 +18852,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T00:42:36.971573+00:00",
       "params": {
@@ -18897,8 +18897,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:00:39.483886+00:00",
       "params": {
@@ -18922,8 +18922,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-2"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:56:19.049427+00:00",
       "params": {
@@ -18967,7 +18967,7 @@
         "dtype": "bf16",
         "rows_bucket": "4-4"
       },
-      "face_sha256": "429fc530bad7",
+      "face_sha256": "3b113f734b3b",
       "skeleton_sha256": "1ca39966d800",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T00:52:14.062769+00:00",
@@ -19012,8 +19012,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-2"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T00:51:08.370705+00:00",
       "params": {
@@ -19031,8 +19031,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T19:52:55.054837+00:00",
       "params": {
@@ -19083,8 +19083,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T22:06:10.524035+00:00",
       "params": {
@@ -19160,8 +19160,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:46:16.047952+00:00",
       "params": {
@@ -19186,8 +19186,8 @@
         "dtype": "bf16",
         "rows_bucket": "64-64"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T21:17:12.517939+00:00",
       "params": {
@@ -19212,8 +19212,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-2"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:47:18.473174+00:00",
       "params": {
@@ -19275,8 +19275,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:30:03.657164+00:00",
       "params": {
@@ -19345,8 +19345,8 @@
         "dtype": "bf16",
         "rows_bucket": "512-512"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:01:37.236617+00:00",
       "params": {
@@ -19370,8 +19370,8 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T21:16:32.415424+00:00",
       "params": {
@@ -19395,8 +19395,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:49:58.851952+00:00",
       "params": {
@@ -19447,7 +19447,7 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "429fc530bad7",
+      "face_sha256": "3b113f734b3b",
       "skeleton_sha256": "475960940d28",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:41:49.812091+00:00",
@@ -19487,8 +19487,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:29:22.592078+00:00",
       "params": {
@@ -19653,8 +19653,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T22:22:37.146676+00:00",
       "params": {
@@ -19724,8 +19724,8 @@
         "dtype": "bf16",
         "rows_bucket": "2-2"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T22:48:46.605925+00:00",
       "params": {
@@ -19743,8 +19743,8 @@
         "dtype": "bf16",
         "rows_bucket": "16-16"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T00:39:34.365726+00:00",
       "params": {
@@ -19768,8 +19768,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T19:18:20.545270+00:00",
       "params": {
@@ -19793,8 +19793,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T22:56:10.376543+00:00",
       "params": {
@@ -19843,8 +19843,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:00:07.776176+00:00",
       "params": {
@@ -19862,8 +19862,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "65c955179a9f",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T21:53:44.564434+00:00",
       "params": {
@@ -19887,8 +19887,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:58:11.550019+00:00",
       "params": {
@@ -19906,8 +19906,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T19:14:26.025802+00:00",
       "params": {
@@ -19950,8 +19950,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T21:52:34.857678+00:00",
       "params": {
@@ -20069,8 +20069,8 @@
         "dtype": "bf16",
         "rows_bucket": "4-8"
       },
-      "face_sha256": "429fc530bad7",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "3b113f734b3b",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T16:58:41.013889+00:00",
       "params": {
@@ -20088,8 +20088,8 @@
         "dtype": "bf16",
         "rows_bucket": "2048-2048"
       },
-      "face_sha256": "388a9c334c04",
-      "skeleton_sha256": "78da71054791",
+      "face_sha256": "e7f1c2d644ff",
+      "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-28T17:14:39.248495+00:00",
       "params": {

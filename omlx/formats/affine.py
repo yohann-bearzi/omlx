@@ -731,6 +731,25 @@ _PACKET = r"""
     Packet fetch_four(uint packet) const {
       return ((const device Packet*)c)[packet];
     }"""
+_PAIR = r"""
+    struct Pair {
+      uint words[3];
+    };
+
+    Pair fetch_two(uint pair) const {
+      __PAIR_LOAD__
+    }
+
+    static float weight_two(P p, Pair q, int i) {
+      const int bit = __BITS__ * i;
+      const int w = bit >> 5;
+      const int sh = bit & 31;
+      uint v = q.words[w] >> sh;
+      if (sh + __BITS__ > 32) {
+        v |= q.words[w + 1] << (32 - sh);
+      }
+      return p.s * float(v & ((1u << __BITS__) - 1u)) + p.b;
+    }"""
 _RUNS = {
     2: r"""    using Codes = ushort;
     using Stored = ushort;
@@ -750,13 +769,31 @@ _RUNS = {
         "uint64_t(run.b[0]) | (uint64_t(run.b[1]) << 8) | (uint64_t(run.b[2]) << 16)"
         " | (uint64_t(run.b[3]) << 24) | (uint64_t(run.b[4]) << 32)",
     )
-    + _PACKET,
+    + _PACKET
+    + _PAIR.replace(
+        "__PAIR_LOAD__",
+        "const device uint16_t* p = (const device uint16_t*)(c + 2 * pair);\n"
+        "      Pair out;\n"
+        "      out.words[0] = uint(p[0]) | (uint(p[1]) << 16);\n"
+        "      out.words[1] = uint(p[2]) | (uint(p[3]) << 16);\n"
+        "      out.words[2] = uint(p[4]);\n"
+        "      return out;",
+    ),
     6: "    struct Stored {\n      ushort h[3];\n    };\n"
     + _RUN64.replace(
         "__LOAD__",
         "uint64_t(run.h[0]) | (uint64_t(run.h[1]) << 16) | (uint64_t(run.h[2]) << 32)",
     )
-    + _PACKET,
+    + _PACKET
+    + _PAIR.replace(
+        "__PAIR_LOAD__",
+        "const device uint* p = (const device uint*)(c + 2 * pair);\n"
+        "      Pair out;\n"
+        "      out.words[0] = p[0];\n"
+        "      out.words[1] = p[1];\n"
+        "      out.words[2] = p[2];\n"
+        "      return out;",
+    ),
     4: r"""    using Codes = uint;
     using Stored = uint;
     const device Stored* c;

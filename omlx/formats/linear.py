@@ -54,6 +54,7 @@ def packed_name(layer) -> str:
 # Maximum rows in one dense Dot rows launch (the fallback when a format
 # has no legal tile route for 2..16 rows).
 MAX_ROWS = 16
+DECODE_BATCH_SIZES = (2, 4, 8)
 
 # C7 (2026-11-23) receipts: single-row decode cells on M3 Ultra where MLX's
 # own qmv beats the Dot face (512x2560, 2560x2560 and 640x2560 at 1 row).
@@ -92,7 +93,7 @@ _STACKED = r"""
         PAIRS_PER_ROW >= 1,
         "format switch linear: PAIRS_PER_ROW is the matrices of a row of x, 1 or more");
 """
-_SOURCE = r"""
+_DOT_BODY = r"""
     constexpr int RPS = 4;  // output rows of a simdgroup
     static_assert(
         N_SIZE % (2 * RPS) == 0,
@@ -101,7 +102,7 @@ _SOURCE = r"""
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
     const size_t out_row =
-        size_t(threadgroup_position_in_grid.z) * (2 * RPS) + simd_gid * RPS;
+        __OUTPUT_TILE__ + simd_gid * RPS;
     float result[RPS];
     qmv_rows<T, K_SIZE, RPS, 0>(
         m, size_t(__MATRIX__) * N_SIZE + out_row, m, 0,
@@ -110,6 +111,13 @@ _SOURCE = r"""
       store_rows(omlx_iota<RPS>(), result, y + size_t(pair) * N_SIZE + out_row);
     }
 """
+
+_SOURCE = _DOT_BODY.replace(
+    "__OUTPUT_TILE__", "size_t(threadgroup_position_in_grid.z) * (2 * RPS)"
+)
+_SOURCE_X = _DOT_BODY.replace(
+    "__OUTPUT_TILE__", "size_t(threadgroup_position_in_grid.x) * RPS"
+)
 
 
 # Two to 16 rows of x in one launch, G of them a threadgroup: each block of
@@ -235,8 +243,13 @@ def _occupancy_table(generation: int) -> dict:
     return table
 
 
+def _dot_kernel_name(face: Dot, stacked: bool, output_x: bool) -> str:
+    route = "switch_linear" if stacked else ("linear_x" if output_x else "linear")
+    return f"omlx_format_{route}_{face.key}"
+
+
 @cache
-def _kernel(face: Dot, stacked: bool):
+def _kernel(face: Dot, stacked: bool, output_x: bool = False):
     matrices = kernels.Matrices()
     inputs = ["x", *matrices.add("m", face)]
     if stacked:
@@ -244,14 +257,15 @@ def _kernel(face: Dot, stacked: bool):
         matrix, x_row = "rhs[pair]", "pair / uint(PAIRS_PER_ROW)"
     else:
         matrix, x_row = "0", "pair"
+    source = _SOURCE_X if output_x else _SOURCE
     return mx.fast.metal_kernel(
-        name=f"omlx_format_{'switch_linear' if stacked else 'linear'}_{face.key}",
+        name=_dot_kernel_name(face, stacked, output_x),
         input_names=inputs,
         output_names=["y"],
         header=matrices.header + kernels.STORE_ROWS,
         source=matrices.declarations
         + (_STACKED if stacked else "")
-        + _SOURCE.replace("__MATRIX__", matrix).replace("__X_ROW__", x_row),
+        + source.replace("__MATRIX__", matrix).replace("__X_ROW__", x_row),
     )
 
 
@@ -349,7 +363,7 @@ def _plan(layer) -> _Plan | None:
         n,
     )
     shared = None if stacked or face.vpt < 1 else _shared_kernel(face)
-    kernel = _kernel(face, stacked)
+    kernel = _kernel(face, stacked, _dot_output_x(stacked, n, k, _metal_architecture()))
     return _Plan(face, kernel, shared, operands, proof, k, n, _said(face.key))
 
 
@@ -360,6 +374,23 @@ def _said(key: str) -> tuple[str, str]:
         f"quant format face {key}: rows kernel engaged",
         f"quant format face {key}: rows kernel failed; decode fallback",
     )
+
+
+def _dot_output_x(stacked: bool, n: int, k: int, architecture: str | None) -> bool:
+    # MLX takes signed int32 grid dimensions; the X grid uses eight threads per
+    # output and beats the 2-SG Z grid only on deep-K projections (K >= 4096).
+    return (
+        not stacked
+        and k >= 4096
+        and 16 <= n < 2**28
+        and architecture == "applegpu_g15d"
+    )
+
+
+def _dot_grid(tiles: int, pairs: int, output_x: bool):
+    if tiles > 1 and output_x:
+        return (64 * tiles, pairs, 1), (32, 1, 1)
+    return (32, 2 * pairs, tiles), (32, 2, 1)
 
 
 def _rows(
@@ -378,11 +409,14 @@ def _rows(
     if rhs is not None:
         inputs.append(rhs)
         template.append(("PAIRS_PER_ROW", per_row))
+    tiles = n // 8 if tiles is None else tiles
+    output_x = _dot_output_x(rhs is not None, n, k, _metal_architecture())
+    grid, threadgroup = _dot_grid(tiles, pairs, output_x)
     return kernel(
         inputs=inputs,
         template=template,
-        grid=(32, 2 * pairs, n // 8 if tiles is None else tiles),
-        threadgroup=(32, 2, 1),
+        grid=grid,
+        threadgroup=threadgroup,
         output_shapes=[shape],
         output_dtypes=[dtype],
     )[0]
@@ -1456,7 +1490,7 @@ def _warm_format_linear_dispatch(
             (
                 *batches,
                 *verifies,
-                *(b * s for b in batches for s in verifies if b * s <= MAX_ROWS),
+                *(b * s for b in batches for s in verifies),
             )
         )
     )
@@ -1480,9 +1514,7 @@ def _warm_format_linear_dispatch(
         for b in batches:
             _warm_scheduled_shape(mod, kept, (b, 1, k), b, dtype)
             for s in verifies:
-                rows = b * s
-                if rows <= MAX_ROWS:
-                    _warm_scheduled_shape(mod, kept, (b, s, k), rows, dtype)
+                _warm_scheduled_shape(mod, kept, (b, s, k), b * s, dtype)
         for s in seq_rows:
             _warm_scheduled_shape(mod, kept, (1, s, k), s, dtype)
         # 3. Prefill (1, L, K) -> scheduled dense graph + native FormatLinearFast.
@@ -1495,7 +1527,7 @@ def warm_model_dispatch(
     *,
     dtypes: tuple[mx.Dtype, ...] | None = None,
     prefill_lengths: tuple[int, ...] = (2047, 2048),
-    decode_batch_sizes: tuple[int, ...] = (1, 2, 4),
+    decode_batch_sizes: tuple[int, ...] = DECODE_BATCH_SIZES,
     mtp_enabled: bool = False,
     verify_rows: tuple[int, ...] = (2, 3, 4),
     extra_linears: tuple[FormatLinear, ...] = (),

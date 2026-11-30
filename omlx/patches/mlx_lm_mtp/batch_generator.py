@@ -29,7 +29,12 @@ from omlx.prefill_progress import get_prefill_tracker
 
 from ... import formats as _formats
 from ...formats import kernels as _format_kernels
-from ...formats.linear import FormatLinear, warm_existing_dense, warm_model_dispatch
+from ...formats.linear import (
+    DECODE_BATCH_SIZES,
+    FormatLinear,
+    warm_existing_dense,
+    warm_model_dispatch,
+)
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
@@ -2123,7 +2128,7 @@ def _quantize_mtp_fc(mtp, *, as_format: bool = False) -> None:
             layer,
             dtypes=(fc.weight.dtype,),
             prefill_lengths=(),
-            decode_batch_sizes=(2, 4),
+            decode_batch_sizes=DECODE_BATCH_SIZES,
             mtp_enabled=True,
             verify_rows=(2, 3, 4),
         )

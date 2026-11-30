@@ -1096,6 +1096,35 @@ def test_packed_words_decode_every_run_in_consecutive_groups(bits):
 
 
 @metal
+@pytest.mark.parametrize("bits", [5, 6])
+def test_pair_words_decode_every_run_in_consecutive_groups(bits):
+    layer = _layer(128, 8, bits, 64, mx.bfloat16)
+    face = affine.tile_face(bits, 64, mx.bfloat16)
+    kernel = kernels.face_kernel(
+        "affine_pair_words",
+        ("w",),
+        {"w": face},
+        ("y",),
+        "",
+        """
+        using R = decltype(w)::Runs<128>;
+        uint row = thread_position_in_grid.y, k = thread_position_in_grid.x;
+        const R reader(w, row);
+        auto pair = reader.fetch_two(k / 16);
+        y[row * 128 + k] = R::weight_two(reader.params(k / 64), pair, k % 16);
+        """,
+    )
+    (decoded,) = kernel(
+        inputs=[layer.weight, layer.scales, layer.biases],
+        grid=(128, 8, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(8, 128)],
+        output_dtypes=[mx.float32],
+    )
+    assert _same(decoded, _float32_decode(layer))
+
+
+@metal
 def test_the_affine_tile_face_does_not_compile_for_a_k_that_is_not_whole_groups():
     layer = _layer(256, 16, 4, 64)
     face = formats.tile(layer, 256, 16)

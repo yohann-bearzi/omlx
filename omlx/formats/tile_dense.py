@@ -832,6 +832,18 @@ struct NaxRunStorage<R, true, omlx_void<decltype(omlx_lvalue<R>().fetch_four(0))
   static constant constexpr bool grouped = true;
 };
 
+template <typename R, bool PAIRED, typename = void>
+struct NaxPairStorage {
+  using type = typename R::Codes;
+  static constant constexpr bool paired = false;
+};
+
+template <typename R>
+struct NaxPairStorage<R, true, omlx_void<decltype(omlx_lvalue<R>().fetch_two(0))>> {
+  using type = decltype(omlx_lvalue<R>().fetch_two(0));
+  static constant constexpr bool paired = true;
+};
+
 template <
     typename T,
     typename F,
@@ -1536,87 +1548,101 @@ METAL_FUNC vec<T, N> load_activation(const device T* p) {
 }
 
 // An eight-code run fills one lane of a 16 x BN x 32 cooperative operation.
-// All lanes apply the same K permutation to both operands. Eight SIMD groups
-// cover disjoint K blocks and reduce FP32 fragments before the output cast.
-template <typename T, int K, int BM, int BN, int BK, bool COMPENSATE, typename W = T, typename F>
+// The K permutation is shared by both operands and all row fragments.
+template <typename T, int K, int BM, int BN, int BK, bool COMPENSATE,
+          int WK = 8, typename W = T, typename F>
 METAL_FUNC void register_tile(
     const F w, const device T* x, device T* y, int rows, int n,
     threadgroup float4* partials, uint3 group, uint sg, uint lane) {
   using R = typename F::template Runs<K>;
-  constexpr int tiles = BN / 16, WK = 8, values = BK / 4;
+  constexpr int tiles = BN / 16, values = BK / 4;
   constexpr short runs_per_lane = values / R::RUN;
-  static_assert(BM == 8 || BM == 16, "one row fragment");
   const short2 sc = BaseNAXFrag::get_coord();
   const int row0 = group.y * BM, col0 = group.x * BN;
   const int live = min(BM, rows - row0);
   const int lane_offset = (int(sc.x) / 4) * values;
-  const bool x_rows[2] = {int(sc.y) < live, 8 < BM && 8 + int(sc.y) < live};
-  const device T* x_base[2] = {
-      x + size_t(row0 + int(sc.y)) * K + lane_offset,
-      x + size_t(row0 + 8 + int(sc.y)) * K + lane_offset};
+  const device T* x_base[BM / 8];
+  STEEL_PRAGMA_UNROLL
+  for (short h = 0; h < BM / 8; ++h)
+    x_base[h] = x + size_t(row0 + min(8 * h + int(sc.y), live - 1)) * K + lane_offset;
 
   if constexpr (
-      !COMPENSATE && sizeof(W) == sizeof(T) && BM == 16 && BN % 32 == 0 && BK == 128) {
+      !COMPENSATE && sizeof(W) == sizeof(T) && BN == 32 &&
+      (BM >= 32 || (BM == 16 && BK == 64 && WK != 8))) {
     constexpr short tk = BK / 16;
-    NAXTile<float, 1, tiles> d;
+    NAXTile<float, BM / 16, tiles> d;
     d.clear();
-    for (int kb = int(sg) * BK; kb < K; kb += WK * BK) {
+    using PairStore = NaxPairStorage<R, runs_per_lane == 2 && R::RUN == 8>;
+    constexpr bool pair_rows = BM == 32 && BK == 64;
+    constexpr bool compact_red = BK == 64 && WK > 1;
+    constexpr bool stream_a = BM == 16 && BK == 64;
+    constexpr short buffers =
+        (BM == 32 && BK == 64 && WK <= 4 && sizeof(typename R::Codes) <= 4) ? 2 : 1;
+    constexpr short groups = (values + R::GROUP - 1) / R::GROUP;
+    using CodeSlot = metal::conditional_t<
+        PairStore::paired,
+        typename PairStore::type,
+        typename R::Codes>;
+    const bool x_aligned =
+        __builtin_is_aligned(x, stream_a ? sizeof(vec<T, 4>) : sizeof(vec<T, 8>));
+    const R rh0(w, size_t(col0 + int(sc.y)));
+    const R rh1(w, size_t(col0 + 8 + int(sc.y)));
+    const R rh2(w, size_t(col0 + 16 + int(sc.y)));
+    const R rh3(w, size_t(col0 + 24 + int(sc.y)));
+    CodeSlot codes[buffers][2 * tiles][PairStore::paired ? 1 : runs_per_lane];
+    typename R::P params[buffers][2 * tiles][groups];
+    auto load_one = [&](auto slot_c, short wr, const R reader, int kb) {
+      constexpr int slot = decltype(slot_c)::value;
       const uint k = uint(kb + lane_offset);
-      typename R::Codes codes[2 * tiles][runs_per_lane];
-      constexpr short groups = (values + R::GROUP - 1) / R::GROUP;
-      typename R::P params[2 * tiles][groups];
-      STEEL_PRAGMA_UNROLL
-      for (short j = 0; j < tiles; ++j) {
+      if constexpr (PairStore::paired) {
+        codes[slot][wr][0] = reader.fetch_two(k / uint(2 * R::RUN));
+      } else if constexpr (NaxRunStorage<R, runs_per_lane == 4 && R::RUN == 8>::grouped) {
+        const auto packet = reader.fetch_four(k / uint(4 * R::RUN));
         STEEL_PRAGMA_UNROLL
-        for (short h = 0; h < 2; ++h) {
-          const short wr = 2 * j + h;
-          const R reader(w, size_t(col0 + 16 * j + 8 * h + int(sc.y)));
-          if constexpr (NaxRunStorage<R, runs_per_lane == 4 && R::RUN == 8>::grouped) {
-            const auto packet = reader.fetch_four(k / uint(4 * R::RUN));
-            STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < 4; ++i) codes[wr][i] = packet.run(i);
-          } else {
-            STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < runs_per_lane; ++i)
-              codes[wr][i] = reader.fetch(int(k / uint(R::RUN)) + i);
-          }
+        for (short i = 0; i < 4; ++i) codes[slot][wr][i] = packet.run(i);
+      } else {
+        const int r0 = int(k / uint(R::RUN));
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < runs_per_lane; ++i)
+          codes[slot][wr][i] = reader.fetch(r0 + i);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < groups; ++i)
+        params[slot][wr][i] = reader.params(int(k / uint(R::GROUP)) + i);
+    };
+    auto load_weights = [&](auto slot_c, int kb) {
+      load_one(slot_c, 0, rh0, kb);
+      load_one(slot_c, 1, rh1, kb);
+      load_one(slot_c, 2, rh2, kb);
+      load_one(slot_c, 3, rh3, kb);
+    };
+    auto accumulate = [&](auto buffer, int kb) {
+      constexpr int slot = decltype(buffer)::value;
+      vec<T, 8> xs[stream_a ? 1 : (BM / 8)][stream_a ? 1 : runs_per_lane];
+      if constexpr (!stream_a) {
+        if (x_aligned) {
           STEEL_PRAGMA_UNROLL
-          for (short i = 0; i < groups; ++i)
-            params[wr][i] = reader.params(int(k / uint(R::GROUP)) + i);
+          for (short h = 0; h < BM / 8; ++h) {
+            STEEL_PRAGMA_UNROLL
+            for (short i = 0; i < runs_per_lane; ++i) {
+              xs[h][i] = *(const device vec<T, 8>*)(x_base[h] + kb + 8 * i);
+            }
+          }
+        } else {
+          STEEL_PRAGMA_UNROLL
+          for (short h = 0; h < BM / 8; ++h) {
+            STEEL_PRAGMA_UNROLL
+            for (short i = 0; i < runs_per_lane; ++i) {
+              xs[h][i] = load_activation<T, 8>(x_base[h] + kb + 8 * i);
+            }
+          }
         }
       }
-      vec<T, 8> xs[BM / 8][runs_per_lane];
-      if (__builtin_is_aligned(x, sizeof(vec<T, 8>))) {
-        STEEL_PRAGMA_UNROLL
-        for (short h = 0; h < BM / 8; ++h) {
-          STEEL_PRAGMA_UNROLL
-          for (short i = 0; i < runs_per_lane; ++i) {
-            xs[h][i] = x_rows[h]
-                ? *(const device vec<T, 8>*)(x_base[h] + kb + 8 * i)
-                : vec<T, 8>(0);
-          }
-        }
-      } else {
-        STEEL_PRAGMA_UNROLL
-        for (short h = 0; h < BM / 8; ++h) {
-          STEEL_PRAGMA_UNROLL
-          for (short i = 0; i < runs_per_lane; ++i) {
-            xs[h][i] = x_rows[h]
-                ? load_activation<T, 8>(x_base[h] + kb + 8 * i)
-                : vec<T, 8>(0);
-          }
-        }
+      if constexpr (buffers == 2) {
+        if (kb + WK * BK < K) load_weights(Int<1 - slot>{}, kb + WK * BK);
       }
       STEEL_PRAGMA_UNROLL
       for (short f = 0; f < tk; ++f) {
-        BaseNAXFrag::dtype_frag_t<T> a;
-        STEEL_PRAGMA_UNROLL
-        for (short h = 0; h < 2; ++h) {
-          STEEL_PRAGMA_UNROLL
-          for (short c = 0; c < 4; ++c) {
-            a[4 * h + c] = xs[h][f / 2][4 * (f % 2) + c];
-          }
-        }
         BaseNAXFrag::dtype_frag_t<T> b[tiles];
         const short run = f / 2;
         const short base_i = 4 * (f % 2);
@@ -1628,23 +1654,388 @@ METAL_FUNC void register_tile(
             const short wr = 2 * j + h;
             STEEL_PRAGMA_UNROLL
             for (short c = 0; c < 4; ++c) {
-              b[j][4 * h + c] = static_cast<T>(
-                  R::weight(params[wr][gi], codes[wr][run], base_i + c));
+              if constexpr (PairStore::paired) {
+                b[j][4 * h + c] = static_cast<T>(
+                    R::weight_two(
+                        params[slot][wr][gi], codes[slot][wr][0], 8 * run + base_i + c));
+              } else {
+                b[j][4 * h + c] = static_cast<T>(
+                    R::weight(params[slot][wr][gi], codes[slot][wr][run], base_i + c));
+              }
             }
           }
         }
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < tiles; j += 2) {
-          BaseNAXFrag::mma(
-              d.frag_at(0, j), d.frag_at(0, j + 1), a,
-              metal::bool_constant<false>{}, b[j], b[j + 1],
-              metal::bool_constant<true>{});
+        if constexpr (pair_rows) {
+          BaseNAXFrag::dtype_frag_t<T> a[2];
+          STEEL_PRAGMA_UNROLL
+          for (short t = 0; t < 2; ++t) {
+            STEEL_PRAGMA_UNROLL
+            for (short h = 0; h < 2; ++h) {
+              STEEL_PRAGMA_UNROLL
+              for (short c = 0; c < 4; ++c)
+                a[t][4 * h + c] = xs[2 * t + h][run][base_i + c];
+            }
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < tiles; ++j)
+            mma_2m1n<T>(d.frag_at(0, j), d.frag_at(1, j), a[0], a[1], b[j]);
+        } else {
+          STEEL_PRAGMA_UNROLL
+          for (short t = 0; t < BM / 16; ++t) {
+            BaseNAXFrag::dtype_frag_t<T> a;
+            if constexpr (stream_a) {
+              STEEL_PRAGMA_UNROLL
+              for (short h = 0; h < 2; ++h) {
+                const vec<T, 4> xv = x_aligned
+                    ? *(const device vec<T, 4>*)(x_base[h] + kb + 4 * f)
+                    : load_activation<T, 4>(x_base[h] + kb + 4 * f);
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; ++c) a[4 * h + c] = xv[c];
+              }
+            } else {
+              STEEL_PRAGMA_UNROLL
+              for (short h = 0; h < 2; ++h) {
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; ++c)
+                  a[4 * h + c] = xs[2 * t + h][run][base_i + c];
+              }
+            }
+            BaseNAXFrag::mma(
+                d.frag_at(t, 0), d.frag_at(t, 1), a,
+                metal::bool_constant<false>{}, b[0], b[1], metal::bool_constant<true>{});
+          }
         }
       }
+    };
+    if constexpr (buffers == 2) {
+      if (int(sg) * BK < K) load_weights(Int<0>{}, int(sg) * BK);
+      for (int first = int(sg) * BK; first < K; first += buffers * WK * BK) {
+        const_for_loop<0, buffers, 1>([&](auto slot) {
+          const int kb = first + int(slot) * WK * BK;
+          if (kb < K) accumulate(slot, kb);
+        });
+      }
+    } else {
+      for (int kb = int(sg) * BK; kb < K; kb += WK * BK) {
+        load_weights(Int<0>{}, kb);
+        accumulate(Int<0>{}, kb);
+      }
+    }
+    if constexpr (compact_red) {
+      threadgroup float* red = (threadgroup float*)partials;
+      STEEL_PRAGMA_UNROLL
+      for (short t = 0; t < BM / 16; ++t) {
+        if (t > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg > 0) {
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < tiles; ++j) {
+            STEEL_PRAGMA_UNROLL
+            for (short e = 0; e < 8; ++e) {
+              red[(((sg - 1) * tiles + j) * 8 + e) * 32 + lane] = d.frag_at(t, j)[e];
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+          STEEL_PRAGMA_UNROLL
+          for (short s = 1; s < WK; ++s) {
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < tiles; ++j) {
+              STEEL_PRAGMA_UNROLL
+              for (short e = 0; e < 8; ++e) {
+                d.frag_at(t, j)[e] += red[(((s - 1) * tiles + j) * 8 + e) * 32 + lane];
+              }
+            }
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short h = 0; h < 2; ++h) {
+            const int r = row0 + 16 * t + h * 8 + int(sc.y);
+            if (r < rows) {
+              STEEL_PRAGMA_UNROLL
+              for (short j = 0; j < tiles; ++j) {
+                vec<T, 4> result;
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; ++c) result[c] = T(d.frag_at(t, j)[4 * h + c]);
+                *(device vec<T, 4>*)(y + size_t(r) * n + col0 + j * 16 + sc.x) = result;
+              }
+            }
+          }
+        }
+      }
+      return;
     }
     threadgroup float* ps = (threadgroup float*)partials;
     d.template store<float, BN, 1>(ps + sg * BM * BN);
+  } else if constexpr (
+      !COMPENSATE && sizeof(W) > sizeof(T) && BM == 16 && BN == 32 && BK == 64 &&
+      WK <= 4) {
+    using PairStore = NaxPairStorage<R, runs_per_lane == 2 && R::RUN == 8>;
+    constexpr short groups = (values + R::GROUP - 1) / R::GROUP;
+    using CodeSlot = metal::conditional_t<
+        PairStore::paired,
+        typename PairStore::type,
+        typename R::Codes>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 16, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto a0 = op.template get_left_input_cooperative_tensor<T, W, float>();
+    auto a1 = op.template get_left_input_cooperative_tensor<T, W, float>();
+    auto b = op.template get_right_input_cooperative_tensor<T, W, float>();
+    auto acc0 = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a0)>, metal::remove_addrspace_t<decltype(b)>, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a0)>, metal::remove_addrspace_t<decltype(b)>, float>();
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 8; ++i) {
+      acc0[i] = 0.f;
+      acc1[i] = 0.f;
+    }
+    CodeSlot codes[2][2][PairStore::paired ? 1 : runs_per_lane];
+    typename R::P params[2][2][groups];
+    auto load_sub = [&](auto slot_c, int kb, int part) {
+      constexpr int slot = decltype(slot_c)::value;
+      const uint k = uint(kb + lane_offset);
+      const int pcol = col0 + part * 16;
+      STEEL_PRAGMA_UNROLL
+      for (short h = 0; h < 2; ++h) {
+        const R reader(w, size_t(pcol + 8 * h + int(sc.y)));
+        if constexpr (PairStore::paired) {
+          codes[slot][h][0] = reader.fetch_two(k / uint(2 * R::RUN));
+        } else {
+          const int r0 = int(k / uint(R::RUN));
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < runs_per_lane; ++i)
+            codes[slot][h][i] = reader.fetch(r0 + i);
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < groups; ++i)
+          params[slot][h][i] = reader.params(int(k / uint(R::GROUP)) + i);
+      }
+    };
+    auto fill_a = [&](auto& dst_a, int kb, short run) {
+      STEEL_PRAGMA_UNROLL
+      for (short h = 0; h < 2; ++h) {
+        const vec<T, 8> xv = load_activation<T, 8>(x_base[h] + kb + run * 8);
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 8; ++i) dst_a[(i / 4) * 8 + h * 4 + i % 4] = xv[i];
+      }
+    };
+    auto fill_b = [&](auto slot_c, short run) {
+      constexpr int slot = decltype(slot_c)::value;
+      const short gi = (run * 8) / R::GROUP;
+      STEEL_PRAGMA_UNROLL
+      for (short h = 0; h < 2; ++h) {
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 8; ++i) {
+          const float weight = [&]() {
+            if constexpr (PairStore::paired) {
+              return R::weight_two(params[slot][h][gi], codes[slot][h][0], 8 * run + i);
+            } else {
+              return R::weight(params[slot][h][gi], codes[slot][h][run], i);
+            }
+          }();
+          b[(i / 4) * 8 + h * 4 + i % 4] = static_cast<W>(weight);
+        }
+      }
+    };
+    const int kb0 = int(sg) * BK;
+    if (kb0 < K) {
+      load_sub(Int<0>{}, kb0, 0);
+      for (int kb = kb0; kb < K; kb += WK * BK) {
+        fill_a(a0, kb, 0);
+        fill_b(Int<0>{}, 0);
+        load_sub(Int<1>{}, kb, 1);
+        op.run(a0, b, acc0);
+        fill_a(a1, kb, 1);
+        fill_b(Int<0>{}, 1);
+        op.run(a1, b, acc0);
+        fill_b(Int<1>{}, 0);
+        if (kb + WK * BK < K) load_sub(Int<0>{}, kb + WK * BK, 0);
+        op.run(a0, b, acc1);
+        fill_b(Int<1>{}, 1);
+        op.run(a1, b, acc1);
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short h = 0; h < 2; ++h) {
+      float4 v0, v1;
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < 4; ++i) {
+        v0[i] = acc0[4 * h + i];
+        v1[i] = acc1[4 * h + i];
+      }
+      partials[(sg * 16 + h * 8 + sc.y) * 8 + sc.x / 4] = v0;
+      partials[(sg * 16 + h * 8 + sc.y) * 8 + 4 + sc.x / 4] = v1;
+    }
+  } else if constexpr (!COMPENSATE && BM == 16) {
+    using PairStore = NaxPairStorage<R, runs_per_lane == 2 && R::RUN == 8>;
+    constexpr short buffers =
+        (BN == 16 && sizeof(typename R::Codes) <= 4) ? 2 : 1;
+    constexpr bool compact_w2 =
+        sizeof(W) == sizeof(T) && BN == 32 && BK == 128 && WK == 2;
+    constexpr short groups = (values + R::GROUP - 1) / R::GROUP;
+    using CodeSlot = metal::conditional_t<
+        PairStore::paired,
+        typename PairStore::type,
+        typename R::Codes>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, BN, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto a = op.template get_left_input_cooperative_tensor<T, W, float>();
+    auto b = op.template get_right_input_cooperative_tensor<T, W, float>();
+    auto acc = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 8 * tiles; ++i) acc[i] = 0.f;
+
+    CodeSlot codes[buffers][2 * tiles][PairStore::paired ? 1 : runs_per_lane];
+    typename R::P params[buffers][2 * tiles][groups];
+
+    auto load_row = [&](auto slot_c, short h, const R reader, uint k) {
+      constexpr int slot = decltype(slot_c)::value;
+      if constexpr (PairStore::paired) {
+        codes[slot][h][0] = reader.fetch_two(k / uint(2 * R::RUN));
+      } else if constexpr (NaxRunStorage<R, runs_per_lane == 4 && R::RUN == 8>::grouped) {
+        const auto packet = reader.fetch_four(k / uint(4 * R::RUN));
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 4; ++i) codes[slot][h][i] = packet.run(i);
+      } else {
+        const int r0 = int(k / uint(R::RUN));
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < runs_per_lane; ++i)
+          codes[slot][h][i] = reader.fetch(r0 + i);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < groups; ++i)
+        params[slot][h][i] = reader.params(int(k / uint(R::GROUP)) + i);
+    };
+
+    auto run_body = [&](auto load_weights, auto align_c) {
+      constexpr bool ax = decltype(align_c)::value != 0;
+      auto step = [&](auto slot_c, int kb) {
+        constexpr int slot = decltype(slot_c)::value;
+        if constexpr (buffers == 2) {
+          if (kb + WK * BK < K) load_weights(Int<1 - slot>{}, kb + WK * BK);
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short run = 0; run < runs_per_lane; ++run) {
+          const short gi = (run * 8) / R::GROUP;
+          STEEL_PRAGMA_UNROLL
+          for (short h = 0; h < 2; ++h) {
+            const vec<T, 8> xv = ax
+                ? *(const device vec<T, 8>*)(x_base[h] + kb + run * 8)
+                : load_activation<T, 8>(x_base[h] + kb + run * 8);
+            STEEL_PRAGMA_UNROLL
+            for (short i = 0; i < 8; ++i) {
+              const short e = (i / 4) * 8 + h * 4 + i % 4;
+              a[e] = xv[i];
+              STEEL_PRAGMA_UNROLL
+              for (short j = 0; j < tiles; ++j) {
+                const short wr = 2 * j + h;
+                const short out_slot = (i / 4 * tiles + j) * 8 + h * 4 + i % 4;
+                if constexpr (PairStore::paired) {
+                  b[out_slot] = static_cast<W>(
+                      R::weight_two(params[slot][wr][gi], codes[slot][wr][0], 8 * run + i));
+                } else {
+                  b[out_slot] = static_cast<W>(
+                      R::weight(params[slot][wr][gi], codes[slot][wr][run], i));
+                }
+              }
+            }
+          }
+          op.run(a, b, acc);
+        }
+      };
+      if constexpr (buffers == 2) {
+        if (int(sg) * BK < K) load_weights(Int<0>{}, int(sg) * BK);
+        for (int first = int(sg) * BK; first < K; first += buffers * WK * BK) {
+          const_for_loop<0, buffers, 1>([&](auto slot) {
+            const int kb = first + int(slot) * WK * BK;
+            if (kb < K) step(slot, kb);
+          });
+        }
+      } else {
+        for (int kb = int(sg) * BK; kb < K; kb += WK * BK) {
+          load_weights(Int<0>{}, kb);
+          step(Int<0>{}, kb);
+        }
+      }
+    };
+
+    if constexpr (tiles == 1) {
+      const R r_hoist0(w, size_t(col0 + int(sc.y)));
+      const R r_hoist1(w, size_t(col0 + 8 + int(sc.y)));
+      run_body(
+          [&](auto slot_c, int kb) {
+            const uint k = uint(kb + lane_offset);
+            load_row(slot_c, 0, r_hoist0, k);
+            load_row(slot_c, 1, r_hoist1, k);
+          },
+          Int<0>{});
+    } else {
+      auto load_weights = [&](auto slot_c, int kb) {
+        const uint k = uint(kb + lane_offset);
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2 * tiles; ++h) {
+          const R reader(w, size_t(col0 + 8 * h + int(sc.y)));
+          load_row(slot_c, h, reader, k);
+        }
+      };
+      if constexpr (compact_w2) {
+        if (__builtin_is_aligned(x, sizeof(vec<T, 8>))) {
+          run_body(load_weights, Int<1>{});
+        } else {
+          run_body(load_weights, Int<0>{});
+        }
+      } else {
+        run_body(load_weights, Int<0>{});
+      }
+    }
+    if constexpr (compact_w2) {
+      threadgroup float* red = (threadgroup float*)partials;
+      if (sg == 1) {
+        STEEL_PRAGMA_UNROLL
+        for (short e = 0; e < 8 * tiles; ++e) red[e * 32 + lane] = acc[e];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0) {
+        STEEL_PRAGMA_UNROLL
+        for (short e = 0; e < 8 * tiles; ++e) acc[e] += red[e * 32 + lane];
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; ++h) {
+          const int r = row0 + h * 8 + int(sc.y);
+          if (r < rows) {
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < tiles; ++j) {
+              vec<T, 4> res;
+              STEEL_PRAGMA_UNROLL
+              for (short c = 0; c < 4; ++c) res[c] = T(acc[8 * j + 4 * h + c]);
+              *(device vec<T, 4>*)(y + size_t(r) * n + col0 + j * 16 + sc.x) = res;
+            }
+          }
+        }
+      }
+      return;
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short h = 0; h < 2; ++h) {
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < tiles; ++j) {
+        float4 v;
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 4; ++i) v[i] = acc[8 * j + 4 * h + i];
+        partials[(sg * 16 + h * 8 + sc.y) * (BN / 4) + j * 4 + sc.x / 4] = v;
+      }
+    }
   } else {
+    using PairStore = NaxPairStorage<R, runs_per_lane == 2 && R::RUN == 8>;
+    constexpr short groups = (values + R::GROUP - 1) / R::GROUP;
+    using CodeSlot = metal::conditional_t<
+        PairStore::paired,
+        typename PairStore::type,
+        typename R::Codes>;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16, BN, 32, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -1659,13 +2050,14 @@ METAL_FUNC void register_tile(
 
     for (int kb = int(sg) * BK; kb < K; kb += WK * BK) {
       const uint k = uint(kb + lane_offset);
-      typename R::Codes codes[2 * tiles][runs_per_lane];
-      constexpr short groups = (values + R::GROUP - 1) / R::GROUP;
+      CodeSlot codes[2 * tiles][PairStore::paired ? 1 : runs_per_lane];
       typename R::P params[2 * tiles][groups];
       STEEL_PRAGMA_UNROLL
       for (short h = 0; h < 2 * tiles; ++h) {
         const R reader(w, size_t(col0 + 8 * h + int(sc.y)));
-        if constexpr (NaxRunStorage<R, runs_per_lane == 4 && R::RUN == 8>::grouped) {
+        if constexpr (PairStore::paired) {
+          codes[h][0] = reader.fetch_two(k / uint(2 * R::RUN));
+        } else if constexpr (NaxRunStorage<R, runs_per_lane == 4 && R::RUN == 8>::grouped) {
           const auto packet = reader.fetch_four(k / uint(4 * R::RUN));
           STEEL_PRAGMA_UNROLL
           for (short i = 0; i < 4; ++i) codes[h][i] = packet.run(i);
@@ -1682,9 +2074,7 @@ METAL_FUNC void register_tile(
       if constexpr (BM == 8) {
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < runs_per_lane; ++i) {
-          xs[i] = x_rows[0]
-              ? load_activation<T, 8>(x_base[0] + kb + i * 8)
-              : vec<T, 8>(0);
+          xs[i] = load_activation<T, 8>(x_base[0] + kb + i * 8);
         }
       }
       STEEL_PRAGMA_UNROLL
@@ -1695,9 +2085,7 @@ METAL_FUNC void register_tile(
           if constexpr (BM == 8) {
             xv = (h == 0) ? xs[run] : vec<T, 8>(0);
           } else {
-            xv = x_rows[h]
-                ? load_activation<T, 8>(x_base[h] + kb + run * 8)
-                : vec<T, 8>(0);
+            xv = load_activation<T, 8>(x_base[h] + kb + run * 8);
           }
           STEEL_PRAGMA_UNROLL
           for (short i = 0; i < 8; ++i) {
@@ -1706,11 +2094,18 @@ METAL_FUNC void register_tile(
             STEEL_PRAGMA_UNROLL
             for (short j = 0; j < tiles; ++j) {
               const short wr = 2 * j + h;
-              const short slot = (i / 4 * tiles + j) * 8 + h * 4 + i % 4;
-              const float weight = R::weight(params[wr][run * 8 / R::GROUP], codes[wr][run], i);
+              const short out_slot = (i / 4 * tiles + j) * 8 + h * 4 + i % 4;
+              const float weight = [&]() {
+                if constexpr (PairStore::paired) {
+                  return R::weight_two(
+                      params[wr][run * 8 / R::GROUP], codes[wr][0], 8 * run + i);
+                } else {
+                  return R::weight(params[wr][run * 8 / R::GROUP], codes[wr][run], i);
+                }
+              }();
               const W high = W(weight);
-              b[slot] = high;
-              if constexpr (COMPENSATE) residual[slot] = T(weight - float(high));
+              b[out_slot] = high;
+              if constexpr (COMPENSATE) residual[out_slot] = T(weight - float(high));
             }
           }
         }
@@ -1730,8 +2125,7 @@ METAL_FUNC void register_tile(
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint v = sg * 32 + lane;
-  if (v < uint(live * (BN / 4))) {
+  for (uint v = sg * 32 + lane; v < uint(live * (BN / 4)); v += WK * 32) {
 """
 
 _NAX_PACKED_TAIL = r"""// Contiguous MLX views may begin at any element offset. A vector-pointer
@@ -2062,21 +2456,27 @@ _NAX_SOURCE = """
       rows *= x_shape[d];
     }
     if constexpr (SCHED == 2 || SCHED == 4) {
-      threadgroup float4 partials[8 * BM * (BN / 4)];
+      constexpr bool compact_red =
+          SCHED == 2 && BN == 32 && WM > 1 &&
+          ((BK == 64 && (BM >= 32 || (BM == 16 && WM != 8))) ||
+           (BK == 128 && BM == 16 && WM == 2));
+      constexpr int partial_slots =
+          compact_red ? ((WM - 1) * 16 * (BN / 4)) : (WM * BM * (BN / 4));
+      threadgroup float4 partials[partial_slots];
       if constexpr (omlx_tile_face<decltype(w), K>::value) {
         // Upstream's unaligned few-row matvec decodes weights in FP32.
         // Retain the rounding residual for that input layout.
         if constexpr (SCHED == 4) {
-          omlx_nax_dense::register_tile<T, K, BM, BN, BK, false, float>(
+          omlx_nax_dense::register_tile<T, K, BM, BN, BK, false, WM, float>(
               w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
               simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         } else if (BM == 8 && rows < 8 &&
             (!__builtin_is_aligned(x, 16) || !__builtin_is_aligned(w_weight, 16))) {
-          omlx_nax_dense::register_tile<T, K, BM, BN, BK, true>(
+          omlx_nax_dense::register_tile<T, K, BM, BN, BK, true, WM>(
               w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
               simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         } else {
-          omlx_nax_dense::register_tile<T, K, BM, BN, BK, false>(
+          omlx_nax_dense::register_tile<T, K, BM, BN, BK, false, WM>(
               w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
               simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         }

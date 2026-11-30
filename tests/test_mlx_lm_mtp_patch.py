@@ -6797,7 +6797,7 @@ def test_coarse_draft_head_builds_and_rescores_format_linear_affine_and_plugin(
     assert head1.coarse is head2.coarse
     assert w1 or w2
     spy.assert_called_once()
-    assert spy.call_args.kwargs["decode_batch_sizes"] == (2, 4)
+    assert spy.call_args.kwargs["decode_batch_sizes"] == (2, 4, 8)
     assert spy.call_args.kwargs["verify_rows"] == (2, 3, 4)
     assert isinstance(lang.mtp.fc, FormatLinear)
     assert not isinstance(lang.mtp.fc, nn.QuantizedLinear)

@@ -660,10 +660,13 @@ def test_27b_shapes_hit_tuned_entries_on_m3u_and_m5(monkeypatch):
     }
     missing = []
     for chip in ("applegpu_g15d_c80", "applegpu_g17s_c40"):
+        rows_to_check = (2, 4, 8, 16, 64, 512, 2048)
+        if chip == "applegpu_g17s_c40":
+            rows_to_check += (9, 12, 15, 17, 24, 25, 32, 33, 48)
         for (n, k), quantizations in shapes.items():
             for bits, group in quantizations:
                 face = affine.tile_face(bits, group, mx.bfloat16)
-                for rows in (2, 4, 8, 16, 64, 512, 2048):
+                for rows in rows_to_check:
                     if not any(
                         tuning.lookup(
                             route,
@@ -795,14 +798,18 @@ def test_every_in_tree_entry_is_current(tmp_path):
                 if (span is not None and span[1] is not None)
                 else max(4096, (span[0] if span and span[0] else 17))
             )
-            assert entry.params.is_legal(
-                face,
-                entry.key["k"],
-                entry.key["n"],
-                sample_m,
-                chip,
-                dtype=entry.key["dtype"],
-            ), f"illegal in-tree entry on {chip}: {entry}"
+            endpoints = {sample_m}
+            if span is not None and span[0] is not None:
+                endpoints.add(span[0])
+            for rows in endpoints:
+                assert entry.params.is_legal(
+                    face,
+                    entry.key["k"],
+                    entry.key["n"],
+                    rows,
+                    chip,
+                    dtype=entry.key["dtype"],
+                ), f"illegal in-tree entry on {chip} at {rows} rows: {entry}"
     assert tuning.stale_entries([tuning._V1], faces) == []
 
 

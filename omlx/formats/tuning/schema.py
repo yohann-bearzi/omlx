@@ -287,17 +287,58 @@ class DenseTilePolicy:
                 "bfloat16",
             ):
                 return False
-            if self.sched in ("register", "packed_register", "register_fp32"):
-                valid_wm = (4, 8) if self.sched == "packed_register" else (8,)
+            if self.sched == "packed_register":
                 return (
                     self.bm in (8, 16)
                     and self.bn in (16, 32)
                     and self.bk in (64, 128)
-                    and self.wm in valid_wm
+                    and self.wm in (4, 8)
                     and self.wn == self.split_k == 1
                     and self.gx == self.pad_bytes == 0
                     and self.wm * self.bm * self.bn * 4 + kernels.table_bytes(face)
                     <= _THREADGROUP_BYTES
+                )
+            if self.sched in ("register", "register_fp32"):
+                compact = (
+                    self.sched == "register"
+                    and self.bn == 32
+                    and self.wm > 1
+                    and (
+                        (
+                            self.bk == 64
+                            and (self.bm >= 32 or (self.bm == 16 and self.wm != 8))
+                        )
+                        or (self.bk == 128 and self.bm == 16 and self.wm == 2)
+                    )
+                )
+                if self.compensated_bf16 and (
+                    self.sched != "register" or compact or self.bm > 16 or self.wm != 8
+                ):
+                    return False
+                tg = (
+                    (self.wm - 1) * 16 * self.bn * 4
+                    if compact
+                    else self.wm * self.bm * self.bn * 4
+                )
+                return (
+                    (
+                        (self.bm == 8 and self.bn in (16, 32) and self.wm == 8)
+                        or (
+                            self.bm == 16
+                            and self.bn in (16, 32)
+                            and self.wm in (2, 4, 8)
+                        )
+                        or (
+                            self.sched == "register"
+                            and self.bm in (32, 48)
+                            and self.bn == 32
+                            and self.wm in (2, 4, 8)
+                        )
+                    )
+                    and self.bk in (64, 128)
+                    and self.wn == self.split_k == 1
+                    and self.gx == self.pad_bytes == 0
+                    and tg + kernels.table_bytes(face) <= _THREADGROUP_BYTES
                 )
             if not (
                 self.bm == 16 * self.wm
