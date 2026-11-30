@@ -132,6 +132,13 @@ _ROWS_BUCKETS = {
         (513, 1024, "513-1024"),
         (1025, 2048, "1025-2048"),
     ),
+    "sorted_gather": (
+        (1, 1024, "1-1024"),
+        (1025, 1536, "1025-1536"),
+        (1537, 3072, "1537-3072"),
+        (3073, 6144, "3073-6144"),
+        (6145, 12288, "6145-12288"),
+    ),
     "msg_tile": ((1, 4, "4"), (5, 6, "6"), (7, 8, "8")),
     "mma_tile": (
         (1, 8, "8"),
@@ -202,7 +209,7 @@ def current_chip() -> str:
     return f"{arch}_c{hardware.get_gpu_core_count() or 0}"
 
 
-def register_skeleton(route: str, text: str) -> None:
+def register_skeleton(route: str, text: str, *, variant: str | None = None) -> None:
     """The route's current skeleton template source, for staleness checks.
 
     A route the tuner cannot bucket must not register: a lookup for it would
@@ -214,11 +221,17 @@ def register_skeleton(route: str, text: str) -> None:
         )
     digest = hashlib.sha256(text.encode()).hexdigest()[:12]
     with _LOCK:
-        _SKELETON_DIGEST[route] = digest
+        _SKELETON_DIGEST[f"{route}/{variant}" if variant else route] = digest
 
 
-def skeleton_digest(route: str) -> str | None:
+def skeleton_digest(route: str, params=None) -> str | None:
     """The hash of the skeleton template the route emits today."""
+    if (
+        route in ("dense_tile", "sorted_gather")
+        and isinstance(params, DenseTilePolicy)
+        and params.skeleton_variant
+    ):
+        route = f"{route}/{params.skeleton_variant}"
     with _LOCK:
         return _SKELETON_DIGEST.get(route)
 
@@ -241,6 +254,31 @@ def table_profile(face) -> str:
     if size == 0:
         return "plain"
     return "lut_small" if size <= 256 else "lut_tg"
+
+
+_PACKED_SCHEDS = frozenset(
+    {
+        "packed_prefetch",
+        "packed_register",
+        "packed_qmv_nax",
+        "packed_register_fp32",
+        "packed_wide",
+    }
+)
+
+
+def policy_face(face, policy):
+    """The exact tile descriptor emitted for a measured policy."""
+    if isinstance(policy, DenseTilePolicy) and policy.sched in _PACKED_SCHEDS:
+        return face.staged
+    return face
+
+
+def _policy_digest(face, policy, digests):
+    effective = policy_face(face, policy)
+    if effective not in digests:
+        digests[effective] = face_digest(effective)
+    return digests[effective]
 
 
 @cache
@@ -604,10 +642,7 @@ def _lookup_best(
     """Return ``(params, rank)`` for the highest-specificity legal entry."""
     chip_id = current_chip() if chip is None else chip
     table = _index_for_chip(chip_id)
-    if not table.entries:
-        return None, (0, 0)
-    skeleton = skeleton_digest(route)
-    if skeleton is None:
+    if not table.entries or skeleton_digest(route) is None:
         return None, (0, 0)
     dtype_name = _dtype_name(dtype)
     candidates = (
@@ -631,20 +666,19 @@ def _lookup_best(
         n_bucket=_n_bucket(n),
         k_bucket=_k_bucket(k),
     )
-    digest: str | None = None
+    digests = {}
     best_rank = (0, 0)
     best_params = None
     for entry in candidates:
         rank = _matches(entry, query)
         if rank[0] == 0 or rank <= best_rank:
             continue
-        if entry.skeleton_sha256 != skeleton:
+        if entry.skeleton_sha256 != skeleton_digest(route, entry.params):
             continue
-        if entry.key.get("face_id") == face.key:
-            if digest is None:
-                digest = face_digest(face)
-            if entry.face_sha256 != digest:
-                continue
+        if entry.key.get("face_id") == face.key and entry.face_sha256 != _policy_digest(
+            face, entry.params, digests
+        ):
+            continue
         if not entry.params.is_legal(face, k, n, rows, chip_id, dtype=dtype):
             continue
         best_rank = rank
@@ -716,9 +750,8 @@ def stale_entries(dirs=None, faces=None) -> list[str]:
     that changed the face or skeleton.
     """
     faces = faces or {}
+    digests = {}
     stale = []
-    face_digests: dict[str, str] = {}
-    skeleton_digests: dict[str, str | None] = {}
     for entry_path in _TABLE_DIRS if dirs is None else dirs:
         base = Path(entry_path)
         if not base.exists():
@@ -731,18 +764,15 @@ def stale_entries(dirs=None, faces=None) -> list[str]:
                     route = entry.key.get("route")
                     face_id = entry.key.get("face_id")
                     where = f"{path.name}:{face_id}"
-                    if route not in skeleton_digests:
-                        skeleton_digests[route] = skeleton_digest(route)
-                    current = skeleton_digests[route]
+                    current = skeleton_digest(route, entry.params)
                     if current is None or entry.skeleton_sha256 != current:
                         stale.append(f"{where}: skeleton_sha256")
                         continue
                     face = faces.get(face_id)
-                    if face is not None:
-                        if face_id not in face_digests:
-                            face_digests[face_id] = face_digest(face)
-                        if entry.face_sha256 != face_digests[face_id]:
-                            stale.append(f"{where}: face_sha256")
+                    if face is not None and entry.face_sha256 != _policy_digest(
+                        face, entry.params, digests
+                    ):
+                        stale.append(f"{where}: face_sha256")
     return stale
 
 

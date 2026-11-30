@@ -11,7 +11,18 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
-from omlx.formats import ApplyRead, Dot, DotReads, Table, tuning
+from omlx.formats import (
+    ApplyRead,
+    Dot,
+    DotReads,
+    Table,
+    affine,
+    mxfp,
+    tile_dense,
+    tile_gather,
+    tuning,
+    verify_skeleton,
+)
 from omlx.formats.tuning import schema
 
 CHIP = "applegpu_g17s_c1"
@@ -313,14 +324,135 @@ def test_lookup_is_thread_safe_and_reads_a_table_once(tmp_path, monkeypatch):
     assert len(reads) <= 1
 
 
+@pytest.mark.parametrize("chip", ["applegpu_g15d_c80", "applegpu_g17s_c40"])
+def test_v41_shapes_present_in_tuning_tables(monkeypatch, chip):
+    monkeypatch.setattr(tuning, "_TABLE_DIRS", [tuning._V1])
+    tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_REGISTER_TEXT, variant="register_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._NAX_PACKED_TEXT, variant="packed_prefetch"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._NAX_BF16_TEXT, variant="register_bf16"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_PACKED_WIDE_TEXT, variant="packed_wide"
+    )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._STEEL_PACKED_REGISTER_TEXT,
+        variant="packed_register_fp32",
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._NAX_PACKED_REGISTER_TEXT, variant="packed_register"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._NAX_PACKED_QMV_TEXT, variant="packed_qmv_nax"
+    )
+    tuning.register_skeleton("sorted_gather", tile_gather._BLOCK_SKELETON_TEXT)
+    tuning.register_skeleton(
+        "sorted_gather",
+        tile_gather._BLOCK_STEEL_REGISTER_TEXT,
+        variant="steel_register_fp32",
+    )
+    tuning.register_skeleton(
+        "sorted_gather",
+        tile_gather._BLOCK_STEEL_REPLAY_TEXT,
+        variant="steel_register_replay",
+    )
+    tuning.register_skeleton(
+        "sorted_gather", tile_gather._BLOCK_BF16_TEXT, variant="register_bf16"
+    )
+    tuning.register_skeleton(
+        "sorted_gather", tile_gather._BLOCK_FP32_TEXT, variant="register_fp32"
+    )
+    tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
+    tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
+    dense = (
+        (1280, 5120),
+        (512, 5120),
+        (32768, 1280),
+        (4096, 1280),
+        (5120, 8192),
+        (2304, 5120),
+        (5120, 2304),
+        (25600, 6144),
+        (5120, 15360),
+    )
+    cells = [
+        (mxfp._tile(8), 8, 32, n, k, rows, ("dense_tile", "mma_tile", "msg_tile"))
+        for n, k in dense
+        for rows in (2, 4, 8, 16, 64, 512, 2048)
+    ]
+    expert_faces = [(mxfp._tile(4), 4, 32)]
+    expert_faces.extend(
+        (affine.tile_face(b, 64, mx.bfloat16), b, 64) for b in (2, 3, 4)
+    )
+    cells.extend(
+        (face, bits, group, n, k, rows, ("sorted_gather",))
+        for face, bits, group in expert_faces
+        for n, k in ((2304, 5120), (5120, 2304))
+        for rows in (1024, 1536, 3072, 6144, 12288)
+    )
+    missing = []
+    for face, bits, group, n, k, rows, routes in cells:
+        query = dict(
+            dtype="bf16", bits=bits, group=group, n=n, k=k, rows=rows, chip=chip
+        )
+        if not any(tuning.lookup(route, face, **query) for route in routes):
+            missing.append((face.key, n, k, rows))
+    assert missing == []
+
+
 def test_every_in_tree_entry_is_current(tmp_path):
     # Re-register all live skeletons (fresh_tuner swaps in a dummy digest) and
     # validate every shipped entry's skeleton_sha256, face_sha256, and legality
     # against all shipped faces.
-    from omlx.formats import affine, tile_dense, verify_skeleton
     from omlx.patches import qwen35_moe_routed_decode as routed
 
     tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_REGISTER_TEXT, variant="register_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._NAX_PACKED_TEXT, variant="packed_prefetch"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._NAX_BF16_TEXT, variant="register_bf16"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_PACKED_WIDE_TEXT, variant="packed_wide"
+    )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._STEEL_PACKED_REGISTER_TEXT,
+        variant="packed_register_fp32",
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._NAX_PACKED_REGISTER_TEXT, variant="packed_register"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._NAX_PACKED_QMV_TEXT, variant="packed_qmv_nax"
+    )
+    tuning.register_skeleton("sorted_gather", tile_gather._BLOCK_SKELETON_TEXT)
+    tuning.register_skeleton(
+        "sorted_gather",
+        tile_gather._BLOCK_STEEL_REGISTER_TEXT,
+        variant="steel_register_fp32",
+    )
+    tuning.register_skeleton(
+        "sorted_gather",
+        tile_gather._BLOCK_STEEL_REPLAY_TEXT,
+        variant="steel_register_replay",
+    )
+    tuning.register_skeleton(
+        "sorted_gather", tile_gather._BLOCK_BF16_TEXT, variant="register_bf16"
+    )
+    tuning.register_skeleton(
+        "sorted_gather", tile_gather._BLOCK_FP32_TEXT, variant="register_fp32"
+    )
     tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
     tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
     routed._ensure_tuning_registered()
@@ -331,6 +463,9 @@ def test_every_in_tree_entry_is_current(tmp_path):
         for gs in (32, 64, 128)
         for face in (affine.tile_face(bits, gs, dt),)
     }
+    for bits in (4, 8):
+        face = mxfp._tile(bits)
+        faces[face.key] = face
     vpt_shell = _FACE_SHELL.replace("};", "  __OMLX_READ_APPLY__ { return 0; }\n};")
     vpt_reads = DotReads(apply=ApplyRead())
     profile_faces = {
@@ -436,6 +571,18 @@ def test_dense_tile_params_decode_and_reject_bad_geometry(tmp_path):
         schema.params_from_json(
             "dense_tile", {"backend": "steel", "bm": 64, "bn": 64, "bk": 48}
         )
+
+
+def test_sorted_gather_accepts_an_eight_row_steel_block():
+    face = mxfp._tile(4)
+    params = dict(backend="steel", bm=8, bn=32, bk=64, wm=1, wn=2, gx=8)
+    geometry = (face, 5120, 2304, 1536, "applegpu_g15d_c80")
+    sorted_tile = schema.params_from_json("sorted_gather", params)
+    assert sorted_tile.is_legal(*geometry)
+    assert not schema.params_from_json("dense_tile", params).is_legal(*geometry)
+    assert not replace(sorted_tile, split_k=2).is_legal(*geometry)
+    assert not replace(sorted_tile, sched="db").is_legal(*geometry)
+    assert not sorted_tile.is_legal(*geometry, dtype=mx.uint16)
 
 
 def test_lookup_accepts_mlx_dtypes(tmp_path):
@@ -2667,3 +2814,52 @@ def test_m5_b8g64_three_row_entry_grouped_with_small_rows():
         and key.get("dtype") == "bf16"
     )
     assert three > small
+
+
+def test_packed_dense_policies_round_trip_and_validate():
+    m3 = "applegpu_g15d_c80"
+    m5 = "applegpu_g17s_c40"
+    face = mxfp._tile(8)
+    wide = tuning.DenseTilePolicy("steel", 4, 16, 32, 4, 2, sched="packed_wide")
+    assert wide.skeleton_variant == "packed_wide"
+    assert tuning.policy_face(face, wide) == face.staged
+    assert wide.is_legal(face, 512, 64, 4, m3, mx.bfloat16)
+    assert wide.is_legal(face, 512, 64, 4, m5, mx.bfloat16)
+    assert not tuning.DenseTilePolicy(
+        "steel", 4, 8, 32, 4, 2, sched="packed_wide"
+    ).is_legal(face, 512, 64, 4, m3, mx.bfloat16)
+
+    reg_fp32 = tuning.DenseTilePolicy(
+        "steel", 16, 8, 128, 16, 1, sched="packed_register_fp32"
+    )
+    assert reg_fp32.skeleton_variant == "packed_register_fp32"
+    assert tuning.policy_face(face, reg_fp32) == face.staged
+    assert reg_fp32.is_legal(face, 512, 64, 16, m3, mx.bfloat16)
+
+    nax_reg = tuning.DenseTilePolicy(
+        "nax", 8, 16, 128, 8, 1, sched="packed_register", compensated_bf16=True
+    )
+    assert nax_reg.skeleton_variant == "packed_register"
+    assert tuning.policy_face(face, nax_reg) == face.staged
+    assert nax_reg.is_legal(face, 512, 64, 8, m5, mx.bfloat16)
+    assert not nax_reg.is_legal(face, 512, 64, 8, m3, mx.bfloat16)
+
+    nax_qmv = tuning.DenseTilePolicy("nax", 16, 32, 128, 4, 1, sched="packed_qmv_nax")
+    assert nax_qmv.skeleton_variant == "packed_qmv_nax"
+    assert tuning.policy_face(face, nax_qmv) == face.staged
+    assert nax_qmv.is_legal(face, 512, 64, 16, m5, mx.bfloat16)
+    assert not nax_qmv.is_legal(face, 512, 64, 16, m3, mx.bfloat16)
+
+    for pol in (wide, reg_fp32, nax_reg, nax_qmv):
+        raw = {
+            "backend": pol.backend,
+            "bm": pol.bm,
+            "bn": pol.bn,
+            "bk": pol.bk,
+            "wm": pol.wm,
+            "wn": pol.wn,
+            "split_k": pol.split_k,
+            "sched": pol.sched,
+            "compensated_bf16": pol.compensated_bf16,
+        }
+        assert tuning.schema.params_from_json("dense_tile", raw) == pol

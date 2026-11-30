@@ -10,19 +10,25 @@ from threading import Barrier
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+
+from omlx.formats import mxfp, testing, tile_dense, tile_gather
+from omlx.formats.linear import FormatLinear, FormatSwitchLinear
+from omlx.formats.tuning import DenseTilePolicy
+from omlx.formats.tuning.schema import SortedGatherPolicy
+from omlx.patches import m5_gather_qmm_nax as nax
+from omlx.patches.format_load import loading
+from tests.test_formats_linear import _composed, _pair, _x
 from tests.test_formats_tile_prefill import (
+    _NAX,
+    _TILE,
+    _rows,
     _stack,
     _tile_toy,
+    _want,
     needs_nax,
     needs_steel,
 )
 from tests.test_formats_tile_prefill import toy as toy
-
-from omlx.formats import testing, tile_dense
-from omlx.formats.linear import FormatLinear
-from omlx.patches import m5_gather_qmm_nax as nax
-from omlx.patches.format_load import loading
-from tests.test_formats_linear import _composed, _pair, _x
 from tests.test_qwen35_moe_routed_decode import _same_bits
 
 
@@ -527,13 +533,367 @@ def test_steel_dense_grid_limit_uses_the_number_of_rows(monkeypatch):
         layer(mx.broadcast_to(x, (2**30, 256)))
 
 
+def test_compensated_splitk_rounds_across_a_bf16_midpoint():
+    partials = mx.array([1, 2**-8, 2**-25, 0, 0, 0, 0, 0], mx.float32)
+    signs = mx.array([1, -1], mx.float32)
+    actual = tile_dense._splitk_accum(
+        partials[:, None] * signs, (2,), mx.bfloat16, compensated_bf16=True
+    )
+    expected = mx.array([1 + 2**-7, -1 - 2**-7], mx.bfloat16)
+    assert _same_bits(actual, expected)
+
+
+def test_m3_dense_prefill_rounds_the_sum_of_all_eight_partitions():
+    n, k, rows = 1280, 5120, 64
+    weight = mx.full((n, k // 4), 0x38383838, mx.uint32)
+    scales = mx.full((n, k // 32), 127, mx.uint8)
+    x = mx.zeros((rows, k), mx.bfloat16)
+    x[:, :: k // 8] = mx.array([1, 2**-8, 2**-25, 0, 0, 0, 0, 0], mx.bfloat16)
+    with testing.verified("deepseek_v41"):
+        layer = FormatLinear("mxfp8", 8, 32, k, {"weight": weight, "scales": scales})
+        plan = tile_dense.build_plan(
+            layer, tensor_units=False, chip="applegpu_g15d_c80"
+        )
+        actual = tile_dense.project(plan, x)
+    assert _same_bits(actual, mx.full((rows, n), 1 + 2**-7, mx.bfloat16))
+
+
+@needs_nax
+def test_register_tile_rounds_the_sum_of_all_eight_simdgroups():
+    k, n, rows = 512, 16, 8
+    weight = mx.full((n, k // 4), 0x38383838, mx.uint32)
+    scales = mx.full((n, k // 32), 127, mx.uint8)
+    x = mx.zeros((rows, k), mx.bfloat16)
+    x[:, ::64] = mx.array([1, 2**-8, 2**-25, 0, 0, 0, 0, 0], mx.bfloat16)
+    policy = DenseTilePolicy(
+        "nax", 8, 16, 64, 8, 1, sched="register", compensated_bf16=True
+    )
+    layer = FormatLinear("mxfp8", 8, 32, k, {"weight": weight, "scales": scales})
+    plan = tile_dense.build_plan(layer, tensor_units=True, chip="applegpu_g17s_c40")
+    actual = tile_dense._launch(
+        tile_dense._kernel(plan.face, policy), policy, x, plan.operands
+    )
+    assert _same_bits(actual, mx.full((rows, n), 1 + 2**-7, mx.bfloat16))
+
+
+@needs_nax
+def test_packed_prefetch_preserves_extreme_group_scales():
+    k, n, rows = 64, 32, 32
+    weight = mx.full((n, k // 4), 0x38383838, mx.uint32)
+    exponents = mx.array([9, 127, 247, 254] * (n // 4), mx.uint8)
+    scales = mx.broadcast_to(exponents[:, None], (n, k // 32))
+    layer = FormatLinear("mxfp8", 8, 32, k, {"weight": weight, "scales": scales})
+    x = mx.zeros((rows, k), mx.bfloat16)
+    x[:, 0] = 1
+    policy = DenseTilePolicy("nax", 32, 32, 64, 2, 1, sched="packed_prefetch")
+    face = layer.fmt.tile(layer, k, n)
+    y = tile_dense._launch(
+        tile_dense._kernel(face, policy), policy, x, (weight, scales)
+    )
+    expected = mx.array([2.0**-118, 1, 2.0**120, 2.0**127] * (n // 4), mx.bfloat16)
+    assert _same_bits(y, mx.broadcast_to(expected, (rows, n)))
+
+
+@pytest.mark.parametrize(
+    "rows,bm,wm,wn",
+    [(2, 2, 2, 1), (4, 4, 1, 1), (4, 4, 4, 2)],
+)
+def test_packed_wide_matches_exact_mxfp8_and_affine_faces(rows, bm, wm, wn):
+    k, n = 512, 32
+    bn = 2 * wm * wn
+    policy = DenseTilePolicy("steel", bm, bn, 32, wm, wn, sched="packed_wide")
+    assert policy.is_legal(mxfp._tile(8), k, n, rows, "applegpu_g15d_c80", mx.bfloat16)
+    mx.random.seed(131 + rows * 7 + wn)
+    weight, scales = mx.quantize(
+        mx.random.normal((n, k)).astype(mx.bfloat16),
+        bits=8,
+        group_size=32,
+        mode="mxfp8",
+    )
+    layer = FormatLinear("mxfp8", 8, 32, k, {"weight": weight, "scales": scales})
+    raw_x = mx.random.normal((rows * k + 1,)).astype(mx.bfloat16)
+    x = raw_x[1:].reshape(rows, k)
+    face = layer.fmt.tile(layer, k, n)
+    actual = tile_dense._launch(
+        tile_dense._kernel(face, policy), policy, x, (weight, scales)
+    )
+    want = mx.quantized_matmul(x, weight, scales, bits=8, group_size=32, mode="mxfp8")
+    assert _same_bits(actual, want)
+
+    # Extreme group scales (subnormal e=0 and high e=254) stay exact.
+    w_one = mx.full((n, k // 4), 0x38383838, mx.uint32)
+    exponents = mx.array([9, 127, 247, 254] * (n // 4), mx.uint8)
+    sc_ext = mx.broadcast_to(exponents[:, None], (n, k // 32))
+    x_one = mx.zeros((rows, k), mx.bfloat16)
+    x_one[:, 0] = 1
+    y_ext = tile_dense._launch(
+        tile_dense._kernel(face, policy), policy, x_one, (w_one, sc_ext)
+    )
+    exp_ext = mx.array([2.0**-118, 1, 2.0**120, 2.0**127] * (n // 4), mx.bfloat16)
+    assert _same_bits(y_ext, mx.broadcast_to(exp_ext, (rows, n)))
+
+    _, aff_layer = _pair(k, n, bits=4)
+    aff_face = aff_layer.fmt.tile(aff_layer, k, n)
+    aff_ops = (aff_layer.weight, aff_layer.scales, aff_layer.biases)
+    aff_got = tile_dense._launch(
+        tile_dense._kernel(aff_face, policy), policy, x, aff_ops
+    )
+    w_dec = mx.dequantize(
+        *aff_ops, group_size=aff_layer.group_size, bits=4, dtype=mx.float32
+    )
+    ref = (x.astype(mx.float32) @ w_dec.T).astype(mx.bfloat16)
+    assert mx.allclose(aff_got, ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("rows,bm,bn,wm", [(8, 8, 16, 4), (16, 16, 8, 16)])
+def test_packed_register_fp32_matches_mxfp8_and_affine(rows, bm, bn, wm):
+    k, n = 512, 32
+    policy = DenseTilePolicy("steel", bm, bn, 128, wm, 1, sched="packed_register_fp32")
+    assert policy.is_legal(mxfp._tile(8), k, n, rows, "applegpu_g15d_c80", mx.bfloat16)
+    mx.random.seed(151 + rows)
+    weight, scales = mx.quantize(
+        mx.random.normal((n, k)).astype(mx.bfloat16),
+        bits=8,
+        group_size=32,
+        mode="mxfp8",
+    )
+    layer = FormatLinear("mxfp8", 8, 32, k, {"weight": weight, "scales": scales})
+    x = mx.random.normal((rows, k)).astype(mx.bfloat16)
+    face = layer.fmt.tile(layer, k, n)
+    actual = tile_dense._launch(
+        tile_dense._kernel(face, policy), policy, x, (weight, scales)
+    )
+    w_dec = mx.dequantize(
+        weight, scales, bits=8, group_size=32, mode="mxfp8", dtype=mx.float32
+    )
+    ref = (x.astype(mx.float32) @ w_dec.T).astype(mx.bfloat16)
+    assert mx.allclose(actual, ref, rtol=1e-2, atol=1e-2)
+
+    _, aff_layer = _pair(k, n, bits=4)
+    aff_face = aff_layer.fmt.tile(aff_layer, k, n)
+    aff_ops = (aff_layer.weight, aff_layer.scales, aff_layer.biases)
+    aff_got = tile_dense._launch(
+        tile_dense._kernel(aff_face, policy), policy, x, aff_ops
+    )
+    aff_ref = (
+        x.astype(mx.float32)
+        @ mx.dequantize(
+            *aff_ops, group_size=aff_layer.group_size, bits=4, dtype=mx.float32
+        ).T
+    ).astype(mx.bfloat16)
+    assert mx.allclose(aff_got, aff_ref, rtol=1e-2, atol=1e-2)
+
+
+@needs_nax
+@pytest.mark.parametrize("comp", [False, True])
+def test_packed_register_nax_matches_exact_dot_and_midpoint(comp):
+    k, n, rows = 512, 16, 8
+    weight = mx.full((n, k // 4), 0x38383838, mx.uint32)
+    scales = mx.full((n, k // 32), 127, mx.uint8)
+    x = mx.zeros((rows, k), mx.bfloat16)
+    x[:, ::64] = mx.array([1, 2**-8, 2**-25, 0, 0, 0, 0, 0], mx.bfloat16)
+    policy = DenseTilePolicy(
+        "nax", 8, 16, 64, 8, 1, sched="packed_register", compensated_bf16=comp
+    )
+    layer = FormatLinear("mxfp8", 8, 32, k, {"weight": weight, "scales": scales})
+    face = layer.fmt.tile(layer, k, n)
+    actual = tile_dense._launch(
+        tile_dense._kernel(face, policy), policy, x, (weight, scales)
+    )
+    if comp:
+        assert _same_bits(actual, mx.full((rows, n), 1 + 2**-7, mx.bfloat16))
+    else:
+        assert mx.allclose(actual, mx.full((rows, n), 1.0, mx.bfloat16), rtol=2e-2)
+
+
+@needs_nax
+@pytest.mark.parametrize("rows,bn,wm", [(16, 32, 4), (16, 32, 8), (12, 64, 4)])
+def test_packed_qmv_nax_matches_mxfp8_and_affine(rows, bn, wm):
+    k, n = 512, 64
+    policy = DenseTilePolicy("nax", 16, bn, 128, wm, 1, sched="packed_qmv_nax")
+    assert policy.is_legal(mxfp._tile(8), k, n, rows, "applegpu_g17s_c40", mx.bfloat16)
+    mx.random.seed(171 + rows + wm)
+    weight, scales = mx.quantize(
+        mx.random.normal((n, k)).astype(mx.bfloat16),
+        bits=8,
+        group_size=32,
+        mode="mxfp8",
+    )
+    layer = FormatLinear("mxfp8", 8, 32, k, {"weight": weight, "scales": scales})
+    x_buf = mx.random.normal((rows, k + 1)).astype(mx.bfloat16)
+    x = x_buf[:, :k]
+    x_unaligned = x_buf[:, 1:]
+    face = layer.fmt.tile(layer, k, n)
+    for inp in (x, x_unaligned):
+        actual = tile_dense._launch(
+            tile_dense._kernel(face, policy), policy, inp, (weight, scales)
+        )
+        want = mx.quantized_matmul(
+            inp, weight, scales, bits=8, group_size=32, mode="mxfp8"
+        )
+        assert _same_bits(actual, want)
+
+    ext_w = mx.full((n, k // 4), 0x38383838, mx.uint32)
+    exponents = mx.array([9, 127, 247, 254] * (n // 4), mx.uint8)
+    ext_s = mx.broadcast_to(exponents[:, None], (n, k // 32))
+    x_one = mx.zeros((rows, k), mx.bfloat16)
+    x_one[:, 0] = 1
+    ext_y = tile_dense._launch(
+        tile_dense._kernel(face, policy), policy, x_one, (ext_w, ext_s)
+    )
+    expected = mx.array([2.0**-118, 1, 2.0**120, 2.0**127] * (n // 4), mx.bfloat16)
+    assert _same_bits(ext_y, mx.broadcast_to(expected, (rows, n)))
+
+    _, aff_layer = _pair(k, n, bits=4)
+    aff_face = aff_layer.fmt.tile(aff_layer, k, n)
+    aff_ops = (aff_layer.weight, aff_layer.scales, aff_layer.biases)
+    aff_got = tile_dense._launch(
+        tile_dense._kernel(aff_face, policy), policy, x, aff_ops
+    )
+    aff_ref = (
+        x.astype(mx.float32)
+        @ mx.dequantize(
+            *aff_ops, group_size=aff_layer.group_size, bits=4, dtype=mx.float32
+        ).T
+    ).astype(mx.bfloat16)
+    assert mx.allclose(aff_got, aff_ref, rtol=1e-2, atol=1e-2)
+
+
+@needs_nax
+@pytest.mark.parametrize("bm,wm,split_k", [(64, 4, 1), (128, 8, 1), (64, 4, 2)])
+def test_packed_prefetch_nax_preserves_extreme_scales_and_unaligned_views(
+    bm, wm, split_k
+):
+    k, n, rows = 128, 64, 130
+    weight = mx.full((n, k // 4), 0x38383838, mx.uint32)
+    exponents = mx.array([9, 127, 247, 254] * (n // 4), mx.uint8)
+    scales = mx.broadcast_to(exponents[:, None], (n, k // 32))
+    layer = FormatLinear("mxfp8", 8, 32, k, {"weight": weight, "scales": scales})
+    x_aligned = mx.zeros((rows, k), mx.bfloat16)
+    x_aligned[:, 0] = 1
+    x_pad = mx.zeros((rows, k + 1), mx.bfloat16)
+    x_pad[:, 1] = 1
+    policy = DenseTilePolicy(
+        "nax",
+        bm,
+        64,
+        64,
+        wm,
+        1,
+        split_k=split_k,
+        sched="packed_prefetch",
+        compensated_bf16=split_k > 1,
+    )
+    face = layer.fmt.tile(layer, k, n)
+    assert policy.is_legal(face, k, n, rows, "applegpu_g17s_c40", mx.bfloat16)
+    expected = mx.array([2.0**-118, 1, 2.0**120, 2.0**127] * (n // 4), mx.bfloat16)
+    for inp in (x_aligned, x_pad[:, 1:]):
+        y = tile_dense._launch(
+            tile_dense._kernel(face, policy), policy, inp, (weight, scales)
+        )
+        assert _same_bits(y, mx.broadcast_to(expected, (rows, n)))
+
+    _, aff_layer = _pair(k, n, bits=4)
+    aff_face = aff_layer.fmt.tile(aff_layer, k, n)
+    aff_ops = (aff_layer.weight, aff_layer.scales, aff_layer.biases)
+    aff_got = tile_dense._launch(
+        tile_dense._kernel(aff_face, policy), policy, x_aligned, aff_ops
+    )
+    aff_ref = (
+        x_aligned.astype(mx.float32)
+        @ mx.dequantize(
+            *aff_ops, group_size=aff_layer.group_size, bits=4, dtype=mx.float32
+        ).T
+    ).astype(mx.bfloat16)
+    assert mx.allclose(aff_got, aff_ref, rtol=1e-2, atol=1e-2)
+
+
+@needs_nax
+def test_paired_register_blocks_round_across_a_bf16_midpoint():
+    k, n, rows = 512, 16, 8
+    weight = mx.full((1, n, k // 4), 0x38383838, mx.uint32)
+    scales = mx.full((1, n, k // 32), 127, mx.uint8)
+    x = mx.zeros((rows, 1, k), mx.bfloat16)
+    x[:, :, ::64] = mx.array([1, 2**-8, 2**-25, 0, 0, 0, 0, 0], mx.bfloat16)
+    ids = mx.zeros((rows,), mx.uint32)
+    policy = DenseTilePolicy(
+        "nax", 8, 16, 64, 8, 1, sched="register", compensated_bf16=True
+    )
+    layer = FormatSwitchLinear("mxfp8", 8, 32, k, {"weight": weight, "scales": scales})
+    kernel = tile_gather.block_kernel(layer.fmt.tile(layer, k, n), policy, True)
+    actual = tile_gather.launch_blocks(kernel, x, [(weight, scales)] * 2, ids, policy)
+    assert _same_bits(actual, mx.full((rows, 1, 2 * n), 1 + 2**-7, mx.bfloat16))
+
+
+def test_sorted_register_preserves_the_affine_weight_residual():
+    k, n, rows = 128, 16, 8
+    weight = mx.full((1, n, k // 8), 0x21, mx.uint32)
+    scales = mx.ones((1, n, k // 64), mx.bfloat16)
+    biases = mx.full(scales.shape, 2**-8, mx.bfloat16)
+    tensors = {"weight": weight, "scales": scales, "biases": biases}
+    layer = FormatSwitchLinear("affine", 4, 64, k, tensors)
+    x = mx.zeros((rows, 1, k), mx.bfloat16)
+    x[:, :, :2] = mx.array([2, -1], mx.bfloat16)
+    policy = SortedGatherPolicy(
+        "nax" if _NAX else "steel",
+        8,
+        16,
+        128,
+        8 if _NAX else 1,
+        1,
+        sched="register_fp32",
+    )
+    kernel = tile_gather.block_kernel(layer.fmt.tile(layer, k, n), policy, False)
+    ids = mx.zeros((rows,), mx.uint32)
+    actual = tile_gather.launch_blocks(
+        kernel, x, [(weight, scales, biases)], ids, policy
+    )
+    assert _same_bits(actual, mx.full((rows, 1, n), 2**-8, mx.bfloat16))
+
+
+def test_sorted_register_rounds_affine_midpoints_on_both_sides():
+    k, n, rows = 128, 32, 8
+    weight = mx.zeros((1, n, k // 8), mx.uint32)
+    scales = mx.ones((1, n, k // 64), mx.bfloat16)
+    layer = FormatSwitchLinear(
+        "affine", 4, 64, k, {"weight": weight, "scales": scales, "biases": scales}
+    )
+    x = mx.zeros((rows, 1, k), mx.bfloat16)
+    x[:, :, :3] = mx.array([1, 2**-8, 2**-25], mx.bfloat16)
+    policy = SortedGatherPolicy(
+        "steel", 8, 16, 128, 2, 1, sched="register_fp32", compensated_bf16=True
+    )
+    kernel = tile_gather.block_kernel(layer.fmt.tile(layer, k, n), policy, True)
+    ids = mx.zeros((rows,), mx.uint32)
+    actual = tile_gather.launch_blocks(
+        kernel, x, [(weight, scales, scales), (weight, scales, -scales)], ids, policy
+    )
+    positive = mx.full((rows, 1, n), 1 + 2**-7, mx.bfloat16)
+    assert _same_bits(actual, mx.concatenate((positive, -positive), axis=-1))
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_sorted_expert_blocks_project_each_matrix_through_its_tile(toy, paired):
+    k, n = 256, 64
+    face = _tile_toy("expert_blocks")
+    toy(face)
+    stacks = [_stack(n, k, seed) for seed in range(1 + paired)]
+    x, ids = _rows(k)
+    x = mx.eye(k, dtype=x.dtype)[mx.arange(ids.size) % k, None, :]
+    policy = (
+        DenseTilePolicy("nax", 32, 32, 64, 2, 1, sched="prefetch", gx=8)
+        if _NAX
+        else DenseTilePolicy("steel", 32, 32, 32, 1, 2, gx=8)
+    )
+    kernel = tile_gather.block_kernel(face, policy, paired)
+    operands = [(stack["codes"], stack["group_scales"]) for stack in stacks]
+    actual = tile_gather.launch_blocks(kernel, x, operands, ids, policy)
+    expected = mx.concatenate([_want(stack, x, ids) for stack in stacks], axis=-1)
+    assert actual.dtype == expected.dtype and _same_bits(actual, expected)
+
+
 @needs_steel
 def test_failed_dense_steel_proof_leaves_the_sorted_stack_available(toy, monkeypatch):
-    from tests.test_formats_tile_prefill import _TILE, _rows, _want
-
-    from omlx.formats import tile_gather
-    from omlx.formats.linear import FormatSwitchLinear
-
     k, n = 256, 64
     fmt = toy(_tile_toy("separate_steel_proofs"))
     tensors = _stack(n, k, seed=43)

@@ -859,7 +859,6 @@ def _trace_route_candidates(
     """Mirror ``tuning._lookup_best`` + ``tile_dense._resolve_cell`` filters."""
     k, n = layer.input_dims, layer.output_dims
     table = tuning._index_for_chip(chip)
-    skeleton = tuning.skeleton_digest(route_name)
     dtype_name = tuning._dtype_name(dtype)
     entries = (
         table.by_key.get((route_name, dtype_name, layer.bits, layer.group_size), ())
@@ -880,7 +879,7 @@ def _trace_route_candidates(
         n_bucket=tuning._n_bucket(n),
         k_bucket=tuning._k_bucket(k),
     )
-    digest: str | None = None
+    digests = {}
     best_rank = (0, 0)
     best_params = None
     best_idx = -1
@@ -897,14 +896,14 @@ def _trace_route_candidates(
             else f"bucket({ek['n_bucket']},{ek['k_bucket']})"
         )
         reasons: list[str] = []
+        skeleton = tuning.skeleton_digest(route_name, entry.params)
         if skeleton is None or entry.skeleton_sha256 != skeleton:
             reasons.append(
                 f"skeleton_sha256 stale (entry={entry.skeleton_sha256}, "
                 f"current={skeleton})"
             )
         if ek.get("face_id") == table_face.key:
-            if digest is None:
-                digest = tuning.face_digest(table_face)
+            digest = tuning._policy_digest(table_face, entry.params, digests)
             if entry.face_sha256 != digest:
                 reasons.append(
                     f"face_sha256 stale (entry={entry.face_sha256}, current={digest})"
@@ -1483,9 +1482,9 @@ def _explain_dense_row(
             eff = tile_dense._effective_policy(route.policy, k, n)
             split_k, _ = tile_dense._split_k_geometry(k, eff.bk, eff.split_k)
             prefix = (
-                tile_dense._nax_body(eff.interleaved_weights)[0]
+                tile_dense._nax_body(eff.interleaved_weights, eff.skeleton_variant)[0]
                 if route.backend == "nax"
-                else "omlx_steel_dense"
+                else tile_dense._steel_body(eff.sched)[0]
             )
             return RowRouteTrace(
                 rows=r,
@@ -2421,9 +2420,6 @@ def _lookup_forced_dense_policy(
     table = tuning._index_for_chip(chip)
     if not table.entries:
         return None
-    skeleton = tuning.skeleton_digest("dense_tile")
-    if skeleton is None:
-        return None
     dtype_name = tuning._dtype_name(dtype)
     candidates = (
         table.by_key.get(("dense_tile", dtype_name, bits, group), ())
@@ -2446,7 +2442,7 @@ def _lookup_forced_dense_policy(
         n_bucket=tuning._n_bucket(n),
         k_bucket=tuning._k_bucket(k),
     )
-    digest: str | None = None
+    digests = {}
     best_rank = (0, 0)
     best_params: DenseTilePolicy | None = None
     for entry in candidates:
@@ -2456,11 +2452,10 @@ def _lookup_forced_dense_policy(
         rank = tuning._matches(entry, query)
         if rank[0] == 0 or rank <= best_rank:
             continue
-        if entry.skeleton_sha256 != skeleton:
+        if entry.skeleton_sha256 != tuning.skeleton_digest("dense_tile", params):
             continue
         if entry.key.get("face_id") == table_face.key:
-            if digest is None:
-                digest = tuning.face_digest(table_face)
+            digest = tuning._policy_digest(table_face, entry.params, digests)
             if entry.face_sha256 != digest:
                 continue
         if not params.is_legal(actual_face, k, n, rows, chip, dtype, tail=True):
@@ -2717,50 +2712,32 @@ def dump_metal(
         if mlx_hdr is None:
             raise RuntimeError(f"MLX {chosen_route} headers unavailable")
         mlx_route_headers = mlx_hdr
+        face = tuning.policy_face(face, eff)
         matrices = _make_matrices(face, target_selects=target_selects)
         input_names = tuple(["x", *matrices.add("w", face)])
-        skeleton_digest = tuning.skeleton_digest("dense_tile")
-        split_k_val, k_part_val = tile_dense._split_k_geometry(k, eff.bk, eff.split_k)
-        n_cols = (n + eff.bn - 1) // eff.bn
-        n_rows = (rows + eff.bm - 1) // eff.bm
+        skeleton_digest = tuning.skeleton_digest("dense_tile", eff)
+        split_k_val, _ = tile_dense._split_k_geometry(k, eff.bk, eff.split_k)
         out_shape = (split_k_val, rows, n) if split_k_val > 1 else out_shape_default
         out_dtype = mx.float32 if split_k_val > 1 else dt
         out_specs = [("y", _metal_type(out_dtype), out_shape)]
 
         if chosen_route == "nax":
-            prefix, skeleton_header = tile_dense._nax_body(eff.interleaved_weights)
+            prefix, skeleton_header = tile_dense._nax_body(
+                eff.interleaved_weights, eff.skeleton_variant
+            )
             kernel_name = f"{prefix}_{face.key}"
-            skeleton_body = tile_dense._NAX_SOURCE
+            skeleton_body = tile_dense._nax_source(eff.skeleton_variant)
             staged = matrices.staged_bytes
-            if staged:
+            if staged and eff.skeleton_variant in (None, "packed_prefetch"):
                 skeleton_body = skeleton_body.replace(
                     "PAD / sizeof(T)];",
                     f"(PAD > {staged} ? PAD - {staged} : 0) / sizeof(T)];",
                 )
             template, grid, threadgroup = tile_dense._nax_spec(eff, k, n, rows, dt)
         else:
-            kernel_name = f"omlx_steel_dense_{face.key}"
-            skeleton_header = tile_dense._STEEL_HEADER
-            skeleton_body = tile_dense._STEEL_SOURCE
-            tgp = eff.wm * eff.wn * 32
-            cache_p = eff.param_staging is tuning.ParamStaging.GROUP_STEPS_COUNTER
-            template = [
-                ("T", dt),
-                ("K", k),
-                ("BM", eff.bm),
-                ("BN", eff.bn),
-                ("BK", eff.bk),
-                ("WM", eff.wm),
-                ("WN", eff.wn),
-                ("ALIGN_N", eff.align_n),
-                ("VEC_STORE", eff.vec_store),
-                ("CACHE_P", cache_p),
-                ("X_NREADS", eff.x_nreads),
-                ("SPLIT_K", split_k_val),
-                ("K_PART", k_part_val),
-            ]
-            grid = (tgp * n_cols, n_rows, split_k_val)
-            threadgroup = (tgp, 1, 1)
+            prefix, skeleton_header, skeleton_body = tile_dense._steel_body(eff.sched)
+            kernel_name = f"{prefix}_{face.key}"
+            template, grid, threadgroup, _ = tile_dense._steel_spec(eff, k, n, rows, dt)
         input_specs = [
             ("x", mtype_x, x_shape, _addr_space(x_shape)),
             *_operand_specs(layer, "w", face),
@@ -3867,15 +3844,28 @@ def _register_raw_names_for_layer(
     if not is_switch:
         tile_face = formats.tile(layer, k, n)
         if tile_face is not None:
-            variants: tuple[tuple[str, bool, str], ...] = (
-                (
-                    ("nax", False, tile_dense._nax_body(False)[0]),
-                    ("nax", True, tile_dense._nax_body(True)[0]),
-                    ("steel", False, "omlx_steel_dense"),
-                )
-                if tensor_units
-                else (("steel", False, "omlx_steel_dense"),)
-            )
+            variants = [
+                ("nax", interleaved, tile_dense._nax_body(interleaved)[0])
+                for interleaved in ((False, True) if tensor_units else ())
+            ]
+            variants.append(("steel", False, tile_dense._steel_body("steel")[0]))
+            plan = layer._dense_tile(layer._keep())
+            if plan is not None:
+                for variant in sorted(
+                    {
+                        route.policy.skeleton_variant
+                        for schedule in plan.schedules.values()
+                        for route in schedule
+                        if route.backend in ("nax", "steel")
+                        and route.policy.skeleton_variant
+                    }
+                ):
+                    prefix = (
+                        tile_dense._nax_body(False, variant)[0]
+                        if variant in tile_dense._NAX_VARIANTS
+                        else tile_dense._steel_body(variant)[0]
+                    )
+                    variants.append((variant, False, prefix))
             for backend, interleaved, prefix in variants:
                 with tile_dense._lock:
                     mm = (

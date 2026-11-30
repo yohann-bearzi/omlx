@@ -36,7 +36,7 @@ import threading
 import types
 import weakref
 from contextvars import ContextVar
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from functools import cache, cached_property
 from importlib.metadata import EntryPoint, entry_points
 
@@ -479,6 +479,15 @@ class Tile(_Face):
     ``docs/quant-formats.md`` specifies: a row's cursor that reads a group's
     parameters and runs of 8 codes, and gives each weight as a float32.
     """
+
+    staged_source: str = field(default="", kw_only=True, repr=False)
+
+    @cached_property
+    def staged(self) -> Tile:
+        """The face whose reader stages packed weight runs."""
+        if self.staged_source:
+            return replace(self, source=self.staged_source, staged_source="")
+        return self
 
     __hash__ = _Face.__hash__
 

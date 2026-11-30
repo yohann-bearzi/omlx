@@ -9,8 +9,10 @@ from functools import cache
 
 import mlx.core as mx
 
+from ..patches import m5_gather_qmm_nax as nax
 from ..patches.m5_gather_qmm_nax import _read_mlx_headers
-from . import Tile, kernels
+from . import Tile, kernels, tile_dense, tuning
+from .tuning import DenseTilePolicy
 
 logger = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -178,5 +180,300 @@ def launch(mm, x, operands, indices):
         ),
         threadgroup=(64, 1, 1),
         output_shapes=[(rows, 1, n)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+_EXPERT_MATRIX = """
+template <typename F>
+struct ExpertMatrix {
+  static constant constexpr int CONTRACT = F::CONTRACT;
+  F matrix;
+  size_t first_row;
+
+  template <int K> struct Runs {
+    using Reader = typename F::template Runs<K>;
+    using Codes = typename Reader::Codes;
+    using P = typename Reader::P;
+    static constant constexpr int RUN = Reader::RUN, GROUP = Reader::GROUP;
+    const Reader reader;
+
+    Runs(ExpertMatrix m, size_t row) : reader(m.matrix, m.first_row + row) {}
+    P params(int group) const { return reader.params(group); }
+    Codes fetch(int run) const { return reader.fetch(run); }
+    static float weight(thread const P& p, thread const Codes& q, int i) {
+      return Reader::weight(p, q, i);
+    }
+  };
+};
+"""
+
+_BLOCK_SOURCE = """
+    const uint2 pos = threadgroup_position_in_grid.xy;
+    constexpr uint columns = N / BN * MATRICES;
+    const uint block = GX ? pos.y / columns * GX + pos.x : pos.y;
+    if (block >= count[0]) return;
+    const uint tile = GX ? pos.y % columns : pos.x;
+    const uint side = tile / (N / BN);
+    const uint4 desc = ((const device uint4*)tiles)[block];
+    const uint3 gid = uint3(tile % (N / BN), 0, 0);
+    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    ExpertMatrix<FACE> matrix = {MATRIX, size_t(desc.y) * N};
+    const device T* xp = x + size_t(desc.x) * K;
+    device T* yp = y + size_t(desc.x) * (N * MATRICES) + side * N;
+"""
+
+_BLOCK_STEEL_SETUP = """
+    constexpr int stride = BK + 16 / sizeof(T);
+    threadgroup T xs[BM * stride], ws[BN * stride];
+"""
+
+_BLOCK_STEEL_PROJECT = """    omlx_steel_dense::dense_steel<T, T, K, BM, BN, BK, WM, WN, true, false, true, READS>(
+        xp, matrix, yp, desc.z, N * MATRICES, 0, K / BK, xs, ws, gid, sg, lane);
+"""
+
+_BLOCK_STEEL = _BLOCK_STEEL_SETUP + _BLOCK_STEEL_PROJECT
+_BLOCK_SHORT_ROWS = "".join(f"""
+    if constexpr (BM > {height} && {height} % (8 * WM) == 0 &&
+                  {height} % (32 * WM * WN / (BK / READS)) == 0) {{
+      if (desc.z <= {height}) {{
+{_BLOCK_STEEL_PROJECT.replace("K, BM,", f"K, {height},")}        return;
+      }}
+    }}
+""" for height in (8, 16))
+
+_BLOCK_STEEL_REGISTER = """
+    threadgroup float parts[(WM > 1 ? WM - 1 : 1) * BM * BN];
+    omlx_steel_dense::register_mma_fp32<T, K, BM, BN, WM>(
+        matrix, xp, yp, desc.z, N * MATRICES, parts, gid, sg, lane);
+"""
+
+_BLOCK_STEEL_REPLAY_HEADER = (
+    tile_dense._COMPENSATED_BF16_HEADER
+    + r"""
+template <typename T, typename R, int K>
+inline bfloat recompute_bf16_dot(thread const R& weights, const device T* x, uint lane) {
+  float hi = 0.f, lo = 0.f;
+  for (int run = lane; run < K / R::RUN; run += 32) {
+    const auto scale = weights.params(run * R::RUN / R::GROUP);
+    const auto codes = weights.fetch(run);
+    #pragma unroll
+    for (int i = 0; i < R::RUN; i++) {
+      float a = float(x[run * R::RUN + i]);
+      float b = R::weight(scale, codes, i);
+      volatile float prod = a * b;
+      volatile float total = hi + prod;
+      lo += omlx_sum_error(hi, prod, total) + metal::fma(a, b, -prod);
+      hi = total;
+    }
+  }
+  #pragma unroll
+  for (ushort off = 16; off; off >>= 1) {
+    float h = simd_shuffle_xor(hi, off);
+    float l = simd_shuffle_xor(lo, off);
+    volatile float t = hi + h;
+    lo = (lo + l) + omlx_sum_error(hi, h, t);
+    hi = t;
+  }
+  volatile float t = hi + lo;
+  uint word = as_type<uint>(float(t));
+  if ((word & 0xffffu) == 0x8000u) {
+    float err = omlx_sum_error(hi, lo, t);
+    if (err != 0.f) return as_type<bfloat>(ushort((word >> 16) + ((word >> 31) == (as_type<uint>(err) >> 31))));
+  }
+  return bfloat(t);
+}
+"""
+    + tile_dense._STEEL_REGISTER_FUNCTION.substitute(store=r"""      STEEL_PRAGMA_UNROLL
+      for (short t = 0; t < TN; ++t) {
+        int col = y_col + fm + 8 * t;
+        float value = C[t][mt][j];
+        float midpoint = as_type<float>((as_type<uint>(value) & 0xffff0000u) | 0x8000u);
+        bool near = r < rows && value == midpoint;
+        T rounded = T(value);
+        uint mask = simd_or(near ? (1u << lane) : 0u);
+        while (mask) {
+          uint src = ctz(mask);
+          R reader(w, size_t(simd_shuffle(col, src)));
+          int rr = simd_shuffle(r, src);
+          T exact = recompute_bf16_dot<T, R, K>(reader, x + size_t(rr) * K, lane);
+          if (lane == src) rounded = exact;
+          mask &= mask - 1;
+        }
+        if (r < rows) y[size_t(r) * n + col] = rounded;
+      }""")
+)
+
+_BLOCK_PREFETCH = """
+    threadgroup T ws[2 * BN * STRIDE];
+    omlx_nax_dense::prefetch_tile<T, T, K, BM, BN, BK, WM, STRIDE, 1>(
+        matrix, xp, yp, desc.z, N * MATRICES, ws, gid, sg, lane);
+"""
+
+_BLOCK_REGISTER_TEMPLATE = """
+    threadgroup float4 partials[8 * BM * (BN / 4)];
+    omlx_nax_dense::register_tile<T, K, BM, BN, BK, RESIDUAL>(
+        matrix, xp, yp, desc.z, N * MATRICES, partials, gid, sg, lane);
+"""
+
+
+_BLOCK_REGISTER = _BLOCK_REGISTER_TEMPLATE.replace("RESIDUAL", "false")
+_BLOCK_REGISTER_FP32 = _BLOCK_REGISTER_TEMPLATE.replace("RESIDUAL", "true")
+
+
+def _block_matrix_source(face_type: str, paired: bool) -> str:
+    return _BLOCK_SOURCE.replace("FACE", face_type).replace(
+        "{MATRIX,", "{side ? up : gate," if paired else "{gate,"
+    )
+
+
+_BLOCK_SKELETON_TEXT = "\0".join(
+    (
+        nax._SCAN_HEADER,
+        nax._SCAN_SOURCE,
+        _EXPERT_MATRIX,
+        _block_matrix_source("F", False),
+        _block_matrix_source("F", True),
+        tile_dense._STEEL_HEADER,
+        _BLOCK_STEEL,
+        _BLOCK_SHORT_ROWS,
+        tile_dense._nax_body(True)[1],
+        _BLOCK_PREFETCH,
+        _BLOCK_REGISTER,
+    )
+)
+tuning.register_skeleton("sorted_gather", _BLOCK_SKELETON_TEXT)
+_BLOCK_STEEL_REGISTER_TEXT = "\0".join(
+    (_BLOCK_SKELETON_TEXT, tile_dense._STEEL_REGISTER_HEADER, _BLOCK_STEEL_REGISTER)
+)
+tuning.register_skeleton(
+    "sorted_gather", _BLOCK_STEEL_REGISTER_TEXT, variant="steel_register_fp32"
+)
+_BLOCK_STEEL_REPLAY_TEXT = "\0".join(
+    (_BLOCK_SKELETON_TEXT, _BLOCK_STEEL_REPLAY_HEADER, _BLOCK_STEEL_REGISTER)
+)
+tuning.register_skeleton(
+    "sorted_gather", _BLOCK_STEEL_REPLAY_TEXT, variant="steel_register_replay"
+)
+_BLOCK_BF16_TEXT = _BLOCK_SKELETON_TEXT + "\0" + tile_dense._NAX_BF16_HEADER
+tuning.register_skeleton("sorted_gather", _BLOCK_BF16_TEXT, variant="register_bf16")
+_BLOCK_FP32_TEXT = _BLOCK_BF16_TEXT + "\0" + _BLOCK_REGISTER_FP32
+tuning.register_skeleton("sorted_gather", _BLOCK_FP32_TEXT, variant="register_fp32")
+
+
+@cache
+def _build_blocks(face, schedule, interleaved, paired, short_rows):
+    matrices = kernels.Matrices()
+    inputs = ["x", *matrices.add("gate", face)]
+    if paired:
+        inputs.extend(matrices.add("up", face))
+    if schedule in ("steel_register_fp32", "steel_register_replay"):
+        headers = _headers()
+        body = (
+            _BLOCK_STEEL_REPLAY_HEADER
+            if schedule == "steel_register_replay"
+            else tile_dense._STEEL_REGISTER_HEADER
+        )
+        call = _BLOCK_STEEL_REGISTER
+    elif schedule == "steel":
+        headers = _headers()
+        body = tile_dense._STEEL_HEADER
+        call = (
+            _BLOCK_STEEL_SETUP + _BLOCK_SHORT_ROWS + _BLOCK_STEEL_PROJECT
+            if short_rows
+            else _BLOCK_STEEL
+        )
+    else:
+        headers = tile_dense._nax_headers()
+        reduction = "register_bf16" if schedule == "register_fp32" else schedule
+        _, body = tile_dense._nax_body(interleaved, reduction)
+        call = {
+            "prefetch": _BLOCK_PREFETCH,
+            "register": _BLOCK_REGISTER,
+            "register_bf16": _BLOCK_REGISTER,
+            "register_fp32": _BLOCK_REGISTER_FP32,
+        }[schedule]
+    if headers is None:
+        return None
+    source = _block_matrix_source(face.type, paired)
+    tag = "_short" if short_rows else ""
+    return mx.fast.metal_kernel(
+        name=f"omlx_gather_block_{schedule}_{int(interleaved)}_{int(paired)}_{face.key}{tag}",
+        input_names=[*inputs, "tiles", "count"],
+        output_names=["y"],
+        header=headers + matrices.header + body + _EXPERT_MATRIX,
+        source=matrices.declarations + source + call,
+    )
+
+
+def block_kernel(face: Tile, policy: DenseTilePolicy, paired: bool):
+    """Build a sorted block projection over one matrix or a gate/up pair."""
+    schedule = policy.skeleton_variant or policy.sched
+    if policy.backend == "steel" and schedule not in (
+        "steel_register_fp32",
+        "steel_register_replay",
+    ):
+        schedule = "steel"
+    with _lock:
+        return _build_blocks(
+            face,
+            schedule,
+            policy.interleaved_weights,
+            paired,
+            schedule == "steel" and policy.bm > 8,
+        )
+
+
+def launch_blocks(mm, x, operands, indices, policy: DenseTilePolicy):
+    """Project sorted expert blocks into one or two adjacent output matrices."""
+    if not 1 <= len(operands) <= 2 or not operands[0] or operands[0][0].ndim != 3:
+        raise ValueError("sorted gather requires one or two expert matrices")
+    if len(operands) == 2 and any(
+        a.shape != b.shape or a.dtype != b.dtype for a, b in zip(*operands, strict=True)
+    ):
+        raise ValueError("paired expert matrices must have the same layout")
+    if x.ndim != 3 or x.shape[1] != 1 or indices.shape != (x.shape[0],):
+        raise ValueError("sorted gather requires one input row per expert index")
+    rows, _, k = x.shape
+    experts, n = operands[0][0].shape[:2]
+    bm, bn, bk = policy.bm, policy.bn, policy.bk
+    if (
+        indices.dtype != mx.uint32
+        or x.dtype not in (mx.bfloat16, mx.float16)
+        or not 8 <= rows < 2**31
+        or not 1 <= experts <= nax._MAX_EXPERTS
+        or not n
+        or not k
+        or n % bn
+        or k % bk
+        or policy.split_k != 1
+    ):
+        raise ValueError("unsupported sorted gather geometry")
+    tiles, count, max_tiles = nax._tiles(
+        nax._get_kernel("scan"), indices, experts, bm, {}
+    )
+    columns = n // bn * len(operands)
+    gx = policy.gx
+    threads = 32 * policy.wm * policy.wn
+    grid_y = (max_tiles + gx - 1) // gx * columns if gx else max_tiles
+    return mm(
+        inputs=[x, *(array for matrix in operands for array in matrix), tiles, count],
+        template=[
+            ("T", x.dtype),
+            ("K", k),
+            ("N", n),
+            ("BM", bm),
+            ("BN", bn),
+            ("BK", bk),
+            ("WM", policy.wm),
+            ("WN", policy.wn),
+            ("READS", policy.x_nreads),
+            ("GX", gx),
+            ("MATRICES", len(operands)),
+            ("STRIDE", bk + policy.row_pad),
+        ],
+        grid=((gx or columns) * threads, grid_y, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(rows, 1, n * len(operands))],
         output_dtypes=[x.dtype],
     )[0]

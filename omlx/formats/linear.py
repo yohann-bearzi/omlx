@@ -35,7 +35,7 @@ import mlx.nn as nn
 
 from .. import formats
 from ..patches.module_cache import cached_per_module
-from . import Dot, Tile, kernels, tile_dense, transforms
+from . import Dot, Tile, kernels, tile_dense, tile_gather, transforms, tuning
 
 logger = logging.getLogger(__name__)
 
@@ -1854,6 +1854,12 @@ class _FormatLayer(nn.Module):
 
     _STACK = 0  # the axes ahead of one matrix's, in each of its tensors
 
+    def __init_subclass__(cls, *, transformed_from=None):
+        super().__init_subclass__()
+        if transformed_from is not None:
+            transformed_from._transformed_type = cls
+            cls._transformed_type = cls
+
     def __init__(
         self,
         fmt: formats.QuantFormat | str,
@@ -1982,13 +1988,12 @@ class _FormatLayer(nn.Module):
             self["bias"] = bias
         self.freeze()
         if has_transform:
-            transformed = _TRANSFORMED_LAYER_CLASS.get(type(self))
-            if transformed is not None:
-                self.__class__ = transformed
-            elif type(self) not in _TRANSFORMED_LAYER_CLASSES:
+            transformed = vars(type(self)).get("_transformed_type")
+            if transformed is None:
                 raise TypeError(
                     f"{type(self).__name__} does not support transformed format {mode!r}"
                 )
+            self.__class__ = transformed
 
     def _load_dtype(self, name: str, expected):
         """The dtype ``name`` loads as: ``expected``, or None for a stored
@@ -2731,6 +2736,88 @@ class FormatSwitchLinear(_FormatLayer):
                 y = mx.where(inside, part, y)
         return y
 
+    def _block_route(self, kept, dtype, rows):
+        key = ("sorted_blocks", dtype)
+        routes = kept._slots.get(key)
+        if routes is None:
+            face = formats.tile(self, self.input_dims, self.output_dims)
+            schedule = []
+            if face is not None and face.exact_for(dtype):
+                chip = tuning.current_chip()
+                operands = tuple(self[n] for n in (kept.weight_key, *face.tensors))
+                low = 8
+                for high in tuning.row_bounds("sorted_gather", chip=chip):
+                    if high < low:
+                        continue
+                    policy = tuning.lookup(
+                        "sorted_gather",
+                        face,
+                        dtype=dtype,
+                        bits=self.bits,
+                        group=self.group_size,
+                        n=self.output_dims,
+                        k=self.input_dims,
+                        rows=high,
+                        chip=chip,
+                    )
+                    if policy is not None:
+                        schedule.append((low, high, (face, policy, operands)))
+                    low = high + 1
+            routes = kept._slots.setdefault(key, tuple(schedule))
+        return next((entry for lo, hi, entry in routes if lo <= rows <= hi), None)
+
+    def _sorted_blocks(self, x, indices, kept, other=None):
+        rows = indices.size
+        if (
+            indices.dtype != mx.uint32
+            or indices.shape != (rows,)
+            or x.shape != (rows, 1, self.input_dims)
+            or x.dtype not in (mx.bfloat16, mx.float16)
+            or not 8 <= rows < 2**31
+            or not 1 <= self.num_experts <= tile_gather.nax._MAX_EXPERTS
+            or mx.default_device() == mx.cpu
+        ):
+            return None
+        route = self._block_route(kept, x.dtype, rows)
+        if route is None:
+            return None
+        face, policy, operands = route
+        matrices = [operands]
+        if other is not None:
+            if (self.input_dims, self.output_dims, self.num_experts) != (
+                other.input_dims,
+                other.output_dims,
+                other.num_experts,
+            ):
+                return None
+            peer = other._keep()
+            if kept.bias is not None or peer.bias is not None:
+                return None
+            second = other._block_route(peer, x.dtype, rows)
+            if second is None or second[:2] != route[:2]:
+                return None
+            if any(
+                a.dtype != b.dtype or a.shape != b.shape
+                for a, b in zip(operands, second[2], strict=True)
+            ):
+                return None
+            key = kept.tx[2] if kept.tx is not None else None
+            peer_key = peer.tx[2] if peer.tx is not None else None
+            if key != peer_key:
+                return None
+            if kept.tx is not None:
+                x = transforms.prepare_bound(kept.tx, x)
+            matrices.append(second[2])
+        key = ("block_kernel", policy, other is not None)
+        kernel = kept._slots.get(key, _UNBUILT)
+        if kernel is _UNBUILT:
+            kernel = kept._slots.setdefault(
+                key, tile_gather.block_kernel(face, policy, other is not None)
+            )
+        if kernel is None:
+            return None
+        return tile_gather.launch_blocks(kernel, x, matrices, indices, policy)
+
     def _sorted_tile(self, kept: _Kept) -> _Tile | None:
         """The sorted tile, built once; None where the layer's format has no
         face this GPU's tile kernel takes. It dies with the record."""
@@ -2798,8 +2885,13 @@ class FormatSwitchLinear(_FormatLayer):
         if kept is None or kept.weight is not self[kept.weight_key]:
             kept = self._keep()
         plan, bias = kept.plan, kept.bias
-        y = None
-        if sorted_indices and plan is not None and _sorts(plan, x, indices):
+        y = self._sorted_blocks(x, indices, kept) if sorted_indices else None
+        if (
+            y is None
+            and sorted_indices
+            and plan is not None
+            and _sorts(plan, x, indices)
+        ):
             tile = self._sorted_tile(kept)
             # The graph captures the schedule, which depends on both stack
             # dimensions even for an identical activation and index shape.
@@ -2872,7 +2964,9 @@ class _TransformedMixin:
         return x if kept.tx is None else transforms.prepare_bound(kept.tx, x)
 
 
-class _TransformedFormatLinear(_TransformedMixin, FormatLinear):
+class _TransformedFormatLinear(
+    _TransformedMixin, FormatLinear, transformed_from=FormatLinear
+):
     """``FormatLinear`` bound at construction for formats declaring an input
     transform."""
 
@@ -2889,7 +2983,7 @@ class _TransformedFormatLinear(_TransformedMixin, FormatLinear):
         return FormatLinear.__call__(self, x)
 
 
-class _TransformedFormatEmbedding(FormatEmbedding):
+class _TransformedFormatEmbedding(FormatEmbedding, transformed_from=FormatEmbedding):
     """``FormatEmbedding`` bound at construction for formats declaring an
     input transform."""
 
@@ -2901,7 +2995,9 @@ class _TransformedFormatEmbedding(FormatEmbedding):
         return rows.reshape(*ids.shape, self.dims)
 
 
-class _TransformedFormatSwitchLinear(_TransformedMixin, FormatSwitchLinear):
+class _TransformedFormatSwitchLinear(
+    _TransformedMixin, FormatSwitchLinear, transformed_from=FormatSwitchLinear
+):
     """``FormatSwitchLinear`` bound at construction for formats declaring an
     input transform."""
 
@@ -2973,11 +3069,5 @@ class _TransformedFormatSwitchLinear(_TransformedMixin, FormatSwitchLinear):
         return FormatSwitchLinear.__call__(self, x, indices, sorted_indices)
 
 
-_TRANSFORMED_LAYER_CLASS = {
-    FormatLinear: _TransformedFormatLinear,
-    FormatSwitchLinear: _TransformedFormatSwitchLinear,
-    FormatEmbedding: _TransformedFormatEmbedding,
-}
-_TRANSFORMED_LAYER_CLASSES = frozenset(_TRANSFORMED_LAYER_CLASS.values())
 _LINEAR_CLASSES = (FormatLinear, _TransformedFormatLinear)
 _SWITCH_CLASSES = (FormatSwitchLinear, _TransformedFormatSwitchLinear)

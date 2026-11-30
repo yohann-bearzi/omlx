@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from omlx import formats
-from omlx.formats import QuantFormat, testing
+from omlx.formats import QuantFormat, debug, testing, tile_gather, transforms, tuning
 from omlx.formats.kernels import Matrices
 from omlx.formats.linear import FormatLinear
 from omlx.formats.mxfp import MXFP4, MXFP8
@@ -920,3 +920,184 @@ def test_decode_layer_projection_faces(plugin):
             q = live_fused.wqb_rope_nb(faces, x[:b], cos, sin, config, mma=b >= 4)
         for value in (y, z, q):
             assert _same(value.reshape(b, n), ref[:b])
+
+
+@_GPU
+@pytest.mark.parametrize(
+    "mode,bits,group",
+    [
+        ("mxfp4", 4, 32),
+        ("affine", 2, 64),
+        ("affine", 3, 64),
+        ("affine", 4, 64),
+        ("oqh", 4, 128),
+        ("oqel", 4, 64),
+    ],
+)
+def test_sorted_expert_serves_gate_up_and_down(mode, bits, group, monkeypatch):
+    fmt = (
+        pytest.importorskip("omlx_oqel.format").FORMAT
+        if mode == "oqel"
+        else debug.load_format(mode)
+    )
+    rows, experts, k, n = 1024, 384, 256, 128
+    chip = tuning.current_chip()
+    lookup = tuning.lookup
+
+    def lookup_blocks(route, face, **key):
+        if route != "sorted_gather":
+            return lookup(route, face, **key)
+        if key["rows"] != rows:
+            return None
+        if chip.startswith("applegpu_g17"):
+            params = dict(
+                backend="nax", bm=8, bn=16, bk=64, wm=8, wn=1, sched="register"
+            )
+            if mode == "affine" and bits >= 3:
+                params.update(
+                    sched="register_fp32", bk=128 if bits == 4 and key["k"] == n else 64
+                )
+        else:
+            params = dict(
+                backend="steel",
+                bm=8,
+                bn=16,
+                bk=128,
+                wm=2 if bits == 3 else 1,
+                wn=1,
+                sched="register_fp32",
+                compensated_bf16=True,
+            )
+        return tuning.schema.params_from_json(route, params)
+
+    def projection(width, outputs, seed):
+        if mode == "mxfp4":
+            w = mx.random.normal((experts, outputs, width), key=mx.random.key(seed))
+            packed, scales = mx.quantize(
+                w.astype(mx.bfloat16) * 0.025, group_size=group, bits=bits, mode=mode
+            )
+            data = {"weight": packed, "scales": scales}
+        else:
+            layer = debug.make_layer(
+                fmt,
+                bits=bits,
+                group_size=group,
+                k=width,
+                n=outputs,
+                experts=experts,
+                realistic_weights=True,
+                seed=seed,
+            )
+            data = {
+                name: layer[name] for name in fmt.layout(width, outputs, bits, group)
+            }
+        return V41FormatSwitchLinear(fmt, bits, group, width, data)
+
+    with testing.verified("deepseek_v41"):
+        expert = language.Expert.__new__(language.Expert)
+        nn.Module.__init__(expert)
+        expert._limit = 10
+        expert.w1, expert.w3 = projection(k, n, 91), projection(k, n, 175)
+        expert.w2 = projection(n, k, 36)
+        if mode == "oqh":
+            expert.w3["oqh_signs"] = expert.w1["oqh_signs"]
+        expert.eval()
+
+    monkeypatch.setattr(tuning, "lookup", lookup_blocks)
+    captured = []
+    launch = tile_gather.launch_blocks
+
+    def observe(kernel, value, matrices, indices, policy):
+        result = launch(kernel, value, matrices, indices, policy)
+        captured.append((len(matrices), value, result))
+        return result
+
+    monkeypatch.setattr(tile_gather, "launch_blocks", observe)
+    ids = np.sort(np.random.default_rng(85).integers(0, experts, rows, dtype=np.uint32))
+    idx = mx.array(ids)
+    x = quantize_activation(
+        mx.random.normal((rows, 1, k), key=mx.random.key(374)).astype(mx.bfloat16)
+    )
+    weights = mx.random.uniform(shape=(rows,), key=mx.random.key(809)).astype(
+        mx.bfloat16
+    )
+    result = expert(x, idx, weights, sorted_indices=True, input_quantized=True)
+    assert [count for count, _, _ in captured] == [2, 1]
+    gate, up = mx.split(captured[0][2], 2, axis=-1)
+    activation = language.quantize_swiglu_activation(
+        gate, up, weights, x.dtype, expert._limit
+    )
+    assert _same(result, captured[1][2])
+    expert.w2.quantize_input = False
+    try:
+        unquant_out = expert(x, idx, weights, sorted_indices=True, input_quantized=True)
+        g32 = mx.minimum(gate.astype(mx.float32), expert._limit)
+        u32 = mx.clip(up.astype(mx.float32), -expert._limit, expert._limit)
+        y_unquant = (nn.silu(g32) * u32 * weights[..., None, None]).astype(x.dtype)
+        want_unquant = expert.w2(y_unquant, idx, sorted_indices=True)
+    finally:
+        expert.w2.quantize_input = True
+    assert _same(unquant_out, want_unquant)
+
+    for layer, value, served, actual in (
+        (expert.w1, x, captured[0][1], gate),
+        (expert.w3, x, captured[0][1], up),
+        (expert.w2, activation, captured[1][1], result),
+    ):
+        bound = transforms.bind(layer)
+        prepared = value if bound is None else bound[0].apply(value, *bound[1])
+        assert _same(prepared, served)
+        if mode in ("mxfp4", "affine"):
+            args = [layer.weight, layer.scales]
+            if mode == "affine":
+                args.append(layer.biases)
+            stock = mx.gather_qmm(
+                prepared,
+                *args,
+                rhs_indices=idx,
+                group_size=group,
+                bits=bits,
+                mode=mode,
+                sorted_indices=True,
+            )
+            if mode == "affine":
+                args = [args[0], *(v.astype(mx.float32) for v in args[1:])]
+            physical = mx.dequantize(
+                *args, group_size=group, bits=bits, mode=mode, dtype=mx.float32
+            )
+        else:
+            tensors = {
+                key: layer[key]
+                for key in fmt.layout(layer.input_dims, layer.output_dims, bits, group)
+            }
+            physical = fmt.decode(tensors, bits, group)
+            stock = mx.gather_mm(
+                prepared,
+                physical.astype(value.dtype).swapaxes(-2, -1),
+                rhs_indices=idx,
+                sorted_indices=True,
+            )
+            if mode == "oqh":
+                physical = fmt.decode(
+                    tensors | {"rscale": tensors["rscale"].astype(mx.float32)},
+                    bits,
+                    group,
+                )
+        source = np.asarray(prepared[:, 0].astype(mx.float32)).astype(np.float64)
+        matrix = np.asarray(physical.astype(mx.float32))
+        exact = np.empty((rows, layer.output_dims), dtype=np.float64)
+        for index in np.unique(ids):
+            lo, hi = np.searchsorted(ids, [index, index + 1])
+            exact[lo:hi] = source[lo:hi] @ matrix[index].astype(np.float64).T
+        scale = np.maximum(np.frexp(exact)[1] - 8, -133)
+        for reference in (
+            exact.astype(np.float32).astype(np.float64),
+            np.ldexp(np.rint(np.ldexp(exact, -scale)), scale),
+        ):
+            denom = np.linalg.norm(reference)
+            candidate_error, stock_error = (
+                np.linalg.norm(np.asarray(y[:, 0].astype(mx.float32)) - reference)
+                / denom
+                for y in (actual, stock)
+            )
+            assert candidate_error <= 1.05 * stock_error + 1e-6

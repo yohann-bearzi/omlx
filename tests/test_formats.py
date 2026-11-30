@@ -1188,6 +1188,7 @@ def test_kernel_keys_distinguish_each_field_of_the_concrete_face(kind):
         "dtypes": (mx.float16,),
         "tables": (formats.Table("levels", mx.uint32, (1,)),),
         "shared": "// another implementation of the shared dot product",
+        "staged_source": another,
         "vpt": 8,
     }
     cache = {face: "first"}

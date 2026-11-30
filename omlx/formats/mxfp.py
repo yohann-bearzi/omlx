@@ -170,6 +170,79 @@ struct Dot {
 };
 """
 
+_DECODE4_RAW = {
+    8: """float2 p0 = pair(q[g]);
+        float2 p1 = pair(q[g] >> 8);
+        return float4(p0.x, p1.x, p0.y, p1.y);""",
+    4: """float2 p0 = pair(q);
+        float2 p1 = pair(q >> 4);
+        float2 p2 = pair(q >> 8);
+        float2 p3 = pair(q >> 12);
+        return g == 0 ? float4(p0.x, p1.x, p2.x, p3.x)
+                      : float4(p0.y, p1.y, p2.y, p3.y);""",
+}
+
+_STAGED_RUN = """
+    struct Staged {
+      using Codes = Packed;
+      using Scale = uchar;
+      static constant constexpr bool HAS_GROUP_SCALE = true;
+      static Codes fetch(thread const Runs& src, int run) { return src.w[run]; }
+      static Scale fetch_scale(thread const Runs& src, int g) { return src.s[g]; }
+      static P decode_scale(Scale e) {
+        uchar slow = e < 10u ? 1 : (e >= 255u - SHIFT ? 2 : 0);
+        uint bits = e == 255u
+            ? 0x7fc00000u
+            : ((slow == 0 ? e + SHIFT : slow == 1 ? e + SHIFT + 16u : e) << 23);
+        return {as_type<float>(bits), slow};
+      }
+      static bool is_slow(P p) { return bool(p.slow); }
+      static float4 decode4_raw(Packed q, short g) {
+        __DECODE4_RAW__
+      }
+      static float4 decode4_fast(P p, Packed q, short g) {
+        return decode4_raw(q, g) * p.factor;
+      }
+      static float scale_group(P p, float acc) {
+        if (__builtin_expect(bool(p.slow), 0)) {
+          return tile_slow(acc * p.factor, p.slow);
+        }
+        return acc * p.factor;
+      }
+      static float4 decode4(P p, Packed q, short g) {
+        float4 v = decode4_raw(q, g);
+        if (__builtin_expect(bool(p.slow), 0)) {
+          return float4(
+              tile_slow(v.x * p.factor, p.slow),
+              tile_slow(v.y * p.factor, p.slow),
+              tile_slow(v.z * p.factor, p.slow),
+              tile_slow(v.w * p.factor, p.slow));
+        }
+        return v * p.factor;
+      }
+      template <typename T> __attribute__((noinline)) static void rare(
+          threadgroup T* dst, P p, Packed q) {
+        vec<T, RUN> v;
+        for (int i=0;i<RUN;++i) {
+          uint word=__WORD__;
+          float a=pair(word >> (BITS*(i%HALF_WORD)))[(i/HALF_WORD)%2];
+          v[i]=T(tile_slow(a*p.factor,p.slow));
+        }
+        *(threadgroup vec<T,RUN>*)dst=v;
+      }
+      template <typename T> static void store_fast(threadgroup T* dst, P p, Packed q) {
+        float4 a = decode4_raw(q, 0) * p.factor;
+        float4 b = decode4_raw(q, 1) * p.factor;
+        vec<T, RUN> v = {T(a.x), T(a.y), T(a.z), T(a.w), T(b.x), T(b.y), T(b.z), T(b.w)};
+        *(threadgroup vec<T, RUN>*)dst = v;
+      }
+      template <typename T> static void store(threadgroup T* dst,P p,Packed q) {
+        if (__builtin_expect(bool(p.slow),0)) { rare(dst,p,q); return; }
+        store_fast(dst, p, q);
+      }
+    };
+"""
+
 _TILE = """
 __attribute__((noinline))
 float tile_slow(float w, uchar slow) {
@@ -208,7 +281,7 @@ struct Tile {
           : ((slow == 0 ? e + SHIFT : slow == 1 ? e + SHIFT + 16u : e) << 23);
       return {as_type<float>(bits), slow};
     }
-    static void unpack(Packed q, thread Codes& out) {
+__STAGED_RUN__    static void unpack(Packed q, thread Codes& out) {
       for (int i = 0; i < RUN; ++i) {
         uint word = __WORD__;
         out.values[i] = pair(word >> (BITS * (i % HALF_WORD)))[(i / HALF_WORD) % 2];
@@ -258,16 +331,24 @@ def _dot(bits, vpt, rows):
 @cache
 def _tile(bits):
     key = f"mxfp{bits}_tile"
+    word = "q[i / 4]" if bits == 8 else "q"
     code = _TILE.replace("__CODES__", "uint2" if bits == 8 else "uint").replace(
-        "__WORD__", "q[i / 4]" if bits == 8 else "q"
+        "__WORD__", word
     )
+    source = f"namespace {key} {{\n{_metal(bits)}{code}}}"
     return Tile(
         key,
-        f"namespace {key} {{\n{_metal(bits)}{code}}}",
+        source.replace("__STAGED_RUN__", ""),
         f"{key}::Tile",
         _TENSORS,
         _DTYPES,
         reads=TileReads(),
+        staged_source=source.replace(
+            "__STAGED_RUN__",
+            _STAGED_RUN.replace("__WORD__", word).replace(
+                "__DECODE4_RAW__", _DECODE4_RAW[bits]
+            ),
+        ),
     )
 
 

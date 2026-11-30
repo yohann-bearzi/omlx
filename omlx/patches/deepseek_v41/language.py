@@ -703,8 +703,18 @@ class Expert(nn.Module):
                 if self.w1.quantize_input and not input_quantized
                 else x
             )
-            gate = project_quantized(self.w1, inp)
-            up = project_quantized(self.w3, inp)
+            if (
+                sorted_indices
+                and indices is not None
+                and isinstance(self.w1, V41FormatSwitchLinear)
+                and isinstance(self.w3, V41FormatSwitchLinear)
+            ):
+                pair = self.w1._sorted_blocks(inp, indices, self.w1._keep(), self.w3)
+            if pair is None:
+                gate = project_quantized(self.w1, inp)
+                up = project_quantized(self.w3, inp)
+            else:
+                gate, up = mx.split(pair, 2, axis=-1)
         else:
             gate = project(self.w1, x)
             up = project(self.w3, x)

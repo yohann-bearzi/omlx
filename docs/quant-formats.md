@@ -199,6 +199,14 @@ architectures use the format layer's existing fallback.
 | `FormatSwitchLinear`, other calls with a dot face | one launch, one mat-vec per pair |
 | either, with no dot face that is exact for `x`'s dtype, or a K under 8; a switch layer, or a layer of a face of no `vpt`, with an N that is not a multiple of 8 | `decode`, then MLX's matmul. A switch layer decodes the matrices its indices name or, from as many indices as its stack has matrices, the stack once (then MLX's `gather_mm`). The bits are those of the MLX kernel the call lands on, not a pair's own. |
 
+A `sorted_gather` tuning entry selects the block kernel for a sorted vector of
+expert indices with one activation row per index. DeepSeek V4.1 can project
+gate and up in one launch when their tile face, geometry, operand layouts and
+input transform match. The weighted SwiGLU result is activation-quantized
+before the down projection. Each projection uses its own bound transform.
+A table interval applies to the chip, face, dtype and matrix dimensions in
+its key. Explicit row intervals use inclusive bounds.
+
 Above 16 rows a format's own dense route is the unified direct dense tile
 skeleton (`omlx/formats/tile_dense.py`), for a stock affine layer and a
 plugin's alike; the split-K partition route is gone. At layer construction

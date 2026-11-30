@@ -829,6 +829,10 @@ EXPECTED = {
         "read bits",
         "read group_size",
     ),
+    ("omlx/formats/linear.py", "FormatSwitchLinear._block_route"): (
+        "read bits",
+        "read group_size",
+    ),
     ("omlx/formats/linear.py", "_FormatLayer._decoded"): (
         "read bits",
         "read group_size",

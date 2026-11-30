@@ -10,7 +10,7 @@ touching Metal (specs/parity-skeletons.md; owner rules 27 and 28).
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from enum import Enum
 from typing import Any, Literal, get_origin, get_type_hints
 
@@ -96,9 +96,39 @@ class DenseTilePolicy:
     vec_store: bool = False
     pad_bytes: int = 0
     gx: int = 0
-    sched: Literal["seg", "db", "register", "prefetch"] = "seg"
+    sched: Literal[
+        "seg",
+        "db",
+        "register",
+        "packed_register",
+        "packed_qmv_nax",
+        "prefetch",
+        "packed_prefetch",
+        "register_fp32",
+        "packed_register_fp32",
+        "packed_wide",
+    ] = "seg"
     row_pad: int = 8
     interleaved_weights: bool = False
+    compensated_bf16: bool = False
+
+    _bm_alignment = 16
+
+    @property
+    def skeleton_variant(self) -> str | None:
+        """The separately measured emitter used by this policy."""
+        if self.sched in (
+            "register_fp32",
+            "packed_register_fp32",
+            "packed_wide",
+            "packed_prefetch",
+            "packed_register",
+            "packed_qmv_nax",
+        ):
+            return self.sched
+        if self.sched == "register" and self.compensated_bf16:
+            return "register_bf16"
+        return None
 
     def is_legal(
         self,
@@ -119,6 +149,11 @@ class DenseTilePolicy:
         (``tile_dense._default_policy``) takes it, as the pre-schedule
         prefill did. Steel asserts whole BK tiles, and a split or a
         double-buffered NAX schedule still needs whole BK tiles."""
+        if self.compensated_bf16 and (
+            (self.split_k <= 1 and self.sched not in ("register", "packed_register"))
+            or str(dtype).removeprefix("mlx.core.") not in ("bf16", "bfloat16")
+        ):
+            return False
         if self.backend not in _BACKENDS:
             return False
         if k < 1 or n < 1 or m < 1:
@@ -140,9 +175,60 @@ class DenseTilePolicy:
                 return False
         if min(self.bm, self.bn, self.bk, self.wm, self.wn) < 1:
             return False
-        if self.sched != "prefetch" and (self.row_pad != 8 or self.interleaved_weights):
+        if self.sched not in ("prefetch", "packed_prefetch") and (
+            self.row_pad != 8 or self.interleaved_weights
+        ):
             return False
-        if self.sched in ("register", "prefetch"):
+        if self.sched == "packed_wide":
+            return (
+                self.backend == "steel"
+                and self.bm in (2, 4)
+                and self.bk == 32
+                and self.wm in (1, 2, 4, 8)
+                and self.wn in (1, 2)
+                and self.bn == 2 * self.wm * self.wn
+                and self.split_k == 1
+                and (not self.align_n or n % self.bn == 0)
+                and k % 32 == 0
+                and self.gx == self.pad_bytes == 0
+                and self.x_nreads == 4
+                and self.param_staging is ParamStaging.GROUP_STEPS_COUNTER
+                and not self.vec_store
+                and _elem_bytes(dtype) == 2
+                and kernels.table_bytes(face) <= _THREADGROUP_BYTES
+            )
+        if self.sched in ("register_fp32", "packed_register_fp32"):
+            valid_wm = (
+                (1, 2, 4, 8, 16)
+                if self.sched == "packed_register_fp32"
+                else (1, 2, 4, 8)
+            )
+            return (
+                self.backend == "steel"
+                and self.bm in (8, 16)
+                and self.bn in (8, 16, 32)
+                and self.bk == 128
+                and self.wm in valid_wm
+                and self.wn == self.split_k == 1
+                and self.align_n
+                and n % self.bn == 0
+                and k % self.bk == 0
+                and self.gx == self.pad_bytes == 0
+                and self.x_nreads == 4
+                and self.param_staging is ParamStaging.GROUP_STEPS_COUNTER
+                and not self.vec_store
+                and _elem_bytes(dtype) == 2
+                and 4 * max(self.wm - 1, 1) * self.bm * self.bn
+                + kernels.table_bytes(face)
+                <= _THREADGROUP_BYTES
+            )
+        if self.sched in (
+            "register",
+            "packed_register",
+            "packed_qmv_nax",
+            "prefetch",
+            "packed_prefetch",
+        ):
             if (
                 self.backend != "nax"
                 or not self.align_n
@@ -157,15 +243,29 @@ class DenseTilePolicy:
                 or _elem_bytes(dtype) != 2
             ):
                 return False
-            if self.sched == "register":
+            if self.sched == "packed_qmv_nax":
+                return (
+                    self.bm == 16
+                    and self.bn in (32, 64)
+                    and self.bk == 128
+                    and self.wm in (2, 4, 8)
+                    and self.wn == self.split_k == 1
+                    and self.gx == self.pad_bytes == 0
+                    and not self.compensated_bf16
+                    and 4 * max(self.wm - 1, 1) * 16 * self.bn
+                    + kernels.table_bytes(face)
+                    <= _THREADGROUP_BYTES
+                )
+            if self.sched in ("register", "packed_register"):
+                valid_wm = (4, 8) if self.sched == "packed_register" else (8,)
                 return (
                     self.bm in (8, 16)
                     and self.bn in (16, 32)
                     and self.bk in (64, 128)
-                    and self.wm == 8
+                    and self.wm in valid_wm
                     and self.wn == self.split_k == 1
                     and self.gx == self.pad_bytes == 0
-                    and 8 * self.bm * self.bn * 4 + kernels.table_bytes(face)
+                    and self.wm * self.bm * self.bn * 4 + kernels.table_bytes(face)
                     <= _THREADGROUP_BYTES
                 )
             if not (
@@ -174,6 +274,7 @@ class DenseTilePolicy:
                 and self.wm in (2, 4, 8)
                 and self.bn in (32, 64)
                 and self.bk == 64
+                and (self.wm * 32) % self.bn == 0
                 and (
                     self.row_pad == 0
                     if self.interleaved_weights
@@ -187,7 +288,7 @@ class DenseTilePolicy:
                 + kernels.table_bytes(face)
                 <= _THREADGROUP_BYTES
             )
-        if self.bk not in _BKS or self.bm % 16 or self.bn % 16:
+        if self.bk not in _BKS or self.bm % self._bm_alignment or self.bn % 16:
             return False
         # A simdgroup computes a fragment of BM/wm rows and BN/wn columns:
         # whole fragments or nothing.
@@ -263,6 +364,55 @@ class DenseTilePolicy:
         activations = 0 if self.backend == "nax" else elem_bytes * self.bm * stride
         tg = weight_bytes + activations + self.pad_bytes + kernels.table_bytes(face)
         return tg <= _THREADGROUP_BYTES
+
+
+@dataclass(frozen=True)
+class SortedGatherPolicy(DenseTilePolicy):
+    """Compile-time geometry for a block of consecutive routes to one expert."""
+
+    _bm_alignment = 8
+
+    @property
+    def skeleton_variant(self) -> str | None:
+        if self.backend == "steel" and self.sched == "register_fp32":
+            return (
+                "steel_register_replay"
+                if self.compensated_bf16
+                else "steel_register_fp32"
+            )
+        return super().skeleton_variant
+
+    def is_legal(self, face, k, n, m, chip, dtype="bf16", *, tail=False) -> bool:
+        if self.skeleton_variant == "steel_register_replay":
+            return str(dtype).removeprefix("mlx.core.") in (
+                "bf16",
+                "bfloat16",
+            ) and replace(self, compensated_bf16=False).is_legal(
+                face, k, n, m, chip, dtype, tail=tail
+            )
+        if self.backend == "nax" and self.sched == "register_fp32":
+            return not self.compensated_bf16 and replace(
+                self, sched="register"
+            ).is_legal(face, k, n, m, chip, dtype, tail=tail)
+        if (
+            not 8 <= m < 2**31
+            or self.split_k != 1
+            or not self.align_n
+            or self.vec_store
+            or self.pad_bytes
+            or self.param_staging is not ParamStaging.GROUP_STEPS_COUNTER
+            or str(dtype).removeprefix("mlx.core.")
+            not in ("bf16", "bfloat16", "fp16", "float16")
+        ):
+            return False
+        if (self.backend, self.sched) not in (
+            ("steel", "seg"),
+            ("steel", "register_fp32"),
+            ("nax", "register"),
+            ("nax", "prefetch"),
+        ):
+            return False
+        return super().is_legal(face, k, n, m, chip, dtype)
 
 
 @dataclass(frozen=True)
@@ -408,7 +558,18 @@ _DOT_MAX_ROWS = 16
 _ROUTED_WINDOW_COALESCE = ("none", "folded", "unfolded")
 _ROUTED_DOWN_MODES = ("fused", "split")
 _ROUTED_DOWN_RPS = (4, 8)
-_SCHEDS = ("seg", "db", "register", "prefetch")
+_SCHEDS = (
+    "seg",
+    "db",
+    "register",
+    "packed_register",
+    "packed_qmv_nax",
+    "prefetch",
+    "packed_prefetch",
+    "register_fp32",
+    "packed_register_fp32",
+    "packed_wide",
+)
 _CHIP_GEN_RE = re.compile(r"^applegpu_g(\d+)([a-z]?)(?:_|$)")
 _BKS = (32, 64, 128)
 _X_NREADS = (4, 8)
@@ -425,6 +586,7 @@ _DTYPE_BYTES = {
 _THREADGROUP_BYTES = 32768
 _ROUTES: dict[str, type] = {
     "dense_tile": DenseTilePolicy,
+    "sorted_gather": SortedGatherPolicy,
     "mma_tile": MmaTilePolicy,
     "msg_tile": MsgTilePolicy,
     "routed_window": RoutedWindowPolicy,
@@ -452,7 +614,7 @@ def params_from_json(route: str, data: Any):
     unknown = set(data) - known
     if unknown:
         raise ValueError(f"tuning: {route} params have unknown keys {sorted(unknown)}")
-    if cls is DenseTilePolicy and data.get("backend") not in _BACKENDS:
+    if issubclass(cls, DenseTilePolicy) and data.get("backend") not in _BACKENDS:
         raise ValueError(
             f"tuning: {route} backend is one of {_BACKENDS}, not "
             f"{data.get('backend')!r}"
@@ -479,7 +641,7 @@ def params_from_json(route: str, data: Any):
                 f"tuning: {route} param {name!r} is not a valid "
                 f"{getattr(hint, '__name__', hint)}: {value!r}"
             )
-    if cls is DenseTilePolicy:
+    if issubclass(cls, DenseTilePolicy):
         backend = data.get("backend")
         if backend in _ROUTE_ONLY_BACKENDS:
             for dim in ("bm", "bn", "bk"):

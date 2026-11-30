@@ -13,7 +13,13 @@ import mlx.nn as nn
 
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
-from ...formats.linear import FormatLinear, FormatSwitchLinear, _FormatLayer
+from ...formats.linear import (
+    FormatLinear,
+    FormatSwitchLinear,
+    _FormatLayer,
+    _TransformedFormatLinear,
+    _TransformedFormatSwitchLinear,
+)
 from ..deepseek_v4.switch_layers import _AFFINE_NATIVE_MIN_ROUTES, QuantizedSwitchLinear
 from .a8 import dense_a8
 from .activation import pack_fp8_activation, quantize_fp8_activation
@@ -306,12 +312,12 @@ class V41FormatLinear(FormatLinear):
 
     def project_quantized(self, x):
         """Project an input whose activation quantization is already complete."""
-        return FormatLinear.__call__(self, x)
+        return super().__call__(x)
 
     def __call__(self, x):
         if self.quantize_input:
             x = quantize_activation(x)
-        return FormatLinear.__call__(self, x)
+        return super().__call__(x)
 
 
 class V41FormatSwitchLinear(FormatSwitchLinear):
@@ -334,9 +340,23 @@ class V41FormatSwitchLinear(FormatSwitchLinear):
 
     def project_quantized(self, x, indices, sorted_indices=False):
         """Project an input whose activation quantization is already complete."""
-        return FormatSwitchLinear.__call__(self, x, indices, sorted_indices)
+        return super().__call__(x, indices, sorted_indices)
 
     def __call__(self, x, indices, sorted_indices=False, block_plan=None):
         if self.quantize_input:
             x = quantize_activation(x)
-        return FormatSwitchLinear.__call__(self, x, indices, sorted_indices)
+        return super().__call__(x, indices, sorted_indices)
+
+
+class _TransformedV41Linear(
+    V41FormatLinear, _TransformedFormatLinear, transformed_from=V41FormatLinear
+):
+    pass
+
+
+class _TransformedV41Switch(
+    V41FormatSwitchLinear,
+    _TransformedFormatSwitchLinear,
+    transformed_from=V41FormatSwitchLinear,
+):
+    pass

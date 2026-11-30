@@ -1734,9 +1734,9 @@ def test_dense_splitk_accum_uses_single_fused_kernel_not_two_pass(monkeypatch):
     accum_calls: list[int] = []
     real_accum = tile_dense._splitk_accum
 
-    def spy_accum(part, out_shape, dtype):
+    def spy_accum(part, out_shape, dtype, *, compensated_bf16):
         accum_calls.append(part.shape[0])
-        return real_accum(part, out_shape, dtype)
+        return real_accum(part, out_shape, dtype, compensated_bf16=compensated_bf16)
 
     def forbid_sum(*args, **kwargs):
         raise AssertionError("split-K launch must use fused accum, not mx.sum")
