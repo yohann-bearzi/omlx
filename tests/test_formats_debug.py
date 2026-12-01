@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import shutil
@@ -27,6 +28,7 @@ from omlx.formats import (
     debug,
     kernels,
     linear,
+    oqh,
     testing,
     tile_dense,
     tile_gather,
@@ -368,11 +370,11 @@ def test_explain_oqh_input_transform_and_switch_layer():
     assert tx.version == transforms.TRANSFORM_VERSION
     assert tx.block == 128
     assert tx.tensors == ("oqh_signs",)
-    assert tx.native_fast_disabled is True
+    assert tx.native_fast_disabled is False
     assert tx.producer_spec is not None
     assert tx.producer_spec["gated_norm"] is True
     assert tx.producer_spec["act_pair"] is True
-    assert all(t.native_fast_eligible is False for t in res_oqh.row_traces)
+    assert all(t.native_fast_eligible is True for t in res_oqh.row_traces)
 
     # Switch layer: sorted tile vs switch_dot decline reasons.
     sw = debug.make_layer("affine", bits=4, group_size=64, k=256, n=256, experts=8)
@@ -2943,3 +2945,52 @@ def test_warm_report_names_sorted_blocks(monkeypatch):
         assert (
             f"omlx_gather_block_steel_0_{paired}_{tile_face.key}_short" in names
         ), names
+
+
+def test_dump_metal_row_scale_uses_table_group(monkeypatch):
+    bits, n, k = 3, 5120, 17408
+    with testing.verified("example"):
+        layer = FormatLinear(
+            oqh.OQH,
+            bits,
+            0,
+            k,
+            {
+                "weight": mx.zeros((n, k * bits // 32), mx.uint32),
+                "rscale": mx.ones((n,), mx.bfloat16),
+                "oqh_signs": mx.ones((k // 256, 256), mx.bfloat16),
+            },
+        )
+
+    monkeypatch.setattr(tuning, "_TABLE_DIRS", [])
+    monkeypatch.setattr(tuning, "_EXTRA_DIRS", [])
+    tuning.reset_cache()
+    orig_lookup = tuning.lookup
+    orig_forced = debug._lookup_forced_dense_policy
+    seen: list[tuple[str, int]] = []
+
+    def spy_lookup(route, face, **kwargs):
+        seen.append((route, kwargs["group"]))
+        return orig_lookup(route, face, **kwargs)
+
+    def spy_forced(table_face, actual_face, **kwargs):
+        seen.append(("forced_dense", kwargs["group"]))
+        return orig_forced(table_face, actual_face, **kwargs)
+
+    monkeypatch.setattr(tuning, "lookup", spy_lookup)
+    monkeypatch.setattr(debug, "_lookup_forced_dense_policy", spy_forced)
+    try:
+        for route in ("steel", "mma", "msg"):
+            seen.clear()
+            with contextlib.suppress(ValueError):
+                debug.dump_metal(layer, rows=4, route=route, chip="applegpu_g15d_c80")
+            groups = {g for _, g in seen}
+            assert groups == {128}, (route, seen)
+            if route == "steel":
+                assert ("forced_dense", 128) in seen, seen
+            elif route == "mma":
+                assert ("mma_tile", 128) in seen, seen
+            else:
+                assert ("msg_tile", 128) in seen, seen
+    finally:
+        tuning.reset_cache()

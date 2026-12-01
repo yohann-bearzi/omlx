@@ -467,7 +467,7 @@ def test_custom_switch_glu_subclass_preserves_call_with_transformed_weights(base
 
 def test_transformed_linear_one_row_warm_skips_dot_fast_and_packed_name(monkeypatch):
     """Merge #2 + oQh: a transformed FormatLinear (including custom codes_name)
-    records weight_key, pre-marks no_dot_fast/no_dense_fast on _keep(), never
+    records weight_key, pre-marks no_dense_fast on _keep(), never
     binds _fast/_fast2 during 1-row warm-up, and makes zero _register_dot_fast
     or packed_name() calls on warm 1-row and multi-row hits."""
 
@@ -500,7 +500,7 @@ def test_transformed_linear_one_row_warm_skips_dot_fast_and_packed_name(monkeypa
         assert layer._fast is None and layer._fast2 is None
         kept = layer.__dict__[linear_mod._KEPT]
         assert kept.weight_key == expected_key
-        assert kept._slots.get("no_dot_fast") is True
+        assert "no_dot_fast" not in kept._slots
         assert kept._slots.get("no_dense_fast") is True
 
         x1 = (mx.random.normal((1, 1, 256)) * 0.5).astype(mx.bfloat16)
@@ -511,7 +511,7 @@ def test_transformed_linear_one_row_warm_skips_dot_fast_and_packed_name(monkeypa
 
         reg_dot_calls = []
         packed_calls = []
-        orig_reg_dot = FormatLinear._register_dot_fast
+        orig_reg_dot = linear_mod._TransformedFormatLinear._register_dot_fast
         orig_packed = linear_mod.packed_name
 
         def spy_reg_dot(self, k, p, sig, _calls=reg_dot_calls, _orig=orig_reg_dot):
@@ -523,7 +523,11 @@ def test_transformed_linear_one_row_warm_skips_dot_fast_and_packed_name(monkeypa
             return _orig(mod)
 
         with monkeypatch.context() as patch:
-            patch.setattr(FormatLinear, "_register_dot_fast", spy_reg_dot)
+            patch.setattr(
+                linear_mod._TransformedFormatLinear,
+                "_register_dot_fast",
+                spy_reg_dot,
+            )
             patch.setattr(linear_mod, "packed_name", spy_packed)
             y1 = layer(x1)
             y3 = layer(x3)

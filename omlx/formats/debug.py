@@ -778,7 +778,7 @@ def _probe_input_transform(layer: Any) -> InputTransformTrace:
         block=tx.block,
         tensors=tuple(tx.tensors),
         producer_spec=prod_dict,
-        native_fast_disabled=True,
+        native_fast_disabled=not isinstance(layer, FormatLinear),
     )
 
 
@@ -1280,7 +1280,6 @@ def _explain_dense_row(
     dot_exact: bool,
     tile_face: Tile | None,
     tile_exact: bool,
-    tx_active: bool,
     cells: list[tuple[Any, ...]] | None,
 ) -> RowRouteTrace:
     k, n = layer.input_dims, layer.output_dims
@@ -1314,9 +1313,7 @@ def _explain_dense_row(
                 shared_group=None,
                 unrolled=None,
                 native_fast_eligible=(
-                    not tx_active
-                    and dtype in (mx.float16, mx.bfloat16)
-                    and tile_face is not None
+                    dtype in (mx.float16, mx.bfloat16) and tile_face is not None
                 ),
                 decision_source="m3_c7_override",
                 tuning_probes=(),
@@ -1341,7 +1338,7 @@ def _explain_dense_row(
                     split_k=None,
                     shared_group=1,
                     unrolled=unrolled,
-                    native_fast_eligible=not tx_active,
+                    native_fast_eligible=True,
                     decision_source="parity_default",
                     tuning_probes=(),
                     decline_reasons=tuple(declines),
@@ -1361,7 +1358,7 @@ def _explain_dense_row(
                 split_k=None,
                 shared_group=1,
                 unrolled=None,
-                native_fast_eligible=not tx_active,
+                native_fast_eligible=True,
                 decision_source="parity_default",
                 tuning_probes=(),
                 decline_reasons=tuple(declines),
@@ -1453,7 +1450,7 @@ def _explain_dense_row(
                         if use_shared
                         else None
                     ),
-                    native_fast_eligible=not tx_active,
+                    native_fast_eligible=True,
                     decision_source=source,
                     tuning_probes=probes,
                     decline_reasons=tuple(all_declines),
@@ -1513,7 +1510,7 @@ def _explain_dense_row(
                 split_k=split_k,
                 shared_group=None,
                 unrolled=None,
-                native_fast_eligible=not tx_active,
+                native_fast_eligible=True,
                 decision_source=source,
                 tuning_probes=probes,
                 decline_reasons=tuple(all_declines),
@@ -1531,7 +1528,7 @@ def _explain_dense_row(
                 split_k=None,
                 shared_group=None,
                 unrolled=None,
-                native_fast_eligible=not tx_active,
+                native_fast_eligible=True,
                 decision_source=source,
                 tuning_probes=probes,
                 decline_reasons=tuple(all_declines),
@@ -1550,7 +1547,7 @@ def _explain_dense_row(
                 split_k=None,
                 shared_group=None,
                 unrolled=None,
-                native_fast_eligible=not tx_active,
+                native_fast_eligible=True,
                 decision_source=source,
                 tuning_probes=probes,
                 decline_reasons=tuple(all_declines),
@@ -1571,7 +1568,7 @@ def _explain_dense_row(
                 split_k=None,
                 shared_group=None,
                 unrolled=None,
-                native_fast_eligible=not tx_active,
+                native_fast_eligible=True,
                 decision_source=source,
                 tuning_probes=probes,
                 decline_reasons=tuple(all_declines),
@@ -1589,7 +1586,7 @@ def _explain_dense_row(
                 split_k=None,
                 shared_group=None,
                 unrolled=None,
-                native_fast_eligible=not tx_active,
+                native_fast_eligible=True,
                 decision_source=source,
                 tuning_probes=probes,
                 decline_reasons=tuple(all_declines),
@@ -1626,7 +1623,7 @@ def _explain_dense_row(
                 if use_shared
                 else None
             ),
-            native_fast_eligible=not tx_active,
+            native_fast_eligible=True,
             decision_source="dot_fallback",
             tuning_probes=(),
             decline_reasons=tuple(declines),
@@ -1954,7 +1951,6 @@ def explain(
                     dot_exact=dot_exact,
                     tile_face=tile_face,
                     tile_exact=tile_exact,
-                    tx_active=tx_trace.active,
                     cells=cells,
                 )
             )

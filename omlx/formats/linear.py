@@ -3171,7 +3171,6 @@ class _TransformedMixin:
         if bound is not None:
             built.tx = (*bound, transforms.key(bound[0], bound[1]))
             built._slots["no_dense_fast"] = True
-            built._slots["no_dot_fast"] = True
         if existing is None:
             kept = self.__dict__.setdefault(_KEPT, built)
             if kept.weight is weight:
@@ -3199,6 +3198,7 @@ class _TransformedFormatLinear(
             return
         fast = self._native_fast(kept, "tx_dot_fast", plan.operands, vars(plan.proof))
         if fast is None:
+            kept._slots["no_dot_fast"] = True
             return
         fast.__self__.register(signature)
         if self.__dict__.get(_KEPT) is kept:
@@ -3236,6 +3236,7 @@ class _TransformedFormatLinear(
 
     def __call__(self, x: mx.array) -> mx.array:
         kept = self.__dict__.get(_KEPT)
+        checked_tx = None
         if kept is not None:
             tx = kept.tx
             fast = kept._tx_dot
@@ -3250,6 +3251,8 @@ class _TransformedFormatLinear(
                         transforms.remember(x, x_rot, tx_key, tx[1])
                     else:
                         x_rot = transforms.recall(x, tx_key)
+                        if x_rot is None:
+                            checked_tx = tx_key
                 if x_rot is not None:
                     if fast is not None:
                         y = fast(self, x_rot)
@@ -3268,7 +3271,14 @@ class _TransformedFormatLinear(
             if not shape or shape[-1] != k:
                 raise ValueError(f"x is (..., {k}), not of shape {shape}")
             if x.size > 0:
-                x = transforms.prepare_bound(tx, x)
+                if tx[2] is checked_tx:
+                    x_rot = tx[0].apply(x, *tx[1])
+                    if x_rot.shape != x.shape:
+                        x_rot = x_rot.reshape(x.shape)
+                    transforms.remember(x, x_rot, checked_tx, tx[1])
+                    x = x_rot
+                else:
+                    x = transforms.prepare_bound(tx, x)
         fast = kept._tx_dot
         if fast is not None:
             y = fast(self, x)

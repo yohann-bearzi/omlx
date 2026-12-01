@@ -1496,9 +1496,26 @@ def _wrappers(linear) -> list:
         def __delete__(self, obj):
             obj.__dict__.pop(self._attr, None)
 
+    class _SlotMask:
+        def __init__(self, own):
+            self._own = own
+
+        def __get__(self, obj, owner=None):
+            if obj is None or _RECORDING.thread.blocks:
+                return None
+            return self._own.__get__(obj, owner)
+
+        def __set__(self, obj, value):
+            self._own.__set__(obj, value)
+
+        def __delete__(self, obj):
+            self._own.__delete__(obj)
+
     return [
         (linear.FormatLinear, "_fast", _FastMask(linear._FAST)),
         (linear.FormatLinear, "_fast2", _FastMask(linear._FAST2)),
+        (linear._Kept, "_tx_dot", _SlotMask(vars(linear._Kept)["_tx_dot"])),
+        (linear._Kept, "_tx_dense", _SlotMask(vars(linear._Kept)["_tx_dense"])),
         (linear.FormatLinear, "__call__", linear_called),
         (linear.FormatSwitchLinear, "__call__", switch_called),
         (kernels.Proof, "graphs", property(replays, doc=graphs.__doc__)),

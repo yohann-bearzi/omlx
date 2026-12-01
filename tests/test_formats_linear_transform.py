@@ -8,6 +8,8 @@ transformed layers cleanly.
 
 from __future__ import annotations
 
+import threading
+
 import mlx.core as mx
 import pytest
 
@@ -46,8 +48,9 @@ def _want_dense(tensors, x, bits=4):
 def by_hand(monkeypatch):
     # A transformed layer never takes the native fast path: count its use.
     registered = []
-    orig_dense = FormatLinear._register_fast
-    orig_dot = FormatLinear._register_dot_fast
+    cls = linear_mod._TransformedFormatLinear
+    orig_dense = cls._register_fast
+    orig_dot = cls._register_dot_fast
 
     def counted_dense(self, kept, plan, signature):
         registered.append(("dense", self, plan, signature))
@@ -57,8 +60,8 @@ def by_hand(monkeypatch):
         registered.append(("dot", self, plan, signature))
         return orig_dot(self, kept, plan, signature)
 
-    monkeypatch.setattr(FormatLinear, "_register_fast", counted_dense)
-    monkeypatch.setattr(FormatLinear, "_register_dot_fast", counted_dot)
+    monkeypatch.setattr(cls, "_register_fast", counted_dense)
+    monkeypatch.setattr(cls, "_register_dot_fast", counted_dot)
     return registered
 
 
@@ -406,3 +409,43 @@ def test_publish_fast_blocks_transformed_kept_and_accepts_sentinel():
     FormatLinear._publish_fast(_Proxy(store), sentinel_kept, sentinel_fast)
     assert store.get(linear._FAST) is sentinel_fast
     assert linear._FAST2 not in store
+
+
+def test_layer_calls_records_warm_transformed_call():
+    layer, _ = _dense(2560, 64)
+    x = mx.random.normal((1, 1, 2560)).astype(mx.bfloat16)
+    mx.eval(layer(x))
+    mx.eval(layer(x))
+    with testing.layer_calls() as calls:
+        mx.eval(layer(x))
+    assert [c.layer for c in calls] == [layer]
+
+    x32 = mx.random.normal((1, 32, 2560)).astype(mx.bfloat16)
+    mx.eval(layer(x32))
+    mx.eval(layer(x32))
+    kept = layer.__dict__[linear_mod._KEPT]
+    has_native = kept._tx_dot is not None and kept._tx_dense is not None
+    other_saw: list[tuple[bool, bool]] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def observer():
+        entered.wait(timeout=5.0)
+        other_saw.append((kept._tx_dot is not None, kept._tx_dense is not None))
+        release.set()
+
+    t = threading.Thread(target=observer)
+    t.start()
+    try:
+        with testing.layer_calls():
+            if has_native:
+                assert kept._tx_dot is None and kept._tx_dense is None
+            entered.set()
+            release.wait(timeout=5.0)
+            mx.eval(layer(x32))
+    finally:
+        t.join(timeout=5.0)
+
+    if has_native:
+        assert other_saw == [(True, True)], other_saw
+        assert kept._tx_dot is not None and kept._tx_dense is not None

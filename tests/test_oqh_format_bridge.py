@@ -38,6 +38,7 @@ import pytest
 
 from omlx import formats, lora_adapters, oq
 from omlx.custom_kernels.oqh import fast
+from omlx.custom_kernels.quant_matmul import fast as qm_fast
 from omlx.formats import affine, kernels, linear, oqh, testing, transforms
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear
 from omlx.oqh import loading as oqh_loading
@@ -2207,7 +2208,7 @@ def test_transformed_format_linear_fast_matches_reference_and_uses_memo(
     kept = layer.__dict__[format_linear._KEPT]
     assert layer._fast is None and layer._fast2 is None
     assert kept._tx_dot is not None
-    assert kept._tx_dense is not None or kept._tx_dot is not None
+    assert kept._tx_dense is not None
 
     # Unaccelerated reference with fast dispatchers cleared.
     saved_dot, saved_dense = kept._tx_dot, kept._tx_dense
@@ -2243,20 +2244,37 @@ def test_transformed_format_linear_fast_matches_reference_and_uses_memo(
         n4_m = blk.input_layernorm(x4)
         got4_memo = layer(n4_m)
         rx1 = transforms.recall(n1_m, kept.tx[2])
-        assert rx1 is not None
+        rx4 = transforms.recall(n4_m, kept.tx[2])
+        assert rx1 is not None and rx4 is not None
         got1_prep = layer._call_prepared(rx1)
-        mx.eval(got1_memo, got4_memo, got1_prep)
+        got4_prep = layer._call_prepared(rx4)
+        mx.eval(got1_memo, got4_memo, got1_prep, got4_prep)
         assert rotate_calls == []
 
         # Standalone input (no memo) must still run prepare_bound -> fast.rotate.
+        recall_calls = []
+        orig_recall = transforms.recall
+
+        def _spy_recall(*a, **kw):
+            recall_calls.append(a)
+            return orig_recall(*a, **kw)
+
+        patch.setattr(transforms, "recall", _spy_recall)
         transforms.clear()
         got1_plain = layer(x1)
         mx.eval(got1_plain)
         assert len(rotate_calls) == 1
+        assert len(recall_calls) == 1
+        transforms.clear()
+        got4_plain = layer(x4)
+        mx.eval(got4_plain)
+        assert len(rotate_calls) == 2
+        assert len(recall_calls) == 2
 
     assert mx.array_equal(got1_memo.view(mx.uint16), unaccel1.view(mx.uint16)).item()
     assert mx.array_equal(got1_prep.view(mx.uint16), unaccel1.view(mx.uint16)).item()
     assert mx.array_equal(got4_memo.view(mx.uint16), unaccel4.view(mx.uint16)).item()
+    assert mx.array_equal(got4_prep.view(mx.uint16), unaccel4.view(mx.uint16)).item()
     ref1 = transforms.transform_reference(layer, x1)
     mx.eval(ref1)
     diff = mx.abs(got1_plain.astype(mx.float32) - ref1.astype(mx.float32))
@@ -2322,3 +2340,20 @@ def test_transformed_format_linear_fast_matches_reference_and_uses_memo(
                 sibling_kept.plan.proof._kept.graphs[sig4] = prev_graph
             else:
                 sibling_kept.plan.proof._kept.graphs.pop(sig4, None)
+
+
+def test_transformed_sibling_binds_dot_replay():
+    if not qm_fast.has_symbol("FormatLinearFast"):
+        pytest.skip("requires native FormatLinearFast")
+
+    k, n = 256, 64
+    tensors, _ = _group_case(k, n, 4, 128, seed=43, block=256)
+    with testing.fresh_proofs():
+        with testing.verified("example"):
+            a = FormatLinear(oqh.OQH_AFFINE, 4, 128, k, dict(tensors))
+            b = FormatLinear(oqh.OQH_AFFINE, 4, 128, k, dict(tensors))
+        x = (mx.random.normal((1, k)) * 0.25).astype(mx.bfloat16)
+        mx.eval(x)
+        mx.eval(a(x))
+        mx.eval(b(x))
+        assert b.__dict__[linear._KEPT]._tx_dot is not None
