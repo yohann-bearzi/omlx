@@ -300,7 +300,9 @@ def test_stock_qwen35_dense_loads_through_format_layers(tmp_path, config):
     assert type(embedding) is FormatEmbedding
 
 
-def test_qwen35_dense_plugin_and_oqh_still_isolated_in_phase1(tmp_path, monkeypatch):
+def test_qwen35_dense_plugin_refused_while_oqh_uses_format_bridge(
+    tmp_path, monkeypatch
+):
     import mlx.nn as nn
 
     from omlx.formats.linear import FormatLinear
@@ -331,7 +333,7 @@ def test_qwen35_dense_plugin_and_oqh_still_isolated_in_phase1(tmp_path, monkeypa
             pass
 
     # Even if oq._QUANT_FORMAT_VERIFIED admitted qwen3_5, PLUGIN_ALLOWLIST still
-    # refuses oqel in Phase 1.
+    # refuses oqel in Phase 2.
     formats.load()
     monkeypatch.setitem(formats._FORMATS, "oqel", formats.get("affine"))
     monkeypatch.setattr(
@@ -343,7 +345,8 @@ def test_qwen35_dense_plugin_and_oqh_still_isolated_in_phase1(tmp_path, monkeypa
         format_load.check_engine_loader(tmp_path / "plugin_1", "vlm")
     monkeypatch.undo()
 
-    # oQh stays on upstream OqhAffineLinear until Phase 2.
+    # In Phase 2, dense qwen3_5 oQh uses the format bridge even while
+    # oq._QUANT_FORMAT_VERIFIED stays closed for Phase 3 plugins.
     oqh_dir = tmp_path / "oqh_qwen35"
     oqh_dir.mkdir()
     oqh_cfg = {"model_type": "qwen3_5", "omlx_oqh": {"version": 1}}
@@ -362,8 +365,8 @@ def test_qwen35_dense_plugin_and_oqh_still_isolated_in_phase1(tmp_path, monkeypa
     model = _Single()
     with format_load.loading(oqh_dir):
         model.load_weights(weights, strict=True)
-    assert isinstance(model.proj, OqhAffineLinear)
-    assert not isinstance(model.proj, FormatLinear)
+    assert isinstance(model.proj, FormatLinear)
+    assert not isinstance(model.proj, OqhAffineLinear)
 
 
 @pytest.mark.parametrize(
@@ -391,9 +394,12 @@ def test_qwen35_dense_custom_model_file_and_mismatched_text_config_refused(
         assert checkpoint.verified_modes == frozenset()
 
 
-def test_qwen35_oqh_affine_siblings_stay_mlx(tmp_path):
+def test_qwen35_oqh_affine_siblings_follow_oqh_ported(tmp_path, monkeypatch):
     import mlx.core as mx
     import mlx.nn as nn
+
+    from omlx.formats.linear import FormatEmbedding, FormatLinear
+    from omlx.oqh import loading as oqh_loading
 
     format_load.apply_format_load_patch()
     cfg = {
@@ -404,13 +410,24 @@ def test_qwen35_oqh_affine_siblings_stay_mlx(tmp_path):
     }
     (tmp_path / "config.json").write_text(json.dumps(cfg))
     with mx.stream(mx.cpu), format_load.loading(tmp_path) as ckpt:
+        assert ckpt.verified is True
+        assert ckpt.verified_modes == frozenset({"affine"})
+        assert format_load._ported(ckpt) is True
+        linear = nn.Linear(128, 32, bias=False).to_quantized(group_size=64, bits=4)
+        embedding = nn.Embedding(32, 128).to_quantized(group_size=64, bits=4)
+    assert type(linear) is FormatLinear
+    assert type(embedding) is FormatEmbedding
+
+    # A PORTED family absent from OQH_PORTED still keeps oQh affine siblings on MLX.
+    monkeypatch.setattr(oqh_loading, "OQH_PORTED", frozenset({"qwen4_exp"}))
+    with mx.stream(mx.cpu), format_load.loading(tmp_path) as ckpt:
         assert not ckpt.verified
         assert ckpt.verified_modes == frozenset()
         assert format_load._ported(ckpt) is False
-        linear = nn.Linear(128, 32, bias=False).to_quantized(group_size=64, bits=4)
-        embedding = nn.Embedding(32, 128).to_quantized(group_size=64, bits=4)
-    assert type(linear) is nn.QuantizedLinear
-    assert type(embedding) is nn.QuantizedEmbedding
+        linear_mlx = nn.Linear(128, 32, bias=False).to_quantized(group_size=64, bits=4)
+        embedding_mlx = nn.Embedding(32, 128).to_quantized(group_size=64, bits=4)
+    assert type(linear_mlx) is nn.QuantizedLinear
+    assert type(embedding_mlx) is nn.QuantizedEmbedding
 
     q4_dir = tmp_path / "qwen4_oqh"
     q4_dir.mkdir()

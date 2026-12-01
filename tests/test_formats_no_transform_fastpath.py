@@ -467,9 +467,9 @@ def test_custom_switch_glu_subclass_preserves_call_with_transformed_weights(base
 
 def test_transformed_linear_one_row_warm_skips_dot_fast_and_packed_name(monkeypatch):
     """Merge #2 + oQh: a transformed FormatLinear (including custom codes_name)
-    records weight_key, pre-marks no_dense_fast on _keep(), never
-    binds _fast/_fast2 during 1-row warm-up, and makes zero _register_dot_fast
-    or packed_name() calls on warm 1-row and multi-row hits."""
+    records weight_key, never binds _fast/_fast2 during 1-row warm-up, and
+    makes zero _register_dot_fast or packed_name() calls on warm 1-row and
+    multi-row hits."""
 
     class _CodesOqhAffine(oqh.OqhAffineFormat):
         mode = "oqh_affine_codes_test"
@@ -501,7 +501,7 @@ def test_transformed_linear_one_row_warm_skips_dot_fast_and_packed_name(monkeypa
         kept = layer.__dict__[linear_mod._KEPT]
         assert kept.weight_key == expected_key
         assert "no_dot_fast" not in kept._slots
-        assert kept._slots.get("no_dense_fast") is True
+        assert "no_dense_fast" not in kept._slots
 
         x1 = (mx.random.normal((1, 1, 256)) * 0.5).astype(mx.bfloat16)
         x3 = (mx.random.normal((1, 3, 256)) * 0.5).astype(mx.bfloat16)
@@ -545,6 +545,25 @@ def test_transformed_linear_one_row_warm_skips_dot_fast_and_packed_name(monkeypa
         mx.eval(ref1, ref3)
         assert mx.allclose(y1, ref1, rtol=3e-2, atol=3e-2).item()
         assert mx.allclose(y3, ref3, rtol=3e-2, atol=3e-2).item()
+
+
+def test_transformed_native_less_warm_skips_dot_registration(monkeypatch):
+    from omlx.custom_kernels.quant_matmul import fast as native
+
+    monkeypatch.setattr(native, "has_symbol", lambda _n: False)
+    with testing.fresh_proofs():
+        layer, _ = _oqh_linear(256, 64, seed=83)
+        x = mx.random.normal((1, 1, 256)).astype(mx.bfloat16)
+        mx.eval(layer(x))
+        assert layer.__dict__[linear_mod._KEPT]._slots.get("no_dot_fast") is True
+        calls = []
+        monkeypatch.setattr(
+            linear_mod._TransformedFormatLinear,
+            "_register_dot_fast",
+            lambda self, *a: calls.append(a),
+        )
+        mx.eval(layer(x))
+        assert calls == []
 
 
 def test_transformed_switch_warm_uses_weight_key_not_packed_name(monkeypatch):

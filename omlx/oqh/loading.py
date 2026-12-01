@@ -20,6 +20,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from ..custom_kernels.oqh import fast
+from ..model_discovery import decision_kind
 from . import format as fmt
 from . import runtime
 from .modules import from_tensors
@@ -34,7 +35,8 @@ _installed = False
 _INSTALL_LOCK = threading.Lock()
 
 
-OQH_PORTED: frozenset[str] = frozenset({"qwen4_exp", "deepseek_v41"})
+OQH_PORTED: frozenset[str] = frozenset({"qwen4_exp", "qwen3_5"})
+OQH_SINGLE_NODE_PORTED: frozenset[str] = frozenset({"deepseek_v41"})
 
 
 def format_module(
@@ -169,7 +171,7 @@ def format_module(
 
 
 def _verified_format_family(config: dict, *, single_node: bool = False) -> bool:
-    """Whether this checkpoint's family is D10-verified for oQh format loading."""
+    """Whether this checkpoint's family is oQh-ported for format loading."""
     if not isinstance(config, dict):
         return False
     text = config.get("text_config")
@@ -182,9 +184,9 @@ def _verified_format_family(config: dict, *, single_node: bool = False) -> bool:
     family = name or nested
     if family.endswith("_text"):
         family = family[: -len("_text")]
-    if not single_node and family in fmt.TENSOR_PARALLEL_TYPES:
-        return False
-    return family in OQH_PORTED or family in ("qwen3_5", "qwen3_5_moe")
+    if single_node and family in OQH_SINGLE_NODE_PORTED:
+        return True
+    return family not in fmt.TENSOR_PARALLEL_TYPES and family in OQH_PORTED
 
 
 def _swap_modules(
@@ -217,25 +219,31 @@ def _swap_modules(
         checkpoint is not None
         and checkpoint.active
         and getattr(checkpoint, "_allow_stock_switch", True)
+        and not format_load._stock_switch_suspended()
         and getattr(format_load._SHARDED, "entry", None) is None
     ):
         try:
             config = checkpoint._read_config()
         except (OSError, ValueError):
             config = None
-        if isinstance(config, dict) and _verified_format_family(config):
-            from .. import formats, oq
+        if (
+            isinstance(config, dict)
+            and checkpoint._marked_mode() is None
+            and format_load.ported_family(config)
+            and _verified_format_family(config)
+            and decision_kind(checkpoint.shown, config, use_name_hint=False) is None
+        ):
+            from .. import formats
 
-            if oq._unverified_family(config) is None:
-                require_native(config)
-                formats.load()
-                use_format = True
-                # This stock oQh checkpoint's family passed D10: the format
-                # layers the bridge builds are the verified path.
-                checkpoint.verified = True
-                checkpoint.verified_modes = checkpoint.verified_modes | frozenset(
-                    {"oqh", "oqh_affine"}
-                )
+            require_native(config)
+            formats.load()
+            use_format = True
+            # This stock oQh checkpoint's family is oQh-ported: the format
+            # layers the bridge builds are the verified path.
+            checkpoint.verified = True
+            checkpoint.verified_modes = checkpoint.verified_modes | frozenset(
+                {"oqh", "oqh_affine"}
+            )
     readers: dict[tuple[str, int], object] = {}
     swapped = {}
     built = []

@@ -1110,9 +1110,9 @@ def _oqh_stock_allowed(config: dict, marked_mode: str | None) -> bool:
         return True
     if marked_mode is not None:
         return False
-    from .. import oq
+    from ..oqh import loading as oqh_loading
 
-    return oq._unverified_family(config) is None
+    return oqh_loading._verified_format_family(config)
 
 
 def _ported(checkpoint: _Checkpoint) -> bool:

@@ -35,6 +35,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from mlx.utils import tree_flatten
 
 from omlx import formats, lora_adapters, oq
 from omlx.custom_kernels.oqh import fast
@@ -1394,9 +1395,140 @@ def test_dual_norms_skip_empty_and_clear_stale_handoff_on_fallback():
     transforms.clear()
 
 
-def test_stock_oqh_unverified_qwen35_keeps_upstream_modules(tmp_path):
-    """LOW-1 contract pin: stock oQh qwen3_5/qwen3_5_moe stay on upstream OqhAffineLinear
-    while absent from oq._QUANT_FORMAT_VERIFIED."""
+def test_stock_oqh_qwen35_dense_loads_format_layers_and_installs_transforms(tmp_path):
+    """P2.3: stock oQh4 (oqh_affine) and oQh3 (oqh row-scale) dense qwen3_5
+    checkpoints load oQh targets as FormatLinear + transforms.install_producers
+    and affine siblings as FormatLinear/FormatEmbedding, independent of
+    oq._QUANT_FORMAT_VERIFIED and format_load.PLUGIN_ALLOWLIST."""
+    from mlx_vlm.models.qwen3_5 import language as q35
+
+    from omlx.formats.linear import FormatEmbedding
+
+    assert isinstance(oqh_loading.OQH_PORTED, frozenset)
+    assert set(oqh_loading.OQH_PORTED) == {"qwen4_exp", "qwen3_5"}
+    format_load.apply_format_load_patch()
+    install_load_hook()
+
+    gdn_args = SimpleNamespace(
+        hidden_size=256,
+        linear_num_value_heads=8,
+        linear_num_key_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        rms_norm_eps=1e-6,
+    )
+
+    class _DenseQ35(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(256)
+            self.input_layernorm.weight = mx.ones((256,), mx.bfloat16)
+            self.linear_attn = q35.Qwen3_5GatedDeltaNet(gdn_args)
+            self.linear_attn.set_dtype(mx.bfloat16)
+            self.post_attention_layernorm = nn.RMSNorm(256)
+            self.post_attention_layernorm.weight = mx.ones((256,), mx.bfloat16)
+            self.mlp = q35.Qwen3_5MLP(256, 256)
+
+    def _make_tensors(k_dim, n_dim, bits, gs, seed, signs=None):
+        if gs:
+            t, _ = _group_case(k_dim, n_dim, bits, gs, seed=seed, block=256)
+        else:
+            t, _ = _row_case(k_dim, n_dim, bits, seed=seed, block=256)
+        if signs is not None:
+            t["oqh_signs"] = mx.array(signs)
+        return t
+
+    cases = (
+        ("oqh4", "oqh_affine", 4, 128),
+        ("oqh3", "oqh", 3, 0),
+    )
+    for tag, expected_mode, bits, gs in cases:
+        ckpt_dir = tmp_path / f"qwen35_dense_{tag}"
+        ckpt_dir.mkdir()
+        cfg = {
+            "model_type": "qwen3_5",
+            "text_config": {"model_type": "qwen3_5_text"},
+            "omlx_oqh": {"version": 1},
+            "quantization": {"bits": 4, "group_size": 64},
+        }
+        (ckpt_dir / "config.json").write_text(json.dumps(cfg))
+        assert format_load.ported_family(cfg) is True
+        assert _verified_format_family(cfg) is True
+        assert oq._unverified_family(cfg) is not None
+
+        in_signs = _make_tensors(256, 256, bits, gs, seed=101)["oqh_signs"]
+        post_signs = _make_tensors(256, 256, bits, gs, seed=102)["oqh_signs"]
+
+        model = _DenseQ35()
+        mx.eval(model.parameters())
+        base_weights = dict(tree_flatten(model.parameters()))
+
+        target_specs = (
+            ("linear_attn.in_proj_qkv", 103, in_signs),
+            ("linear_attn.in_proj_z", 104, in_signs),
+            ("linear_attn.in_proj_b", 105, in_signs),
+            ("linear_attn.in_proj_a", 106, in_signs),
+            ("linear_attn.out_proj", 107, None),
+            ("mlp.gate_proj", 108, post_signs),
+            ("mlp.up_proj", 109, post_signs),
+            ("mlp.down_proj", 110, None),
+        )
+        for prefix, seed, signs in target_specs:
+            orig_w = base_weights.pop(f"{prefix}.weight")
+            n_dim, k_dim = int(orig_w.shape[0]), int(orig_w.shape[1])
+            tensors = _make_tensors(k_dim, n_dim, bits, gs, seed, signs)
+            for k_name, val in tensors.items():
+                base_weights[f"{prefix}.{k_name}"] = val
+
+        with format_load.loading(ckpt_dir) as cp:
+            assert format_load._ported(cp) is True
+            cp.apply_model_config({"max_position_embeddings": 4096})
+            assert cp._allow_stock_switch is True
+            assert cp.verified is True
+            lm_head = nn.Linear(256, 64, bias=False).to_quantized(group_size=64, bits=4)
+            embed = nn.Embedding(64, 256).to_quantized(group_size=64, bits=4)
+            model.load_weights(list(base_weights.items()), strict=True)
+            assert cp.verified_modes == frozenset({"affine", "oqh", "oqh_affine"})
+
+        assert type(lm_head) is FormatLinear
+        assert isinstance(lm_head.fmt, affine.AffineFormat)
+        assert type(embed) is FormatEmbedding
+        assert not any(isinstance(m, OQH_MODULES) for _, m in model.named_modules())
+
+        for target in (
+            model.linear_attn.in_proj_qkv,
+            model.linear_attn.in_proj_z,
+            model.linear_attn.in_proj_b,
+            model.linear_attn.in_proj_a,
+            model.linear_attn.out_proj,
+            model.mlp.gate_proj,
+            model.mlp.up_proj,
+            model.mlp.down_proj,
+        ):
+            assert isinstance(target, FormatLinear)
+            assert target.fmt.mode == expected_mode
+            assert target.bits == bits
+            assert target.group_size == gs
+
+        assert isinstance(model.input_layernorm, transforms._DualNorm)
+        assert isinstance(model.post_attention_layernorm, transforms._DualNorm)
+        assert isinstance(model.linear_attn.norm, transforms._DualGatedNorm)
+        assert isinstance(model.mlp, transforms._FusedMLP)
+
+        x = (mx.random.normal((1, 2, 256)) * 0.25).astype(mx.bfloat16)
+        transforms.clear()
+        y_mlp = model.mlp(model.post_attention_layernorm(x))
+        mx.eval(y_mlp)
+        assert y_mlp.shape == (1, 2, 256)
+        assert mx.isfinite(y_mlp).all().item()
+        transforms.clear()
+
+
+def test_stock_oqh_qwen35_moe_stays_on_upstream_oqh_modules(tmp_path):
+    """P2.3: qwen3_5_moe and non-ported qwen3_5 variants stay on upstream
+    OqhAffineLinear."""
+    assert "qwen3_5_moe" not in oqh_loading.OQH_PORTED
     tensors, _ = _group_case(256, 64, 4, 128, seed=17)
     weights = [(f"proj.{k}", v) for k, v in tensors.items()]
 
@@ -1406,17 +1538,45 @@ def test_stock_oqh_unverified_qwen35_keeps_upstream_modules(tmp_path):
             self.proj = nn.Linear(256, 64, bias=False)
 
     install_load_hook()
-    for family in ("qwen3_5", "qwen3_5_moe"):
-        ckpt_dir = tmp_path / f"stock_{family}"
+    configs = (
+        ("moe_plain", {"model_type": "qwen3_5_moe", "omlx_oqh": {"version": 1}}),
+        (
+            "moe_vlm",
+            {
+                "model_type": "qwen3_5_moe",
+                "text_config": {"model_type": "qwen3_5_moe_text"},
+                "omlx_oqh": {"version": 1},
+            },
+        ),
+        (
+            "mismatched_text",
+            {
+                "model_type": "qwen3_5",
+                "text_config": {"model_type": "qwen3_5_moe_text"},
+                "omlx_oqh": {"version": 1},
+            },
+        ),
+        (
+            "custom_model_file",
+            {
+                "model_type": "qwen3_5",
+                "model_file": "custom.py",
+                "omlx_oqh": {"version": 1},
+            },
+        ),
+    )
+    for tag, cfg in configs:
+        ckpt_dir = tmp_path / f"stock_{tag}"
         ckpt_dir.mkdir()
-        cfg = {"model_type": family, "omlx_oqh": {"version": 1}}
         (ckpt_dir / "config.json").write_text(json.dumps(cfg))
-        assert _verified_format_family(cfg) is True
-        assert oq._unverified_family(cfg) is not None
+        assert format_load.ported_family(cfg) is False
+        if tag.startswith("moe_"):
+            assert _verified_format_family(cfg) is False
 
         model = _StockSingle()
-        with format_load.loading(ckpt_dir):
+        with format_load.loading(ckpt_dir) as cp:
             model.load_weights(weights, strict=True)
+            assert cp.verified is False
         assert isinstance(model.proj, OqhAffineLinear)
         assert not isinstance(model.proj, FormatLinear)
 
@@ -1570,10 +1730,99 @@ def test_verified_format_family_single_node_v41_and_tp_isolation():
     )
     assert _verified_format_family({"model_type": "qwen4_exp"}) is True
     assert _verified_format_family({"model_type": "qwen3_5"}) is True
-    assert _verified_format_family({"model_type": "qwen3_5_moe"}) is True
+    assert _verified_format_family({"model_type": "qwen3_5_moe"}) is False
+    assert (
+        _verified_format_family({"model_type": "qwen3_5_moe"}, single_node=True)
+        is False
+    )
     assert "deepseek_v41" not in oq._QUANT_FORMAT_VERIFIED
     assert "deepseek_v41_text" not in oq._QUANT_FORMAT_VERIFIED
     assert "deepseek_v41" not in {fam for fam, _ in format_load.PLUGIN_ALLOWLIST}
+
+
+def test_qwen35_plugin_refused_and_decision_models_stay_off_oqh_bridge(tmp_path):
+    """P2.3: Phase 3 stays closed (qwen3_5 plugin checkpoints refused;
+    oq._QUANT_FORMAT_VERIFIED and format_load.PLUGIN_ALLOWLIST unchanged), and
+    clef/d3/openjev decision models stay off both the stock switch and the oQh
+    format bridge."""
+    from omlx.model_discovery import (
+        CLEF_HEAD_CONFIG,
+        CLEF_HEAD_WEIGHTS,
+        D3_DECISION_CONFIG,
+        D3_FORMAT_ID,
+        D3_READOUT_WEIGHTS,
+    )
+
+    assert set(format_load.PORTED) == {"qwen4_exp", "qwen3_5"}
+    assert set(format_load.PLUGIN_ALLOWLIST) == {("qwen4_exp", "oqel")}
+    assert set(oq._QUANT_FORMAT_VERIFIED) == {("qwen4_exp", "qwen4_exp_text")}
+
+    plugin_cfg = {
+        "model_type": "qwen3_5",
+        "text_config": {"model_type": "qwen3_5_text"},
+        "omlx_quant_formats": {"oqel": {}},
+    }
+    assert oq._unverified_family(plugin_cfg) is not None
+    plugin_dir = tmp_path / "qwen35_plugin"
+    plugin_dir.mkdir()
+    (plugin_dir / "config.json").write_text(json.dumps(plugin_cfg))
+    with pytest.raises(formats.FormatRefusedError):
+        format_load.check_engine_loader(plugin_dir, "vlm")
+    with pytest.raises(formats.FormatRefusedError), format_load.loading(plugin_dir):
+        pass
+
+    tensors, _ = _group_case(256, 64, 4, 128, seed=29)
+    weights = [(f"proj.{k}", v) for k, v in tensors.items()]
+
+    class _StockSingle(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(256, 64, bias=False)
+
+    oqh_cfg = {
+        "model_type": "qwen3_5",
+        "omlx_oqh": {"version": 1},
+        "quantization": {"bits": 4, "group_size": 64},
+    }
+    clef = tmp_path / "clef_oqh"
+    clef.mkdir()
+    (clef / "config.json").write_text(json.dumps(oqh_cfg))
+    (clef / CLEF_HEAD_WEIGHTS).write_bytes(b"")
+    (clef / CLEF_HEAD_CONFIG).write_text("{}")
+
+    d3 = tmp_path / "d3_oqh"
+    d3.mkdir()
+    (d3 / "config.json").write_text(json.dumps(oqh_cfg))
+    (d3 / D3_READOUT_WEIGHTS).write_bytes(b"")
+    (d3 / D3_DECISION_CONFIG).write_text(json.dumps({"format_id": D3_FORMAT_ID}))
+
+    openjev = tmp_path / "openjev_oqh"
+    (openjev / "helper").mkdir(parents=True)
+    (openjev / "config.json").write_text(json.dumps(oqh_cfg))
+    (openjev / "helper" / "shim.py").write_text("")
+
+    install_load_hook()
+    for decision_dir in (clef, d3, openjev):
+        assert format_load._ported(format_load._Checkpoint(decision_dir)) is False
+        model = _StockSingle()
+        with format_load.loading(decision_dir) as cp:
+            assert cp.verified is False
+            model.load_weights(weights, strict=True)
+            assert cp.verified is False
+        assert isinstance(model.proj, OqhAffineLinear)
+        assert not isinstance(model.proj, FormatLinear)
+
+    # suspend_stock_switch also keeps plain qwen3_5 oQh on upstream modules.
+    plain = tmp_path / "plain_oqh_suspended"
+    plain.mkdir()
+    (plain / "config.json").write_text(json.dumps(oqh_cfg))
+    model = _StockSingle()
+    with format_load.suspend_stock_switch(), format_load.loading(plain) as cp:
+        assert cp.verified is False
+        model.load_weights(weights, strict=True)
+        assert cp.verified is False
+    assert isinstance(model.proj, OqhAffineLinear)
+    assert not isinstance(model.proj, FormatLinear)
 
 
 def _fast_oqh_linear(
@@ -1793,10 +2042,15 @@ def test_verify_patchers_share_one_lock(monkeypatch, patcher_name):
         t.join(0.5)
         assert t.is_alive(), f"{patcher_name} bypassed _VERIFY_PATCH_LOCK"
         assert Qwen3_5BatchInvariantForward._feed_forward is bare_ff
+
+        def other_ff(self, feed_forward, x):
+            return "other"
+
+        Qwen3_5BatchInvariantForward._feed_forward = other_ff
     t.join(5.0)
     assert not t.is_alive()
     assert errors == []
-    assert Qwen3_5BatchInvariantForward._feed_forward is not bare_ff
+    assert Qwen3_5BatchInvariantForward._feed_forward.__wrapped__ is other_ff
 
 
 def test_gdn_verify_fused_keeps_recurrence_with_dual_gated_norm(monkeypatch):
@@ -2265,11 +2519,15 @@ def test_transformed_format_linear_fast_matches_reference_and_uses_memo(
         mx.eval(got1_plain)
         assert len(rotate_calls) == 1
         assert len(recall_calls) == 1
+        got1_again = layer(x1)
+        mx.eval(got1_again)
+        assert len(rotate_calls) == 1
+        recall_calls.clear()
         transforms.clear()
         got4_plain = layer(x4)
         mx.eval(got4_plain)
         assert len(rotate_calls) == 2
-        assert len(recall_calls) == 2
+        assert len(recall_calls) == 1
 
     assert mx.array_equal(got1_memo.view(mx.uint16), unaccel1.view(mx.uint16)).item()
     assert mx.array_equal(got1_prep.view(mx.uint16), unaccel1.view(mx.uint16)).item()

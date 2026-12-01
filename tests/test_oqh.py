@@ -455,10 +455,12 @@ def test_load_hook_serves_the_checkpoint_with_fusion(tmp_path, moe, group_size):
 
     from omlx.oqh.loading import install_load_hook
     from omlx.oqh.modules import OQH_MODULES
+    from omlx.patches import format_load
 
     path, ref, count = _tiny_qwen(tmp_path, moe, group_size)
     install_load_hook()
-    model, _ = load_model(path)
+    with format_load.suspend_stock_switch():
+        model, _ = load_model(path)
     loaded = [m for _, m in model.named_modules() if isinstance(m, OQH_MODULES)]
     assert len(loaded) >= count - (2 if moe else 0)
     fused = {type(m).__name__ for _, m in model.named_modules()}
@@ -506,9 +508,12 @@ def test_load_hook_serves_the_checkpoint_with_fusion(tmp_path, moe, group_size):
 
 def test_lora_adapter_runs_on_fused_oqh_layers(tmp_path):
     """Wrapped oQh projections leave the fused MLP and match the float twin."""
+    from omlx.patches import format_load
+
     path, ref, _ = _tiny_qwen(tmp_path, False)
     install_load_hook()
-    model, _ = load_model(path)
+    with format_load.suspend_stock_switch():
+        model, _ = load_model(path)
     assert type(model.model.layers[0].mlp).__name__.startswith("Oqh")
 
     mx.random.seed(5)

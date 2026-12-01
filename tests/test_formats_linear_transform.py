@@ -46,7 +46,8 @@ def _want_dense(tensors, x, bits=4):
 
 @pytest.fixture(autouse=True)
 def by_hand(monkeypatch):
-    # A transformed layer never takes the native fast path: count its use.
+    # A transformed layer never publishes _fast/_fast2; its replays live on
+    # kept._tx_dot/_tx_dense. Count its registrations.
     registered = []
     cls = linear_mod._TransformedFormatLinear
     orig_dense = cls._register_fast

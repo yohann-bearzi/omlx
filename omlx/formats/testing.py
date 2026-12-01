@@ -1497,6 +1497,9 @@ def _wrappers(linear) -> list:
             obj.__dict__.pop(self._attr, None)
 
     class _SlotMask:
+        """Hides a `_Kept` replay slot on recording threads only, as
+        `_FastMask` does for a layer's."""
+
         def __init__(self, own):
             self._own = own
 

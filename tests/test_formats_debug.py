@@ -376,6 +376,11 @@ def test_explain_oqh_input_transform_and_switch_layer():
     assert tx.producer_spec["act_pair"] is True
     assert all(t.native_fast_eligible is True for t in res_oqh.row_traces)
 
+    sw_oqh = debug.make_layer("oqh", bits=4, group_size=128, k=256, n=256, experts=8)
+    sw_tx = debug.explain(sw_oqh, rows=(4,), chip="applegpu_g15d_c80").input_transform
+    assert sw_tx.active is True
+    assert sw_tx.native_fast_disabled is True
+
     # Switch layer: sorted tile vs switch_dot decline reasons.
     sw = debug.make_layer("affine", bits=4, group_size=64, k=256, n=256, experts=8)
     res_m3 = debug.explain(

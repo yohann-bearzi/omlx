@@ -1935,10 +1935,11 @@ class _Kept:
     has its own native replay bound atomically into ``_slots``: ``dense_fast``
     for every scheduled dense route (including mma/msg, which inline
     ``N_size`` inside their compiled graph) and ``dot_fast`` for the Dot
-    plan's route (single row and scheduled Dot rows). A switch layer keeps its sorted tile in
-    ``sorted``. ``weight`` is the array the record was worked out over;
-    another array retires it whole, as a write of any tensor or attribute
-    does."""
+    plan's route (single row and scheduled Dot rows). A transformed dense
+    layer's replays, which take the rotated input, are `_tx_dot` and
+    `_tx_dense`. A switch layer keeps its sorted tile in ``sorted``.
+    ``weight`` is the array the record was worked out over; another array
+    retires it whole, as a write of any tensor or attribute does."""
 
     __slots__ = (
         "plan",
@@ -3170,7 +3171,6 @@ class _TransformedMixin:
         )
         if bound is not None:
             built.tx = (*bound, transforms.key(bound[0], bound[1]))
-            built._slots["no_dense_fast"] = True
         if existing is None:
             kept = self.__dict__.setdefault(_KEPT, built)
             if kept.weight is weight:
