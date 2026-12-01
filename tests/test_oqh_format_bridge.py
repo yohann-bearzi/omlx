@@ -1824,6 +1824,14 @@ def test_qwen35_plugin_refused_and_decision_models_stay_off_oqh_bridge(tmp_path)
     assert isinstance(model.proj, OqhAffineLinear)
     assert not isinstance(model.proj, FormatLinear)
 
+    named = tmp_path / "openjev-oqh-4bit"
+    named.mkdir()
+    (named / "config.json").write_text(json.dumps(oqh_cfg))
+    model = _StockSingle()
+    with format_load.loading(named):
+        model.load_weights(weights, strict=True)
+    assert isinstance(model.proj, FormatLinear)
+
 
 def _fast_oqh_linear(
     fmt, k: int, n: int, bits: int, gs: int, block: int, seed: int, signs=None

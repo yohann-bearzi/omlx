@@ -506,15 +506,50 @@ def test_load_hook_serves_the_checkpoint_with_fusion(tmp_path, moe, group_size):
     assert _rel(mlp(h), rows) < 0.03
 
 
-def test_lora_adapter_runs_on_fused_oqh_layers(tmp_path):
+@pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
+def test_dense_checkpoint_serves_on_the_format_bridge(tmp_path, group_size):
+    from mlx_lm.models.cache import make_prompt_cache
+
+    from omlx.formats import transforms
+    from omlx.formats.linear import FormatLinear
+    from omlx.patches import format_load
+
+    path, ref, count = _tiny_qwen(tmp_path, False, group_size)
+    install_load_hook()
+    format_load.apply_format_load_patch()
+    model, _ = load_model(path)
+    mode = "oqh" if group_size is None else "oqh_affine"
+    mods = [m for _, m in model.named_modules()]
+    assert sum(isinstance(m, FormatLinear) and m.mode == mode for m in mods) == count
+    assert isinstance(model.model.layers[0].mlp, transforms._FusedMLP)
+    ids = mx.array([[1, 5, 9, 2, 7, 3, 11, 4]])
+    want = ref(ids).astype(mx.float32)
+    tol = 0.03 if group_size is None else 0.06
+    assert _rel(model(ids).astype(mx.float32), want) < tol
+    cache = make_prompt_cache(model)
+    model(ids[:, :6], cache=cache)
+    step = mx.concatenate(
+        [model(ids[:, i : i + 1], cache=cache) for i in (6, 7)], axis=1
+    )
+    assert _rel(step.astype(mx.float32), want[:, 6:]) < tol
+
+
+@pytest.mark.parametrize("bridge", [False, True], ids=["upstream", "bridge"])
+def test_lora_adapter_runs_on_fused_oqh_layers(tmp_path, bridge):
     """Wrapped oQh projections leave the fused MLP and match the float twin."""
+    from omlx.formats import transforms
     from omlx.patches import format_load
 
     path, ref, _ = _tiny_qwen(tmp_path, False)
     install_load_hook()
-    with format_load.suspend_stock_switch():
+    if bridge:
+        format_load.apply_format_load_patch()
         model, _ = load_model(path)
-    assert type(model.model.layers[0].mlp).__name__.startswith("Oqh")
+        assert isinstance(model.model.layers[0].mlp, transforms._FusedMLP)
+    else:
+        with format_load.suspend_stock_switch():
+            model, _ = load_model(path)
+        assert type(model.model.layers[0].mlp).__name__.startswith("Oqh")
 
     mx.random.seed(5)
     tensors = {}
@@ -535,7 +570,10 @@ def test_lora_adapter_runs_on_fused_oqh_layers(tmp_path):
     base = ref(ids).astype(mx.float32)
     assert apply_adapter(model, adapter) == apply_adapter(ref, adapter) == 3
     mlp = model.model.layers[0].mlp
-    assert not type(mlp).__name__.startswith("Oqh")
+    if bridge:
+        assert not isinstance(mlp, transforms._FusedMLP)
+    else:
+        assert not type(mlp).__name__.startswith("Oqh")
     assert isinstance(mlp.gate_proj, LoRALinear)
     want = ref(ids).astype(mx.float32)
     assert _rel(want, base) > 0.05

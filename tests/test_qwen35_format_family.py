@@ -419,36 +419,58 @@ def test_qwen35_oqh_affine_siblings_follow_oqh_ported(tmp_path, monkeypatch):
     assert type(embedding) is FormatEmbedding
 
     # A PORTED family absent from OQH_PORTED still keeps oQh affine siblings on MLX.
-    monkeypatch.setattr(oqh_loading, "OQH_PORTED", frozenset({"qwen4_exp"}))
-    with mx.stream(mx.cpu), format_load.loading(tmp_path) as ckpt:
-        assert not ckpt.verified
-        assert ckpt.verified_modes == frozenset()
-        assert format_load._ported(ckpt) is False
-        linear_mlx = nn.Linear(128, 32, bias=False).to_quantized(group_size=64, bits=4)
-        embedding_mlx = nn.Embedding(32, 128).to_quantized(group_size=64, bits=4)
-    assert type(linear_mlx) is nn.QuantizedLinear
-    assert type(embedding_mlx) is nn.QuantizedEmbedding
+    with monkeypatch.context() as patch:
+        patch.setattr(oqh_loading, "OQH_PORTED", frozenset({"qwen4_exp"}))
+        with mx.stream(mx.cpu), format_load.loading(tmp_path) as ckpt:
+            assert not ckpt.verified
+            assert ckpt.verified_modes == frozenset()
+            assert format_load._ported(ckpt) is False
+            linear_mlx = nn.Linear(128, 32, bias=False).to_quantized(
+                group_size=64, bits=4
+            )
+            embedding_mlx = nn.Embedding(32, 128).to_quantized(group_size=64, bits=4)
+        assert type(linear_mlx) is nn.QuantizedLinear
+        assert type(embedding_mlx) is nn.QuantizedEmbedding
 
-    q4_dir = tmp_path / "qwen4_oqh"
-    q4_dir.mkdir()
-    q4_cfg = {
-        "model_type": "qwen4_exp",
-        "text_config": {"model_type": "qwen4_exp_text"},
-        "omlx_oqh": {"version": 1},
-        "quantization": {"bits": 4, "group_size": 64},
-    }
-    (q4_dir / "config.json").write_text(json.dumps(q4_cfg))
+        from omlx.oqh.loading import install_load_hook
+        from omlx.oqh.modules import OqhAffineLinear
+        from tests.test_formats_oqh import _group_case
+
+        tensors, _ = _group_case(256, 64, 4, 128, seed=17)
+        model = nn.Module()
+        model.proj = nn.Linear(256, 64, bias=False)
+        install_load_hook()
+        with format_load.loading(tmp_path):
+            model.load_weights([(f"proj.{k}", v) for k, v in tensors.items()])
+        assert isinstance(model.proj, OqhAffineLinear)
+
+        q4_dir = tmp_path / "qwen4_oqh"
+        q4_dir.mkdir()
+        q4_cfg = {
+            "model_type": "qwen4_exp",
+            "text_config": {"model_type": "qwen4_exp_text"},
+            "omlx_oqh": {"version": 1},
+            "quantization": {"bits": 4, "group_size": 64},
+        }
+        (q4_dir / "config.json").write_text(json.dumps(q4_cfg))
+        with mx.stream(mx.cpu), format_load.loading(q4_dir) as q4_ckpt:
+            assert q4_ckpt.verified is True
+            q4_ckpt.apply_model_config(
+                {
+                    "model_type": "qwen3_5",
+                    "text_config": {"model_type": "qwen3_5_text"},
+                }
+            )
+            assert q4_ckpt.verified is False
+            assert q4_ckpt.verified_modes == frozenset()
+            assert format_load._ported(q4_ckpt) is False
+
     with mx.stream(mx.cpu), format_load.loading(q4_dir) as q4_ckpt:
-        assert q4_ckpt.verified is True
         q4_ckpt.apply_model_config(
-            {
-                "model_type": "qwen3_5",
-                "text_config": {"model_type": "qwen3_5_text"},
-            }
+            {"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text"}}
         )
-        assert q4_ckpt.verified is False
-        assert q4_ckpt.verified_modes == frozenset()
-        assert format_load._ported(q4_ckpt) is False
+        assert q4_ckpt.verified is True
+        assert format_load._ported(q4_ckpt) is True
 
 
 def test_ported_skips_decision_probe_for_unported_family(tmp_path, monkeypatch):
