@@ -96,7 +96,7 @@ Installing the package is enough. oMLX reads the `omlx.quant_formats` entry poin
 - A mode has one format. A second format for a registered mode is refused.
 - A format states the revision of this page it is written for (`contract`). One that states none, or a revision this oMLX does not run, is refused. See [Versions](#versions).
 - oMLX's own formats (`BUILTIN`) register first, through the same `register`, so a plugin cannot replace one.
-- MLX's own modes (`affine`, `mxfp4`, `mxfp8`, `nvfp4`, any mode `mx.quantize` takes) are oMLX's built-in formats' only: a checkpoint of one of them loads as MLX's layers, except a stock affine checkpoint of a family the switch has ported (`omlx.patches.format_load.PORTED`): its matrices load as the built-in affine format's layers, in MLX's own layout, so the format's faces run them. A distributed load of the same checkpoint keeps MLX's layers on each rank. Another format under one of MLX's modes is refused: `quant format 'mxfp4': 'mxfp4' is one of MLX's own modes, which only oMLX's built-in formats take: register the format under a mode of its own`.
+- MLX's own modes (`affine`, `mxfp4`, `mxfp8`, `nvfp4`, any mode `mx.quantize` takes) are oMLX's built-in formats' only: a checkpoint of one of them loads as MLX's layers, except a stock affine checkpoint of a family the switch has ported (`omlx.patches.format_load.PORTED`) -- and stock `mxfp8`/`mxfp4` checkpoints of `deepseek_v41`, whose own loader builds built-in format layers: its matrices load as the built-in format's layers, in MLX's own layout, so the format's faces run them. A distributed load of the same checkpoint keeps MLX's layers on each rank. Another format under one of MLX's modes is refused: `quant format 'mxfp4': 'mxfp4' is one of MLX's own modes, which only oMLX's built-in formats take: register the format under a mode of its own`.
 - Plugins register in the order of their entry points' names, then of their values (`my_package:FORMAT`). Of two that claim one mode, the first is kept.
 - A plugin is logged when it is loaded, with the distribution that installed it and the modes it registered: `quant format plugin myformat (my-package 0.1.0) registered myformat`.
 - A plugin that fails to import or to register is logged (`quant format plugin NAME (VALUE) failed to load`) and skipped, with every format registered while it loaded. The server still starts. A checkpoint of a mode it registered, or handed to `register` (which refused it), before it failed is then refused with what failed (the first such plugin's, in the order plugins register; none once a later plugin registers the mode; a plugin that fails before it hands a format to `register`, its import for one, names no mode, and its checkpoints are told to install the plugin they record): `quant format 'myformat' of the checkpoint at /models/my-model (written by my-package 0.2.0; installed: none): my-package 0.2.0 is installed but did not load: quant format 'myformat' is written for revision 2 of the format contract; this oMLX runs revision 1: update oMLX`.
@@ -359,13 +359,14 @@ E8M0 byte; their `Tile` face decodes a run of 8 codes with bit shifts and
 applies the group's scale, with no lookup table. `layout` returns None for
 a K that 32 does not divide.
 
-Both are MLX's own modes, so the stock switch does not take their stock
-checkpoints: an unrecorded checkpoint of either loads as MLX's layers in
-every family, and such a layer gets no face (`formats.dot` and
-`formats.tile` give it none). Their format layers come only from a
-checkpoint that records the format, in a family the stock switch has
-ported (`PORTED`); a record of either in any other family is refused at
-load.
+Both are MLX's own modes, so the generic stock switch does not take their stock
+checkpoints: an unrecorded checkpoint of either loads as MLX's layers in every
+family except `deepseek_v41` (whose own loader builds built-in `mxfp8`/`mxfp4`
+format layers for stock checkpoints once `deepseek_v41` is in `PORTED`), and an
+MLX layer gets no face (`formats.dot` and `formats.tile` give it none). In
+other families, their format layers come only from a checkpoint that records
+the format, in a family the stock switch has ported (`PORTED`); a record of
+either in any other family is refused at load.
 
 ### Future `CONTRACT >= 2` sketch (fused on-the-fly dot transform)
 
@@ -455,7 +456,7 @@ The record is that of the checkpoint the load reads. oMLX wraps the libraries' f
   while oMLX loads a checkpoint of a family verified with quant formats, and this one is
   built outside such a load (by a family's own loader, or by hand): load the checkpoint
   with mlx-lm's or mlx-vlm's load_model`.
-- MoE expert offload offloads no expert of a model with any format's layer (one its config records or names, that its load built, or that the stock switch builds for a ported family), and says so once: the model loads with every expert resident, and admission counts them in full (DEFERRED row 14).
+- MoE expert offload offloads no expert of a model with any format's layer (one its config records or names, that its load built, or that the stock switch builds for a ported family), and says so once: the model loads with every expert resident, and admission counts them in full (DEFERRED row 14). Stock `deepseek_v41` checkpoints are the exception: they offload their routed experts pre-load via `deepseek_v41.moe_offload` while plugin-format `deepseek_v41` checkpoints remain refused via `in_quant_format`.
 - The format layers built on a thread while one runs (or on a thread that copied its context, while it runs) belong to its checkpoint, and a load nested in another reads its own; a load of the same checkpoint (a view of links to it) on the same thread inside a library's loader is that loader's load, which checks it when it returns.
 - A format's layer built anywhere else is refused: `quant format 'myformat': a layer is
   built outside a checkpoint's load, which gives it the record to be read with: load the

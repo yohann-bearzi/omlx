@@ -472,7 +472,7 @@ PATH_DECISIONS = {
     "omlx/patches/deepseek_v4/utils_patch.py": (UNSERVED, "family not ported"),
     "omlx/patches/deepseek_v4/verify_qmv.py": (UNSERVED, "family not ported"),
     "omlx/patches/deepseek_v41/a8.py": (
-        "declines (guarded against _FormatLayer; format checkpoints keep A16)",
+        "declines plugin _FormatLayer; stock affine/mxfp8/mxfp4 layers run A8",
         "tests/test_deepseek_v41_format_decline.py::test_a8_readers_decline_format_layers",
     ),
     "omlx/patches/deepseek_v41/decode_fused.py": (
@@ -1021,7 +1021,6 @@ EXPECTED = {
         "read bits",
     ),
     ("omlx/patches/deepseek_v41/a8.py", "_mx"): ("getattr group_size", "read bits"),
-    ("omlx/patches/deepseek_v41/a8.py", "_plan"): ("read scales",),
     ("omlx/patches/deepseek_v41/a8.py", "tag_dense_a8"): ("read bits", "read scales"),
     ("omlx/patches/deepseek_v41/decode_fused.py", "_woa_mxfp8"): (
         "quantize-call " "quantize",

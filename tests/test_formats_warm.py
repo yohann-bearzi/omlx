@@ -1421,3 +1421,60 @@ def test_sorted_blocks_proof_failure_falls_back(monkeypatch):
         assert layer._sorted_blocks(x, idx, layer._keep()) is None
         # Subsequent call sees failed proof and returns None without re-proving.
         assert layer._sorted_blocks(x, idx, layer._keep()) is None
+
+
+def test_sorted_blocks_warm_matches_serve(monkeypatch):
+    from omlx.formats import linear, mxfp, tuning
+
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    fmt = mxfp.MXFP4
+    k, n, experts = 256, 64, 4
+    layout = fmt.layout(k, n, 4, 32)
+    tensors = {
+        name: mx.zeros((experts, *shape), dtype)
+        for name, (shape, dtype) in layout.items()
+    }
+    policy = tuning.DenseTilePolicy("steel", 32, 32, 32, 1, 2, gx=8)
+    monkeypatch.setattr(
+        tuning,
+        "row_bounds",
+        lambda route, **kw: (16,) if route == "sorted_gather" else (),
+    )
+    monkeypatch.setattr(
+        tuning,
+        "lookup",
+        lambda route, face, **kw: policy if route == "sorted_gather" else None,
+    )
+    with testing.fresh_proofs(), testing.verified("deepseek_v41"):
+        for fut in warm_layer(
+            FormatSwitchLinear,
+            fmt,
+            4,
+            32,
+            k,
+            tensors,
+            layout,
+            dtypes=(mx.bfloat16,),
+        ):
+            fut.result()
+        before = kernels.proof_count()
+        w1 = FormatSwitchLinear(fmt, 4, 32, k, dict(tensors))
+        w3 = FormatSwitchLinear(fmt, 4, 32, k, dict(tensors))
+        x = mx.zeros((16, 1, k), mx.bfloat16)
+        idx = mx.zeros((16,), mx.uint32)
+        single = w1._sorted_blocks(x, idx, w1._keep())
+        assert single is not None
+        mx.eval(single)
+        assert single.shape == (16, 1, n)
+        paired = w1._sorted_blocks(x, idx, w1._keep(), w3)
+        assert paired is not None
+        mx.eval(paired)
+        assert paired.shape == (16, 1, 2 * n)
+        assert kernels.proof_count() == before
+        route = w1._block_route(w1._keep(), mx.bfloat16, 16)
+        assert route is not None
+        face, _, operands, _ = route
+        dtypes = tuple(a.dtype for a in operands)
+        linear._sorted_blocks_proof(face, dtypes, False).failed = True
+        assert w1._sorted_blocks(x, idx, w1._keep()) is None

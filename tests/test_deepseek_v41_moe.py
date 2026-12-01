@@ -7,9 +7,14 @@ import numpy as np
 import pytest
 
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
-from omlx.patches.deepseek_v41 import a8, language
+from omlx.formats import mxfp, testing
+from omlx.patches.deepseek_v41 import a8, language, quantization
 from omlx.patches.deepseek_v41.config import ModelConfig
-from omlx.patches.deepseek_v41.quantization import QuantizedProjection
+from omlx.patches.deepseek_v41.quantization import (
+    QuantizedProjection,
+    V41FormatLinear,
+    V41FormatSwitchLinear,
+)
 
 
 @pytest.mark.parametrize("length", [1, 32])
@@ -235,3 +240,60 @@ def test_expert_rejects_prequantized_input_for_unquantized_projections():
     expert = language.Expert(ModelConfig(dim=64, moe_inter_dim=64))
     with pytest.raises(ValueError, match="matching quantized projections"):
         expert(mx.zeros((1, 1, 64)), input_quantized=True)
+
+
+def test_tag_dense_a8_tags_stock_format_layers(monkeypatch):
+    mx.random.seed(19)
+    config = ModelConfig(
+        dim=256,
+        moe_inter_dim=128,
+        n_routed_experts=8,
+        n_activated_experts=2,
+        a8_prefill=True,
+        a8_prefill_min_tokens=128,
+    )
+    moe = language.MoE(config)
+    moe.gate.weight = mx.random.normal((8, 256))
+    with testing.verified("deepseek_v41"):
+        for name, shape in (("w1", (128, 256)), ("w3", (128, 256)), ("w2", (256, 128))):
+            w_sh = mx.random.normal(shape).astype(mx.bfloat16) * 0.05
+            pw, ps = mx.quantize(w_sh, bits=8, group_size=32, mode="mxfp8")
+            setattr(
+                moe.shared_experts,
+                name,
+                V41FormatLinear(
+                    mxfp.MXFP8, 8, 32, shape[1], {"weight": pw, "scales": ps}
+                ),
+            )
+            w_rt = mx.random.normal((8, *shape)).astype(mx.bfloat16) * 0.05
+            rw, rs = mx.quantize(w_rt, bits=4, group_size=32, mode="mxfp4")
+            setattr(
+                moe.experts,
+                name,
+                V41FormatSwitchLinear(
+                    mxfp.MXFP4, 4, 32, shape[1], {"weight": rw, "scales": rs}
+                ),
+            )
+    assert a8.tag_dense_a8(SimpleNamespace(layers=[moe]), 128) == 3
+    if quant_fast.oq_a8_available():
+        x = mx.random.normal((1, 256, 256), key=mx.random.key(3)).astype(mx.bfloat16)
+        assert a8.dense_a8(moe.shared_experts.w1, x) is not None
+        dense_calls = []
+        real_dense = quantization.dense_a8
+
+        def spy_dense(proj, arr):
+            out = real_dense(proj, arr)
+            dense_calls.append(out is not None)
+            return out
+
+        monkeypatch.setattr(quantization, "dense_a8", spy_dense)
+        y_direct = moe.shared_experts.w1(x)
+        mx.eval(y_direct)
+        assert dense_calls == [True]
+
+        indices, weights = moe.gate(x, None)
+        flat = indices.reshape(-1)
+        order = mx.argsort(flat)
+        assert (
+            a8.routed_experts_a8(moe.experts, x, flat, order, weights, 128) is not None
+        )

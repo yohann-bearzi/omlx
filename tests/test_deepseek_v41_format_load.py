@@ -471,3 +471,53 @@ def test_attention_input_projections_quantizes_v41_format_linear_once(monkeypatc
         np.testing.assert_allclose(
             kv.astype(mx.float32), att.wkv(x).astype(mx.float32), atol=1e-5
         )
+
+
+def test_mtp_warm_uses_topk_fallback(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_affine_checkpoint
+
+    from omlx.patches.deepseek_v41 import loading
+
+    def _collect_per_rows(subdir, dspark_topk):
+        root = tmp_path / subdir
+        root.mkdir()
+        ckpt, _ = write_affine_checkpoint(
+            root,
+            vision=False,
+            preserve_mtp=True,
+            n_mtp_layers=1,
+            dspark_block_size=3,
+            dspark_noise_token_id=2,
+            dspark_target_layer_ids=(0, 1, 2),
+            n_activated_experts=2,
+            dspark_n_routed_experts=4,
+            dspark_n_activated_experts=dspark_topk,
+            dspark_markov_rank=32,
+        )
+        seen = {}
+        real_build = loading._build_format_layer
+
+        def spy_build(name, *args, per_rows=(1,), **kwargs):
+            seen[name] = per_rows
+            return real_build(name, *args, per_rows=per_rows, **kwargs)
+
+        monkeypatch.setattr(loading, "_build_format_layer", spy_build)
+        model, _ = load(ckpt, engram_ssd_offload=True, preserve_mtp=True)
+        model.close()
+        return seen
+
+    fallback = _collect_per_rows("fallback", 0)
+    draft_w1 = [k for k in fallback if ".mtp." in k and k.endswith(".w1")]
+    assert draft_w1
+    assert all(fallback[k] == (1, 2) for k in draft_w1)
+
+    explicit = _collect_per_rows("explicit", 1)
+    draft_w1_ex = [k for k in explicit if ".mtp." in k and k.endswith(".w1")]
+    backbone_w1_ex = [
+        k
+        for k in explicit
+        if ".mtp." not in k and ".experts." in k and k.endswith(".w1")
+    ]
+    assert draft_w1_ex and backbone_w1_ex
+    assert all(explicit[k] == (1,) for k in draft_w1_ex)
+    assert all(explicit[k] == (1, 2) for k in backbone_w1_ex)

@@ -315,6 +315,9 @@ class V41FormatLinear(FormatLinear):
         return super().__call__(x)
 
     def __call__(self, x):
+        y = dense_a8(self, x)
+        if y is not None:
+            return y
         if self.quantize_input:
             x = quantize_activation(x)
         return super().__call__(x)

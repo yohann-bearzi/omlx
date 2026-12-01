@@ -1125,6 +1125,8 @@ def apply_moe_expert_offload(
         return 0
     config_path = Path(model_dir) / "config.json"
     config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    if config.get("model_type") == "deepseek_v41" and not in_quant_format(config):
+        return 0
     if (
         in_quant_format(config)
         or in_ported_family(config)

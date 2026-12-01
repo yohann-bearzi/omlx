@@ -271,6 +271,12 @@ def test_deepseek_v41_family_ci_decode_verify_prefill_ced_rollback(
             assert mx.all(mx.isfinite(logits_ced)).item()
             assert ced_cache[0].size() == prompt.shape[1]
 
+            long_prompt = mx.array([[3 + i % 60 for i in range(64)]])
+            long_cache = lm.make_cache()
+            logits_long = lm(long_prompt, cache=long_cache)
+            mx.eval(logits_long)
+            assert mx.all(mx.isfinite(logits_long)).item()
+
             # 2. Single-token fused decode (B=1) + batched fused decode (B=2).
             decode_calls = []
             real_decode = decode_fused.decode_block

@@ -4031,6 +4031,7 @@ def warm_report(
             layer_inst: dict[Any, Any] = {}
             layer_proofs: dict[Any, list[tuple[Any, Any]]] = {}
             layer_tasks: list[tuple[Any, Any, Any]] = []
+            tile_face = None
             if isinstance(layer, FormatSwitchLinear):
                 tile_face = formats.tile(layer, k, n)
                 task_kname = (
@@ -4076,7 +4077,15 @@ def warm_report(
                 total_requested += 1
                 task_key = (id(proof_obj), metal)
                 task_counts[task_key] = task_counts.get(task_key, 0) + 1
-                unique_tasks.setdefault(task_key, (proof_obj, metal, build, task_kname))
+                kname = (
+                    f"omlx_gather_block_{tile_face.key}"
+                    if tile_face is not None
+                    and isinstance(metal, tuple)
+                    and len(metal) == 5
+                    and isinstance(metal[3], tuning.DenseTilePolicy)
+                    else task_kname
+                )
+                unique_tasks.setdefault(task_key, (proof_obj, metal, build, kname))
 
         # Snapshot already_built BEFORE submitting any warm futures.
         inst_built_before = {inst: (inst in inst.kernel._built) for inst in instances}

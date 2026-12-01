@@ -7,10 +7,11 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+from ... import formats
 from ...formats.linear import _FormatLayer
 from .loading import set_module
 from .oq import requantize_projection
-from .quantization import QuantizedProjection
+from .quantization import QuantizedProjection, V41FormatLinear, V41FormatSwitchLinear
 
 
 class _CaptureBlock:
@@ -65,6 +66,20 @@ def _quantized_block(block, bits, eligible=None, progress=None):
                 }
                 if "biases" in module:
                     values[path + ".biases"] = module.biases
+            elif isinstance(
+                module, (V41FormatLinear, V41FormatSwitchLinear)
+            ) and module.mode in ("affine", "mxfp8", "mxfp4"):
+                source_spec = dict(
+                    bits=module.bits,
+                    mode=module.mode,
+                    group_size=module.group_size,
+                    quantize_input=module.quantize_input,
+                )
+                if module.input_dims % 64:
+                    continue
+                values = {
+                    f"{path}.{n}": module[n] for n in formats.tensor_names(module)
+                }
             elif isinstance(module, nn.Linear) and "bias" not in module:
                 source_spec = None
                 width = module.weight.shape[-1]

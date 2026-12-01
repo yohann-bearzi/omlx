@@ -413,3 +413,49 @@ def test_mtp_cache_reuse_requires_v41_preservation_policy(
         oq._oqe_cache_missing_mtp_entries(cache, {"model_type": model_type}, "source")
         is missing
     )
+
+
+def test_stock_format_source_is_calibrated(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_affine_checkpoint
+
+    from omlx import oq
+    from omlx.patches.deepseek_v41 import calibration, loading
+    from omlx.patches.deepseek_v41.quantization import (
+        V41FormatLinear,
+        V41FormatSwitchLinear,
+    )
+    from omlx.patches.deepseek_v41.sensitivity import _quantized_block
+
+    source, _ = write_affine_checkpoint(tmp_path, vision=False)
+    model, processor = loading.load(source, engram_ssd_offload=True)
+    try:
+        layer0 = model.language_model.layers[0]
+        assert isinstance(layer0.attn.wq_a, V41FormatLinear)
+        assert isinstance(layer0.ffn.experts.w1, V41FormatSwitchLinear)
+        samples = mx.array([[3, 4, 5, 6], [7, 8, 9, 10]])
+        monkeypatch.setattr(
+            oq,
+            "_load_calibration_data",
+            lambda tokenizer, dataset, n, length: samples[:n],
+        )
+        entries, _ = calibration.collect_imatrix(
+            model, processor.tokenizer, num_samples=2, seq_length=4
+        )
+        assert "language_model.layers.0.attn.wq_a" in entries
+        assert "language_model.layers.0.ffn.experts.w1" in entries
+
+        gram = oq._OQGramCollector()
+        gram.install(layer0.ffn.experts)
+        try:
+            gram.begin_forward()
+            cache = model.language_model.make_cache()
+            logits = model.language_model(samples[:1], cache=cache)
+            mx.eval(logits)
+        finally:
+            gram.restore(layer0.ffn.experts)
+        assert gram.switch_rows
+
+        with _quantized_block(layer0, 3) as changed:
+            assert changed > 0
+    finally:
+        model.close()

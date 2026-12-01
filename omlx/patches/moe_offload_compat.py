@@ -36,7 +36,8 @@ IN_QUANT_FORMAT = (
 
 def in_ported_family(config) -> bool:
     """Whether the stock switch loads this family's matrices as format layers:
-    its experts then stay resident too (DEFERRED row 14)."""
+    its experts then stay resident too (DEFERRED row 14), except stock
+    ``deepseek_v41`` checkpoints which use ``deepseek_v41.moe_offload``."""
     from .format_load import ported_family
 
     return ported_family(config)

@@ -17,7 +17,9 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...formats.affine import AffineFormat
 from ...formats.linear import _FormatLayer
+from ...formats.mxfp import Mxfp4Format, Mxfp8Format
 from ..m5_gather_qmm_a8 import (
     _FMT_INT8,
     _FMT_MXFP4,
@@ -40,14 +42,24 @@ _DENSE_BM = 128
 MIN_TOKENS_FLOOR = _MIN_TOKENS_FLOOR
 
 
+_STOCK_FORMATS = (AffineFormat, Mxfp8Format, Mxfp4Format)
+
+
+def _is_plugin(projection):
+    return (
+        isinstance(projection, _FormatLayer)
+        and type(getattr(projection, "fmt", None)) not in _STOCK_FORMATS
+    )
+
+
 def _not_format(projection):
-    return not isinstance(projection, _FormatLayer)
+    return not _is_plugin(projection)
 
 
 def _affine_gs64(projection, bits, ndim):
     """Affine GS64 codes with matching fp16/bf16 scales and biases, as the
     A8 kernels read them."""
-    if isinstance(projection, _FormatLayer):
+    if _is_plugin(projection):
         return False
     weight = projection.get("weight")
     scales, biases = projection.get("scales"), projection.get("biases")
@@ -72,7 +84,11 @@ def _affine_gs64(projection, bits, ndim):
 
 def _mx(projection, mode, ndim):
     """Source-precision MX codes with E8M0 scales per 32 and no bias."""
-    if isinstance(projection, _FormatLayer):
+    if (
+        _is_plugin(projection)
+        or "weight" not in projection
+        or "scales" not in projection
+    ):
         return False
     weight, scales = projection.get("weight"), projection.get("scales")
     return (
@@ -130,10 +146,13 @@ def tag_dense_a8(language_model, min_tokens, skip=(), group_scales=False) -> int
 
 def _plan(projection, x):
     tag = getattr(projection, _PLAN, None)
-    if tag is None or isinstance(projection, _FormatLayer):
+    if tag is None or _is_plugin(projection):
+        return None
+    scales = projection.get("scales")
+    if tag[0] is not _MXFP8 and scales is None:
         return None
     # MX scales are E8M0 bytes; the output takes the activation dtype.
-    dtype = x.dtype if tag[0] is _MXFP8 else projection.scales.dtype
+    dtype = x.dtype if tag[0] is _MXFP8 else scales.dtype
     if x.dtype not in (mx.float16, mx.bfloat16) or not _tokens(x, tag[1], dtype):
         return None
     return tag[0]
@@ -142,10 +161,16 @@ def _plan(projection, x):
 def _mxfp8_gather(x, projections, **kwargs):
     """Dense MXFP8 projections of ``x`` as a one-expert INT8 gather; a second
     projection is the up half of a paired SwiGLU."""
-    if not all(_not_format(p) for p in projections):
-        return None
+    pairs = []
+    for p in projections:
+        if not _not_format(p):
+            return None
+        w, s = p.get("weight"), p.get("scales")
+        if w is None or s is None:
+            return None
+        pairs.append(mxfp8_to_int8(w[None], s[None]))
     rows = x.size // x.shape[-1]
-    (w, s), *up = [mxfp8_to_int8(p.weight[None], p.scales[None]) for p in projections]
+    (w, s), *up = pairs
     y = sorted_gather_qmm_a8_mx(
         x.reshape(rows, 1, x.shape[-1]),
         w,
@@ -241,6 +266,12 @@ def routed_experts_a8(experts, x, flat, order, weights, min_tokens):
         and _not_format(w1)
         and _not_format(w3)
         and _not_format(w2)
+        and "weight" in w1
+        and "scales" in w1
+        and "weight" in w3
+        and "scales" in w3
+        and "weight" in w2
+        and "scales" in w2
     ):
         return None
     if _mx(w1, "mxfp4", 3) and _mx(w3, "mxfp4", 3) and _mx(w2, "mxfp4", 3):
@@ -291,6 +322,8 @@ def routed_experts_a8(experts, x, flat, order, weights, min_tokens):
             # would spread over the whole row.
             group_scales=True,
         )
+    if "biases" not in w1 or "biases" not in w3 or "biases" not in w2:
+        return None
     hidden = sorted_gather_qmm_a8(
         rows,
         w1.weight,

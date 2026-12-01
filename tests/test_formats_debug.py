@@ -2909,3 +2909,18 @@ def test_warm_report_and_explain_name_register_and_interleaved_nax_kernels(
         assert f"omlx_nax_dense_{tile_face.key}" in names, names
         assert f"omlx_nax_interleaved_dense_{tile_face.key}" in names, names
         assert all(n != "omlx_unknown_kernel" for n in names), names
+
+
+def test_warm_report_names_sorted_blocks(monkeypatch):
+    chip = "applegpu_g15d_c80"
+    layer = debug.make_layer("mxfp4", bits=4, group_size=32, k=5120, n=2304, experts=4)
+    tile_face = formats.tile(layer, 5120, 2304)
+    assert tile_face is not None
+    monkeypatch.setattr(tuning, "current_chip", lambda: chip)
+    tuning.reset_cache()
+    try:
+        rep = debug.warm_report(layer, dtypes=(mx.bfloat16,), compile=False)
+    finally:
+        tuning.reset_cache()
+    names = [p.kernel_name for p in rep.pipelines]
+    assert f"omlx_gather_block_{tile_face.key}" in names, names

@@ -1441,8 +1441,8 @@ def test_block_looks_its_plan_up_once(monkeypatch):
 def test_mxfp8_face_is_cached():
     from omlx.patches.deepseek_v41 import gemv
 
-    assert gemv._mxfp8_face(4096, 512, False) is gemv._mxfp8_face(4096, 512, False)
-    assert gemv._mxfp8_face(4096, 512, True) is gemv._mxfp8_face(4096, 512, True)
+    assert gemv._mxfp8_face(512, False) is gemv._mxfp8_face(512, False)
+    assert gemv._mxfp8_face(512, True) is gemv._mxfp8_face(512, True)
 
 
 def test_no_together():

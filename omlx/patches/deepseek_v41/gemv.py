@@ -53,7 +53,7 @@ def project_rows(x, face, tensors, n, *, wide=False):
 
 
 @cache
-def _mxfp8_face(k, n, wide):
+def _mxfp8_face(n, wide):
     return _tile(8) if wide else _dot(8, 8, n)
 
 
@@ -85,7 +85,7 @@ def mxfp8_gemv(x, weight, scales):
     elif rows not in (4, 5):
         return None
     wide = rows != 1
-    face = _mxfp8_face(k, n, wide)
+    face = _mxfp8_face(n, wide)
     return project_rows(x, face, (weight, scales), n, wide=wide)
 
 
@@ -110,5 +110,5 @@ def mxfp8_gemv_each(x, weight, scales):
         or mx.default_device() != mx.gpu
     ):
         return None
-    face = _mxfp8_face(k, n, False)
+    face = _mxfp8_face(n, False)
     return project_rows(x, face, (weight, scales), n)

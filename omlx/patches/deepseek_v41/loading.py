@@ -548,11 +548,9 @@ def load(
                         reader = format_reader(spec["mode"])
                         if reader is not None:
                             if f"{name}.{reader.codes_name}" in values:
-                                topk = (
-                                    config.dspark_n_activated_experts
-                                    if ".mtp." in name
-                                    else config.n_activated_experts
-                                )
+                                topk = config.get_moe_config(
+                                    config.n_layers if ".mtp." in name else 0
+                                )[1]
                                 per_rows = (
                                     (1, topk)
                                     if name.endswith((".w1", ".w3")) and topk > 1
