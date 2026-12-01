@@ -543,8 +543,9 @@ def test_compensated_splitk_rounds_across_a_bf16_midpoint():
     assert _same_bits(actual, expected)
 
 
-def test_m3_dense_prefill_rounds_the_sum_of_all_eight_partitions():
-    n, k, rows = 1280, 5120, 64
+@pytest.mark.parametrize("rows", (64, 512))
+def test_m3_dense_prefill_rounds_the_sum_of_all_eight_partitions(rows):
+    n, k = 1280, 5120
     weight = mx.full((n, k // 4), 0x38383838, mx.uint32)
     scales = mx.full((n, k // 32), 127, mx.uint8)
     x = mx.zeros((rows, k), mx.bfloat16)
@@ -873,18 +874,35 @@ def test_sorted_register_rounds_affine_midpoints_on_both_sides():
 
 
 @pytest.mark.parametrize("paired", [False, True])
-def test_sorted_expert_blocks_project_each_matrix_through_its_tile(toy, paired):
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_sorted_expert_blocks_project_each_matrix_through_its_tile(
+    toy, paired, interleaved
+):
     k, n = 256, 64
+    if interleaved and not _NAX:
+        pytest.skip("the interleaved NAX prefetch policy requires NAX")
     face = _tile_toy("expert_blocks")
     toy(face)
     stacks = [_stack(n, k, seed) for seed in range(1 + paired)]
     x, ids = _rows(k)
     x = mx.eye(k, dtype=x.dtype)[mx.arange(ids.size) % k, None, :]
-    policy = (
-        DenseTilePolicy("nax", 32, 32, 64, 2, 1, sched="prefetch", gx=8)
-        if _NAX
-        else DenseTilePolicy("steel", 32, 32, 32, 1, 2, gx=8)
-    )
+    if interleaved:
+        policy = DenseTilePolicy(
+            "nax",
+            64,
+            32,
+            64,
+            4,
+            1,
+            sched="prefetch",
+            gx=8,
+            row_pad=0,
+            interleaved_weights=True,
+        )
+    elif _NAX:
+        policy = DenseTilePolicy("nax", 32, 32, 64, 2, 1, sched="prefetch", gx=8)
+    else:
+        policy = DenseTilePolicy("steel", 32, 32, 32, 1, 2, gx=8)
     kernel = tile_gather.block_kernel(face, policy, paired)
     operands = [(stack["codes"], stack["group_scales"]) for stack in stacks]
     actual = tile_gather.launch_blocks(kernel, x, operands, ids, policy)

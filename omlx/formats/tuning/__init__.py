@@ -226,12 +226,20 @@ def register_skeleton(route: str, text: str, *, variant: str | None = None) -> N
 
 def skeleton_digest(route: str, params=None) -> str | None:
     """The hash of the skeleton template the route emits today."""
+    base_route = route
     if (
         route in ("dense_tile", "sorted_gather")
         and isinstance(params, DenseTilePolicy)
         and params.skeleton_variant
     ):
         route = f"{route}/{params.skeleton_variant}"
+    if (
+        base_route == "dense_tile"
+        and isinstance(params, DenseTilePolicy)
+        and params.compensated_bf16
+        and params.split_k > 1
+    ):
+        route = f"{route}/splitk_bf16"
     with _LOCK:
         return _SKELETON_DIGEST.get(route)
 

@@ -1997,3 +1997,10 @@ def test_35b_q4_intermediate_prefill_uses_two_simdgroups():
         _assert_c2(
             tile_dense._launch(kernel, policy, x, plan.operands), stock(x), x, stock
         )
+
+
+def test_m5_default_same_at_511_and_512():
+    default = tile_dense._default_nax_policy
+    assert default(8, 511, 2048, 2048) == default(8, 512, 2048, 2048)
+    assert default(8, 511, 2048, 4096) == default(8, 512, 2048, 4096)
+    assert default(8, 320, 2048, 4096) != default(8, 512, 2048, 4096)

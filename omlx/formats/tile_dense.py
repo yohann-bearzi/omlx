@@ -1495,6 +1495,21 @@ _COMPENSATED_BF16_SOURCE = """
     rounded="y[gid] = T(total);",
 )
 
+_SKELETON_SPLITK_BF16_TEXT = (
+    _SKELETON_TEXT + "\0" + _COMPENSATED_BF16_HEADER + "\0" + _COMPENSATED_BF16_SOURCE
+)
+tuning.register_skeleton(
+    "dense_tile", _SKELETON_SPLITK_BF16_TEXT, variant="splitk_bf16"
+)
+_NAX_PACKED_SPLITK_BF16_TEXT = (
+    _NAX_PACKED_TEXT + "\0" + _COMPENSATED_BF16_HEADER + "\0" + _COMPENSATED_BF16_SOURCE
+)
+tuning.register_skeleton(
+    "dense_tile",
+    _NAX_PACKED_SPLITK_BF16_TEXT,
+    variant="packed_prefetch/splitk_bf16",
+)
+
 _REGISTER_BF16_REDUCER = """template <int PARTITIONS, typename Pointer, typename Index>
 inline bfloat omlx_sum_bf16(Pointer parts, Index stride) {
 """ + _BF16_SUM.substitute(
@@ -2792,7 +2807,7 @@ def _default_nax_policy(bits: int, rows: int, n: int, k: int) -> DenseTilePolicy
                 pad_bytes=8192,
                 sched="seg",
             )
-        if rows >= 512 and tgs_128 >= 80:
+        if rows > 320 and tgs_128 >= 80:
             return DenseTilePolicy(
                 "nax",
                 128,

@@ -26,6 +26,7 @@ from omlx.formats import (
 from omlx.formats.tuning import schema
 
 CHIP = "applegpu_g17s_c1"
+_IMPORTED_SKELETONS = dict(tuning._SKELETON_DIGEST)
 
 
 @pytest.fixture(autouse=True)
@@ -351,6 +352,16 @@ def test_v41_shapes_present_in_tuning_tables(monkeypatch, chip):
     tuning.register_skeleton(
         "dense_tile", tile_dense._NAX_PACKED_QMV_TEXT, variant="packed_qmv_nax"
     )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._SKELETON_SPLITK_BF16_TEXT,
+        variant="splitk_bf16",
+    )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._NAX_PACKED_SPLITK_BF16_TEXT,
+        variant="packed_prefetch/splitk_bf16",
+    )
     tuning.register_skeleton("sorted_gather", tile_gather._BLOCK_SKELETON_TEXT)
     tuning.register_skeleton(
         "sorted_gather",
@@ -435,6 +446,16 @@ def test_every_in_tree_entry_is_current(tmp_path):
     )
     tuning.register_skeleton(
         "dense_tile", tile_dense._NAX_PACKED_QMV_TEXT, variant="packed_qmv_nax"
+    )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._SKELETON_SPLITK_BF16_TEXT,
+        variant="splitk_bf16",
+    )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._NAX_PACKED_SPLITK_BF16_TEXT,
+        variant="packed_prefetch/splitk_bf16",
     )
     tuning.register_skeleton("sorted_gather", tile_gather._BLOCK_SKELETON_TEXT)
     tuning.register_skeleton(
@@ -2863,3 +2884,61 @@ def test_packed_dense_policies_round_trip_and_validate():
             "compensated_bf16": pol.compensated_bf16,
         }
         assert tuning.schema.params_from_json("dense_tile", raw) == pol
+
+
+def test_compensated_splitk_is_in_the_digest(monkeypatch):
+    tuning.register_skeleton("dense_tile", "base")
+    tuning.register_skeleton("dense_tile", "splitk", variant="splitk_bf16")
+    tuning.register_skeleton("dense_tile", "packed", variant="packed_prefetch")
+    tuning.register_skeleton(
+        "dense_tile", "packed-splitk", variant="packed_prefetch/splitk_bf16"
+    )
+    tuning.register_skeleton("dense_tile", "reg-bf16", variant="register_bf16")
+    tuning.register_skeleton("sorted_gather", "sg-base")
+
+    steel_comp = schema.DenseTilePolicy(
+        "steel", 32, 32, 32, 1, 2, split_k=8, compensated_bf16=True
+    )
+    steel_plain = schema.DenseTilePolicy("steel", 32, 32, 32, 1, 2, split_k=8)
+    assert tuning.skeleton_digest("dense_tile", steel_comp) != tuning.skeleton_digest(
+        "dense_tile"
+    )
+    assert tuning.skeleton_digest("dense_tile", steel_plain) == tuning.skeleton_digest(
+        "dense_tile"
+    )
+
+    packed_comp = schema.DenseTilePolicy(
+        "nax",
+        64,
+        64,
+        64,
+        4,
+        1,
+        split_k=4,
+        sched="packed_prefetch",
+        compensated_bf16=True,
+    )
+    packed_plain = schema.DenseTilePolicy(
+        "nax", 64, 64, 64, 4, 1, split_k=1, sched="packed_prefetch"
+    )
+    assert tuning.skeleton_digest("dense_tile", packed_comp) != tuning.skeleton_digest(
+        "dense_tile", packed_plain
+    )
+
+    reg_comp = schema.DenseTilePolicy(
+        "nax", 8, 16, 64, 8, 1, sched="register", compensated_bf16=True
+    )
+    assert tuning.skeleton_digest("dense_tile", reg_comp) is not None
+    assert tuning.skeleton_digest(
+        "sorted_gather", steel_comp
+    ) == tuning.skeleton_digest("sorted_gather")
+
+    monkeypatch.setattr(tuning, "_SKELETON_DIGEST", dict(_IMPORTED_SKELETONS))
+    assert tuning.skeleton_digest("dense_tile", steel_comp) == "55330bab78f9"
+    assert tuning.skeleton_digest("dense_tile", packed_comp) == "d4969024732e"
+    assert tuning.skeleton_digest("dense_tile", steel_comp) != tuning.skeleton_digest(
+        "dense_tile"
+    )
+    assert tuning.skeleton_digest("dense_tile", packed_comp) != tuning.skeleton_digest(
+        "dense_tile", packed_plain
+    )
