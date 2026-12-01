@@ -362,7 +362,7 @@ a K that 32 does not divide.
 Both are MLX's own modes, so the generic stock switch does not take their stock
 checkpoints: an unrecorded checkpoint of either loads as MLX's layers in every
 family except `deepseek_v41` (whose own loader builds built-in `mxfp8`/`mxfp4`
-format layers for stock checkpoints once `deepseek_v41` is in `PORTED`), and an
+format layers for stock checkpoints), and an
 MLX layer gets no face (`formats.dot` and `formats.tile` give it none). In
 other families, their format layers come only from a checkpoint that records
 the format, in a family the stock switch has ported (`PORTED`); a record of

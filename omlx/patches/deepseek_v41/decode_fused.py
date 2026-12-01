@@ -24,7 +24,7 @@ from ...formats.mxfp import MXFP8
 from ..module_cache import cached_per_module
 from . import decode_layer as DL
 from . import decode_moe as DM
-from . import growth
+from . import gemv, growth
 from .kernels import (
     index_select,
     index_select_rows,
@@ -935,6 +935,67 @@ def _block_plan(blk, c):
 def supported(blk, c):
     """Return the block's fused projection plan, or None when unsupported."""
     return _block_plan(blk, c)
+
+
+def warm_model(language_model) -> None:
+    """Pre-build face-bound decode and Engram kernels for a loaded V4.1 model."""
+    c = language_model._config
+    seen_pair = set()
+    seen_wqb = set()
+    seen_woa = set()
+    seen_engram = set()
+    for blk in language_model.pipeline_layers:
+        plan = _block_plan(blk, c)
+        if plan is not None:
+            for pair in (plan.qkv, plan.output):
+                dots = (("A", pair.dots[0][0]), ("B", pair.dots[1][0]))
+                if dots not in seen_pair:
+                    seen_pair.add(dots)
+                    DL._build_kernel("gemv_fp8", dots, False, False, 1)
+                    DL._build_kernel("gemv_fp8_nb", dots, True, False, 1)
+                    DL._build_kernel("gemv_fp8_nb", dots, False, False, 1)
+                if pair.tiles:
+                    tiles = (("A", pair.tiles[0][0]), ("B", pair.tiles[1][0]))
+                    if tiles not in seen_pair:
+                        seen_pair.add(tiles)
+                        DL._build_kernel("gemv_fp8_mma", tiles, False, True, 1)
+                        DL._build_kernel("gemv_fp8_mma", tiles, False, False, 1)
+            q_dots = (("W", plan.query.dots[0][0]),)
+            if q_dots not in seen_wqb:
+                seen_wqb.add(q_dots)
+                DL._build_kernel("wqb_rope", q_dots, False, False, 1)
+                DL._build_kernel("wqb_rope_nb", q_dots, True, False, 1)
+                DL._build_kernel("wqb_rope_nb", q_dots, False, False, 1)
+            if plan.query.tiles:
+                q_tiles = (("W", plan.query.tiles[0][0]),)
+                if q_tiles not in seen_wqb:
+                    seen_wqb.add(q_tiles)
+                    DL._build_kernel("wqb_rope_mma", q_tiles, False, True, 1)
+                    DL._build_kernel("wqb_rope_mma", q_tiles, False, False, 1)
+            dot_woa, tile_woa = plan.wo_a
+            w_dots = (("W", dot_woa[0]),)
+            woa_key = (w_dots, c.o_groups)
+            if woa_key not in seen_woa:
+                seen_woa.add(woa_key)
+                DL._build_kernel("woa", w_dots, False, False, 1)
+                DL._build_kernel("woa_nb", w_dots, True, False, c.o_groups)
+                DL._build_kernel("woa_nb", w_dots, False, False, c.o_groups)
+            if tile_woa is not None:
+                w_tiles = (("W", tile_woa[0]),)
+                if w_tiles not in seen_woa:
+                    seen_woa.add(w_tiles)
+                    DL._build_kernel("woa_mma", w_tiles, False, True, 1)
+                    DL._build_kernel("woa_mma", w_tiles, False, False, 1)
+        if "engram" in blk:
+            wkv = blk.engram.wkv
+            if isinstance(wkv, (QuantizedProjection, V41FormatLinear)):
+                dot, _ = DM.dense_faces(wkv, mx.bfloat16)
+                if dot is not None and dot[0].vpt and wkv.output_dims % 2 == 0:
+                    face = dot[0]
+                    if face not in seen_engram:
+                        seen_engram.add(face)
+                        gemv._kernel(face, True)
+                        gemv._kernel(face, False)
 
 
 def decode_block(blk, h, pre, cache, shared, start, c, plan=None):

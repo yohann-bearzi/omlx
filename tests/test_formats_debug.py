@@ -2923,4 +2923,5 @@ def test_warm_report_names_sorted_blocks(monkeypatch):
     finally:
         tuning.reset_cache()
     names = [p.kernel_name for p in rep.pipelines]
-    assert f"omlx_gather_block_{tile_face.key}" in names, names
+    for paired in (0, 1):
+        assert any(f"_{paired}_{tile_face.key}" in n for n in names), names

@@ -361,6 +361,33 @@ _BLOCK_FP32_TEXT = _BLOCK_BF16_TEXT + "\0" + _BLOCK_REGISTER_FP32
 tuning.register_skeleton("sorted_gather", _BLOCK_FP32_TEXT, variant="register_fp32")
 
 
+def _block_name(
+    face: Tile, schedule: str, interleaved: bool, paired: bool, short_rows: bool
+) -> str:
+    tag = "_short" if short_rows else ""
+    return (
+        f"omlx_gather_block_{schedule}_{int(interleaved)}_{int(paired)}"
+        f"_{face.key}{tag}"
+    )
+
+
+def _block_schedule(policy: DenseTilePolicy) -> str:
+    schedule = policy.skeleton_variant or policy.sched
+    if policy.backend == "steel" and schedule not in (
+        "steel_register_fp32",
+        "steel_register_replay",
+    ):
+        return "steel"
+    return schedule
+
+
+def block_kernel_name(face: Tile, policy: DenseTilePolicy, paired: bool) -> str:
+    """Return the Metal kernel name for a sorted block gather launch."""
+    schedule = _block_schedule(policy)
+    short = schedule == "steel" and policy.bm > 8
+    return _block_name(face, schedule, policy.interleaved_weights, paired, short)
+
+
 @cache
 def _build_blocks(face, schedule, interleaved, paired, short_rows):
     matrices = kernels.Matrices()
@@ -396,9 +423,8 @@ def _build_blocks(face, schedule, interleaved, paired, short_rows):
     if headers is None:
         return None
     source = _block_matrix_source(face.type, paired)
-    tag = "_short" if short_rows else ""
     return mx.fast.metal_kernel(
-        name=f"omlx_gather_block_{schedule}_{int(interleaved)}_{int(paired)}_{face.key}{tag}",
+        name=_block_name(face, schedule, interleaved, paired, short_rows),
         input_names=[*inputs, "tiles", "count"],
         output_names=["y"],
         header=headers + matrices.header + body + _EXPERT_MATRIX,
@@ -408,12 +434,7 @@ def _build_blocks(face, schedule, interleaved, paired, short_rows):
 
 def block_kernel(face: Tile, policy: DenseTilePolicy, paired: bool):
     """Build a sorted block projection over one matrix or a gate/up pair."""
-    schedule = policy.skeleton_variant or policy.sched
-    if policy.backend == "steel" and schedule not in (
-        "steel_register_fp32",
-        "steel_register_replay",
-    ):
-        schedule = "steel"
+    schedule = _block_schedule(policy)
     with _lock:
         return _build_blocks(
             face,

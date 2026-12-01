@@ -4078,7 +4078,7 @@ def warm_report(
                 task_key = (id(proof_obj), metal)
                 task_counts[task_key] = task_counts.get(task_key, 0) + 1
                 kname = (
-                    f"omlx_gather_block_{tile_face.key}"
+                    tile_gather.block_kernel_name(tile_face, metal[3], metal[4])
                     if tile_face is not None
                     and isinstance(metal, tuple)
                     and len(metal) == 5

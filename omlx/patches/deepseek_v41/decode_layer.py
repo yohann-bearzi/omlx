@@ -707,8 +707,7 @@ _BATCHED_STRIDES = {
 
 
 @cache
-def kernel(name, bindings=(), rows=1, input_groups=1):
-    """Build a decode kernel with its projection roles bound to format faces."""
+def _build_kernel(name, bindings, unrolled, tile4, input_groups):
     specs = {
         "mix_partial": (
             ["res", "fn", "sub", "post", "comb", "pre_in"],
@@ -806,9 +805,6 @@ def kernel(name, bindings=(), rows=1, input_groups=1):
     full = "v41_decode_" + name
     if bindings:
         shared = name.endswith("_nb")
-        unrolled = shared and unrolled_tile_ok(
-            max(face.vpt for _, face in bindings), 4, rows
-        )
         matrices = Matrices(unrolled=unrolled, shared_input_groups=input_groups)
         if shared and not unrolled:
             full += "_rolled"
@@ -825,10 +821,25 @@ def kernel(name, bindings=(), rows=1, input_groups=1):
         inputs = names
         header = matrices.header + (_ACT_HEADER if name.startswith("woa") else "")
         if name.endswith("_mma"):
-            header += _FOUR_ROW_TILE if rows == 4 else tile_header()
-            if rows == 4:
+            header += _FOUR_ROW_TILE if tile4 else tile_header()
+            if tile4:
                 full += "_tile4"
         source = "using T = bfloat16_t;\n" + matrices.declarations + source
         full += "_" + "_".join(face.key for _, face in bindings)
     return mx.fast.metal_kernel(name=full, input_names=inputs,
                                 output_names=outputs, source=source, header=header)
+
+
+def kernel(name, bindings=(), rows=1, input_groups=1):
+    """Build a decode kernel with its projection roles bound to format faces."""
+    unrolled = (
+        bool(bindings)
+        and name.endswith("_nb")
+        and unrolled_tile_ok(max(face.vpt for _, face in bindings), 4, rows)
+    )
+    tile4 = bool(bindings) and name.endswith("_mma") and rows == 4
+    return _build_kernel(name, bindings, unrolled, tile4, input_groups)
+
+
+kernel.cache_clear = _build_kernel.cache_clear
+kernel.cache_info = _build_kernel.cache_info

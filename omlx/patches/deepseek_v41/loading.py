@@ -22,6 +22,7 @@ from ...oqh.modules import from_tensors as oqh_module
 from .. import format_load
 from ..format_load import _format_mode, refuse_format_checkpoint
 from ..mlx_lm_mtp import get_mtp_depth
+from . import decode_fused
 from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
@@ -690,6 +691,13 @@ def load(
                 tagged = tag_dense_a8(model.language_model, config.a8_prefill_min_tokens)
                 logger.info("DeepSeek V4.1 dense A8 prefill on %d projections", tagged)
             model.eval()
+            if (
+                built_modes
+                and checkpoint is not None
+                and not format_load._is_verifying(checkpoint.shown)
+                and mx.default_device() == mx.gpu
+            ):
+                decode_fused.warm_model(model.language_model)
             return model, processor
         except BaseException:
             model.close()

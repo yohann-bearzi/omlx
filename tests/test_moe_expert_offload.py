@@ -1770,3 +1770,19 @@ def test_v41_own_offload_is_not_reported_resident(tmp_path, caplog):
         wrapped = apply_moe_expert_offload(nn.Module(), tmp_path, 0.25)
     assert wrapped == 0
     assert not caplog.records
+
+
+def test_v41_plugin_offload_still_warns(tmp_path, caplog):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v41",
+                "text_config": {"model_type": "deepseek_v41_text"},
+                "omlx_quant_formats": {"toy": {}},
+            }
+        )
+    )
+    with caplog.at_level("WARNING", logger="omlx.patches.moe_expert_offload"):
+        wrapped = apply_moe_expert_offload(nn.Module(), tmp_path, 0.25)
+    assert wrapped == 0
+    assert len(caplog.records) == 1 and "quant format" in caplog.records[0].getMessage()

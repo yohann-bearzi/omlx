@@ -16,7 +16,7 @@ from omlx.formats import FormatRefusedError, kernels, testing
 from omlx.formats.affine import AffineFormat
 from omlx.formats.mxfp import Mxfp4Format, Mxfp8Format
 from omlx.patches import format_load
-from omlx.patches.deepseek_v41 import decode_fused
+from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_moe, gemv
 from omlx.patches.deepseek_v41 import quantization as v41_quant
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.loading import load
@@ -233,6 +233,9 @@ def test_deepseek_v41_family_ci_decode_verify_prefill_ced_rollback(
     if not mx.metal.is_available():
         pytest.skip("requires Metal")
     ckpt = _write_c9g_v41_checkpoint(tmp_path)
+    decode_layer.kernel.cache_clear()
+    decode_moe._kernel.cache_clear()
+    gemv._kernel.cache_clear()
     with testing.fresh_proofs(), testing.no_dot_defects():
         model, _ = load(ckpt, engram_ssd_offload=True, ced_prefill=True)
         try:
@@ -245,7 +248,6 @@ def test_deepseek_v41_family_ci_decode_verify_prefill_ced_rollback(
                 if isinstance(module, (V41FormatLinear, V41FormatSwitchLinear)):
                     format_layers.append(module)
             assert len(format_layers) == 65
-            assert all(decode_fused.supported(layer, lm._config) for layer in lm.layers)
 
             # Zero format.decode() calls permitted after load.
             for cls in (AffineFormat, Mxfp8Format, Mxfp4Format):
@@ -254,6 +256,37 @@ def test_deepseek_v41_family_ci_decode_verify_prefill_ced_rollback(
                     "decode",
                     lambda *a, **kw: pytest.fail("format.decode() called after load"),
                 )
+
+            # Zero lazy format/face Metal compiles permitted after load.
+            lazy_format_compiles = []
+            real_metal_kernel = mx.fast.metal_kernel
+            format_prefixes = (
+                "omlx_format_",
+                "omlx_steel_",
+                "omlx_nax_",
+                "omlx_gather_",
+                "omlx_dense_",
+                "omlx_gqmm_",
+                "omlx_verify_",
+                "v41_faces_",
+                "v41_decode_gemv_fp8",
+                "v41_decode_wqb_rope",
+                "v41_decode_woa",
+                "v41_gemv_each_",
+            )
+
+            def spy_metal_kernel(*args, **kwargs):
+                name = (
+                    kwargs.get("name")
+                    if "name" in kwargs
+                    else (args[0] if args else "")
+                )
+                if str(name).startswith(format_prefixes):
+                    lazy_format_compiles.append(str(name))
+                return real_metal_kernel(*args, **kwargs)
+
+            monkeypatch.setattr(mx.fast, "metal_kernel", spy_metal_kernel)
+            assert all(decode_fused.supported(layer, lm._config) for layer in lm.layers)
 
             # Zero lazy Metal proof compilations on the first served request.
             proofs_after_load = kernels.proof_count()
@@ -317,6 +350,9 @@ def test_deepseek_v41_family_ci_decode_verify_prefill_ced_rollback(
                 f"lazy Metal proofs fired after load: "
                 f"{proofs_after_load} -> {kernels.proof_count()}"
             )
+            assert (
+                not lazy_format_compiles
+            ), f"lazy format Metal compiles fired after load: {lazy_format_compiles}"
 
             # 4. D2b act_quant census across all loaded mxfp8/mxfp4/affine layers.
             aq_calls = []

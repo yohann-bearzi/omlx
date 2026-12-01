@@ -455,7 +455,34 @@ def test_stock_format_source_is_calibrated(tmp_path, monkeypatch):
             gram.restore(layer0.ffn.experts)
         assert gram.switch_rows
 
-        with _quantized_block(layer0, 3) as changed:
-            assert changed > 0
+        wq_a, w1 = layer0.attn.wq_a, layer0.ffn.experts.w1
+        with _quantized_block(layer0, 3):
+            for got, src in ((layer0.attn.wq_a, wq_a), (layer0.ffn.experts.w1, w1)):
+                assert type(got) is QuantizedProjection
+                assert got.bits == 3
+                assert got.quantize_input is src.quantize_input
+        assert layer0.attn.wq_a is wq_a and layer0.ffn.experts.w1 is w1
     finally:
         model.close()
+
+
+@pytest.mark.parametrize("mode,bits", [("mxfp8", 8), ("mxfp4", 4)])
+def test_sensitivity_replaces_stock_mxfp_format_layers(mode, bits):
+    import mlx.nn as nn
+
+    from omlx.formats import testing
+    from omlx.patches.deepseek_v41.quantization import (
+        QuantizedProjection,
+        V41FormatLinear,
+    )
+    from omlx.patches.deepseek_v41.sensitivity import _quantized_block
+
+    w = mx.random.normal((64, 64)).astype(mx.bfloat16)
+    q, s = mx.quantize(w, group_size=32, bits=bits, mode=mode)
+    block = nn.Module()
+    with testing.verified("deepseek_v41"):
+        block.proj = V41FormatLinear(mode, bits, 32, 64, {"weight": q, "scales": s})
+    with _quantized_block(block, 3) as changed:
+        assert changed == 1
+        assert type(block.proj) is QuantizedProjection
+        assert block.proj.quantize_input is True

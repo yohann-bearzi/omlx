@@ -1438,6 +1438,24 @@ def test_block_looks_its_plan_up_once(monkeypatch):
     assert len(calls) == 1
 
 
+def test_decode_layer_kernel_cache_ignores_rows_within_variant():
+    from omlx.formats.mxfp import _dot, _tile
+    from omlx.patches.deepseek_v41 import decode_layer
+
+    dot_a, dot_b = _dot(8, 8, 1280), _dot(8, 8, 512)
+    tile_a, tile_b = _tile(8), _tile(8)
+    dot_bindings = (("A", dot_a), ("B", dot_b))
+    tile_bindings = (("A", tile_a), ("B", tile_b))
+    k2 = decode_layer.kernel("gemv_fp8_nb", dot_bindings, 2)
+    k3 = decode_layer.kernel("gemv_fp8_nb", dot_bindings, 3)
+    assert k2 is k3
+    m4 = decode_layer.kernel("gemv_fp8_mma", tile_bindings, 4)
+    m5 = decode_layer.kernel("gemv_fp8_mma", tile_bindings, 5)
+    m6 = decode_layer.kernel("gemv_fp8_mma", tile_bindings, 6)
+    assert m5 is m6
+    assert m4 is not m5
+
+
 def test_mxfp8_face_is_cached():
     from omlx.patches.deepseek_v41 import gemv
 

@@ -297,3 +297,27 @@ def test_tag_dense_a8_tags_stock_format_layers(monkeypatch):
         assert (
             a8.routed_experts_a8(moe.experts, x, flat, order, weights, 128) is not None
         )
+
+
+def test_stock_affine_format_layers_run_a8():
+    moe = _a8_moe(False)
+    with testing.verified("deepseek_v41"):
+        for expert, cls in (
+            (moe.shared_experts, V41FormatLinear),
+            (moe.experts, V41FormatSwitchLinear),
+        ):
+            for name in ("w1", "w3", "w2"):
+                p = getattr(expert, name)
+                tensors = {t: p[t] for t in ("weight", "scales", "biases")}
+                setattr(expert, name, cls("affine", p.bits, 64, p.input_dims, tensors))
+    assert a8._affine_gs64(moe.shared_experts.w1, (8,), 2)
+    assert a8._affine_gs64(moe.experts.w1, (3,), 3)
+    if not quant_fast.oq_a8_available():
+        return
+    assert a8.tag_dense_a8(SimpleNamespace(layers=[moe]), 128) == 3
+    x = mx.random.normal((1, 256, 256), key=mx.random.key(3)).astype(mx.bfloat16)
+    assert a8.shared_expert_a8(moe.shared_experts, x) is not None
+    indices, weights = moe.gate(x, None)
+    flat = indices.reshape(-1)
+    args = (moe.experts, x, flat, mx.argsort(flat), weights, 128)
+    assert a8.routed_experts_a8(*args) is not None
