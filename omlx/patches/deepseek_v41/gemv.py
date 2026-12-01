@@ -4,11 +4,10 @@
 from functools import cache
 
 import mlx.core as mx
-import mlx.nn as nn
 
 from ...formats import tile_wide
 from ...formats.kernels import Matrices, unrolled_tile_ok
-from ...formats.mxfp import MXFP8
+from ...formats.mxfp import _dot, _tile
 
 _EACH = """
     const uint lane = thread_index_in_simdgroup;
@@ -53,21 +52,22 @@ def project_rows(x, face, tensors, n, *, wide=False):
     )[0]
 
 
-def _mxfp8_face(weight, scales, k, n, wide):
-    reader = nn.Module()
-    dict.update(reader, weight=weight, scales=scales)
-    reader.bits, reader.group_size = 8, 32
-    return (MXFP8.tile if wide else MXFP8.dot)(reader, k, n)
+@cache
+def _mxfp8_face(k, n, wide):
+    return _tile(8) if wide else _dot(8, 8, n)
 
 
 def mxfp8_gemv(x, weight, scales):
-    """Return ``mx.quantized_matmul(x, weight, scales, mode="mxfp8")`` for one,
+    """Return ``mx.quantized_matmul(x, weight, scales, mode="mxfp8")`` within
+    FP32 summation rounding (C2; kernel choice depends on row count) for one,
     four or five rows, or None when MLX would pick another kernel."""
     k = x.shape[-1]
     n = weight.shape[0]
     rows = x.shape[-2] if x.ndim > 1 else 1
     if (
-        x.dtype not in (mx.bfloat16, mx.float16)
+        not k
+        or not n
+        or x.dtype not in (mx.bfloat16, mx.float16)
         or x.size != rows * k
         or weight.ndim != 2
         or weight.dtype != mx.uint32
@@ -85,20 +85,20 @@ def mxfp8_gemv(x, weight, scales):
     elif rows not in (4, 5):
         return None
     wide = rows != 1
-    face = _mxfp8_face(weight, scales, k, n, wide)
-    if face is None:
-        return None
+    face = _mxfp8_face(k, n, wide)
     return project_rows(x, face, (weight, scales), n, wide=wide)
 
 
 def mxfp8_gemv_each(x, weight, scales):
-    """Rows of x ([M, K], M <= 8) projected one by one with MLX's one-row arithmetic
-    (fp_qmv_fast): row r equals ``mx.quantized_matmul(x[r : r + 1], ...)`` bit for bit,
-    while the weights are read once for all rows. None when the layout does not fit."""
+    """Rows of x ([M, K], M <= 8) projected through the one-row MXFP8 Dot face
+    within FP32 summation rounding (C2; kernel choice depends on B*R), while
+    weights are read once for all rows. None when the layout does not fit."""
     k = x.shape[-1]
     n = weight.shape[0]
     if (
-        x.ndim != 2
+        not k
+        or not n
+        or x.ndim != 2
         or not 1 <= x.shape[0] <= 8
         or x.dtype not in (mx.bfloat16, mx.float16)
         or weight.ndim != 2
@@ -110,7 +110,5 @@ def mxfp8_gemv_each(x, weight, scales):
         or mx.default_device() != mx.gpu
     ):
         return None
-    face = _mxfp8_face(weight, scales, k, n, False)
-    if face is None:
-        return None
+    face = _mxfp8_face(k, n, False)
     return project_rows(x, face, (weight, scales), n)

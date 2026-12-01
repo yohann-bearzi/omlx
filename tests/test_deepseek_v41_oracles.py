@@ -817,6 +817,50 @@ def test_single_up_threadgroup_by_generation(monkeypatch):
 
 
 @_GPU
+@pytest.mark.parametrize("rows", [2, 4])
+def test_routed_up_axes(monkeypatch, rows):
+    moe, cfg = _make_moe(
+        routed_mode="mxfp4",
+        routed_bits=4,
+        routed_gs=32,
+        shared_mode="mxfp8",
+        shared_bits=8,
+        shared_gs=32,
+    )
+    x = _act_quant_f32(3, cfg.dim, 990).astype(mx.bfloat16)
+    plan = replace(live_moe._plan(moe, cfg), routed_rows=rows)
+    ref = oracle.fused_decode_moe_nb(moe, x, cfg, mma=False)
+    monkeypatch.setattr(live_moe, "_plan", lambda *_: plan)
+    got = live_moe.fused_decode_moe_nb(moe, x, cfg, mma=False)
+    assert all(_same(a, b) for a, b in zip(got, ref))
+
+
+@_GPU
+def test_routed_up_has_no_batch_template(monkeypatch):
+    moe, cfg = _make_moe(
+        routed_mode="mxfp4",
+        routed_bits=4,
+        routed_gs=32,
+        shared_mode="mxfp8",
+        shared_bits=8,
+        shared_gs=32,
+    )
+    x = _act_quant_f32(3, cfg.dim, 991).astype(mx.bfloat16)
+    plan = live_moe._plan(moe, cfg)
+    (up_r, up_inputs), down_r = plan.routed
+    seen = []
+
+    def spy(**kw):
+        seen.append(dict(kw["template"]))
+        return up_r(**kw)
+
+    bound = replace(plan, routed=((spy, up_inputs), down_r))
+    monkeypatch.setattr(live_moe, "_plan", lambda *_: bound)
+    live_moe.fused_decode_moe_nb(moe, x, cfg, mma=False)
+    assert seen and "NB" not in seen[0]
+
+
+@_GPU
 def test_decode_moe_odd_group_split():
     moe, cfg = _make_moe(
         routed_mode="mxfp4",
@@ -1007,9 +1051,10 @@ def test_sorted_expert_serves_gate_up_and_down(mode, bits, group, monkeypatch):
     captured = []
     launch = tile_gather.launch_blocks
 
-    def observe(kernel, value, matrices, indices, policy):
-        result = launch(kernel, value, matrices, indices, policy)
-        captured.append((len(matrices), value, result))
+    def observe(kernel, value, matrices, indices, policy, **kw):
+        result = launch(kernel, value, matrices, indices, policy, **kw)
+        if value.shape[0] == rows:
+            captured.append((len(matrices), value, result))
         return result
 
     monkeypatch.setattr(tile_gather, "launch_blocks", observe)

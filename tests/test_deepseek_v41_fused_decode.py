@@ -662,10 +662,12 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
         pytest.param(6, 3, 2, "affine", id="filling-window-6-3-affine"),
     ],
 )
-def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted, prompt_length, fmt):
-    """An MTP verify block through the fused kernels gives every token bit for bit the
-    logits of decoding it alone, and after a partial rollback the cache continues exactly
-    like one that decoded only the accepted tokens."""
+def test_verify_block_matches_token_by_token_decode(
+    monkeypatch, rows, accepted, prompt_length, fmt
+):
+    """An MTP verify block through the fused kernels matches one-token decode
+    bitwise for rows < 4 and within FP32 summation rounding (C2) for rows >= 4,
+    and after a partial rollback the cache continues accordingly."""
     model = build(
         fmt=fmt, vocab_size=4096
     )  # the vocab head kernel (per-row exact) needs >= 4096 rows
@@ -679,7 +681,11 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
     monkeypatch.setattr(decode_fused, "decode_block_verify", counted)
     blocks = []
     real_block = decode_fused.compress_index_block
-    monkeypatch.setattr(decode_fused, "compress_index_block", lambda *a: (blocks.append(1), real_block(*a))[1])
+    monkeypatch.setattr(
+        decode_fused,
+        "compress_index_block",
+        lambda *a: (blocks.append(1), real_block(*a))[1],
+    )
     rng = np.random.default_rng(29 + rows)
     prompt = rng.integers(3, 60, prompt_length).tolist()
     tokens = rng.integers(3, 60, rows + 1).tolist()   # confirmed token, drafts, next step
@@ -689,7 +695,14 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
     expected = [model(mx.array([[t]]), cache=sequential)[0, -1] for t in tokens[:rows]]
     got = model(mx.array([tokens[:rows]]), cache=verified, n_confirmed=1)
     for j in range(rows):
-        assert mx.array_equal(got[0, j], expected[j]).item(), f"row {j}"
+        if rows < 4:
+            assert mx.array_equal(got[0, j], expected[j]).item(), f"row {j}"
+        else:
+            exp_f = np.asarray(expected[j].astype(mx.float32))
+            got_f = np.asarray(got[0, j].astype(mx.float32))
+            np.testing.assert_allclose(
+                got_f, exp_f, rtol=0, atol=0.05 * float(np.max(np.abs(exp_f)))
+            )
     assert len(calls) == model._config.n_layers
     # A full window with enough index keys runs the compressor and indexer once per block.
     assert len(blocks) == (4 if prompt_length == 11 else 0)
@@ -698,13 +711,22 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
         mx.eval(model(mx.array([[t]]), cache=accepted_only))
     assert verified[0].size() == accepted_only[0].size()
     nxt = mx.array([[tokens[accepted + 1]]])
-    assert mx.array_equal(model(nxt, cache=verified), model(nxt, cache=accepted_only)).item()
+    next_got = model(nxt, cache=verified)
+    next_exp = model(nxt, cache=accepted_only)
+    if rows < 4:
+        assert mx.array_equal(next_got, next_exp).item()
+    else:
+        exp_f = np.asarray(next_exp.astype(mx.float32))
+        got_f = np.asarray(next_got.astype(mx.float32))
+        np.testing.assert_allclose(
+            got_f, exp_f, rtol=0, atol=0.05 * float(np.max(np.abs(exp_f)))
+        )
 
 
 def test_requests_verified_together_match_their_batched_decode():
-    """mtp_verify_rows gives each request bit for bit the logits that decoding the same
-    requests token by token as a batch gives, and after rolling back to the same accepted
-    count the caches continue exactly like that batch's."""
+    """mtp_verify_rows gives each request logits matching batched decode within
+    FP32 summation rounding (C2; kernel choice depends on B*R), and after
+    rolling back to the same accepted count the caches continue accordingly."""
     from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 
     model = build(vocab_size=4096, dspark_target_layer_ids=(2, 3, 4))
@@ -1380,3 +1402,50 @@ def test_split_attention_d5(monkeypatch, pooled_count):
                 )
         finally:
             decode_fused.DL.kernel.cache_clear()
+
+
+def test_verify_docs_do_not_promise_exactness():
+    import inspect
+    from pathlib import Path
+
+    from omlx.patches.deepseek_v41 import language
+
+    for mod in (language, decode_fused):
+        text = " ".join(Path(inspect.getfile(mod)).read_text().split())
+        assert "token-exactly" not in text
+        assert "speculation cannot change greedy output" not in text
+        assert "each request gets the result its own" not in text
+
+
+def test_block_looks_its_plan_up_once(monkeypatch):
+    from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+
+    model = build()
+    blk = model.layers[0]
+    c = model._config
+    h = mx.zeros((1, 1, c.hc_mult, c.dim), mx.bfloat16)
+    pre = mx.zeros((1, 1, c.hc_mult), mx.float32)
+    mx.eval(blk(h, pre, DeepseekV41Cache(0), {}, 0, None))
+    calls = []
+    real = decode_fused._block_plan
+
+    def counted(block, cfg):
+        calls.append(1)
+        return real(block, cfg)
+
+    monkeypatch.setattr(decode_fused, "_block_plan", counted)
+    mx.eval(blk(h, pre, DeepseekV41Cache(0), {}, 0, None))
+    assert len(calls) == 1
+
+
+def test_mxfp8_face_is_cached():
+    from omlx.patches.deepseek_v41 import gemv
+
+    assert gemv._mxfp8_face(4096, 512, False) is gemv._mxfp8_face(4096, 512, False)
+    assert gemv._mxfp8_face(4096, 512, True) is gemv._mxfp8_face(4096, 512, True)
+
+
+def test_no_together():
+    import inspect
+
+    assert "together" not in inspect.signature(decode_fused.decode_block_nb).parameters

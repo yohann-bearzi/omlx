@@ -2453,7 +2453,8 @@ def test_resolve_baselines_mixed_transform_sequence_and_no_redundant_decode(
 # ---------------------------------------------------------------------------
 
 
-def test_warm_report_names_splitk_accum_kernel(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compensated", (False, True))
+def test_warm_report_names_splitk_accum_kernel(tmp_path, monkeypatch, compensated):
     chip = tuning.current_chip()
     face = affine.tile_face(4, 64, mx.bfloat16)
     entries = [
@@ -2481,10 +2482,15 @@ def test_warm_report_names_splitk_accum_kernel(tmp_path, monkeypatch):
                 "align_n": True,
                 "x_nreads": 8,
                 "split_k": 2,
+                "compensated_bf16": compensated,
             },
             "exactness": "bitwise",
         }
     ]
+    entries[0]["skeleton_sha256"] = tuning.skeleton_digest(
+        "dense_tile",
+        tuning.schema.params_from_json("dense_tile", entries[0]["params"]),
+    )
     v1 = tmp_path / "v1"
     v1.mkdir()
     (v1 / f"{chip}.json").write_text(
@@ -2497,7 +2503,10 @@ def test_warm_report_names_splitk_accum_kernel(tmp_path, monkeypatch):
         layer = debug.make_layer("affine", bits=4, group_size=64, k=256, n=256)
         rep = debug.warm_report(layer, dtypes=(mx.bfloat16,), compile=False)
         names = [p.kernel_name for p in rep.pipelines]
-        assert "omlx_dense_splitk_accum" in names, names
+        expected_name = (
+            "omlx_dense_splitk_bf16" if compensated else "omlx_dense_splitk_accum"
+        )
+        assert expected_name in names, names
         assert all(n != "omlx_unknown_kernel" for n in names), names
     finally:
         tuning.reset_cache()

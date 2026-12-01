@@ -3866,6 +3866,16 @@ def _register_raw_names_for_layer(
                         else tile_dense._steel_body(variant)[0]
                     )
                     variants.append((variant, False, prefix))
+                if any(
+                    route.backend in ("nax", "steel")
+                    and route.policy.compensated_bf16
+                    and route.policy.split_k > 1
+                    for schedule in plan.schedules.values()
+                    for route in schedule
+                ):
+                    raw_name_map[id(tile_dense._splitk_accum_kernel(True))] = (
+                        "omlx_dense_splitk_bf16"
+                    )
             for backend, interleaved, prefix in variants:
                 with tile_dense._lock:
                     mm = (

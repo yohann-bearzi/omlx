@@ -1030,8 +1030,10 @@ def test_v41_oq_writes_refines_verifies_and_reloads_toy_format_below_oq4(
         report = json.loads((output / "quantization_report.json").read_text())
         assert report["refine"]["status"] == "done"
         assert report["refine"]["tensors"] == 0
+        assert report["refine"]["hessian_error_reduction"] == 0.0
         assert report["refine"]["format_tensors"] > 0
         assert report["refine"]["format_after"] < report["refine"]["format_before"]
+        assert report["refine"]["format_hessian_error_reduction"] > 0
         assert (
             report["remaining_weights"]["tensor_bytes"]
             == report["calibration"]["tensor_bytes"]
@@ -1200,7 +1202,11 @@ def test_v41_oq_verify_failure_leaves_unverified_staged_dir(tmp_path, monkeypatc
 
 
 def _make_v41_shared_toy_oq_format(
-    mode="toy_v41_shared", *, corrupt_second=False, bad_can_refine=False
+    mode="toy_v41_shared",
+    *,
+    corrupt_second=False,
+    bad_can_refine=False,
+    refine_off=False,
 ):
     from omlx.formats import QuantFormat
 
@@ -1266,6 +1272,8 @@ def _make_v41_shared_toy_oq_format(
         def can_refine(self, in_dim, out_dim, bits, group_size):
             if bad_can_refine:
                 return 1
+            if refine_off:
+                return False
             return self.layout(in_dim, out_dim, bits, group_size) is not None
 
         def refine(self, w, tensors, hessian, bits, group_size):
@@ -1378,6 +1386,33 @@ def test_v41_refine_chunks_experts_with_shared_tensors(tmp_path, monkeypatch):
             )
     finally:
         formats._FORMATS.pop(bad_bool.mode, None)
+
+    no_refine = _make_v41_shared_toy_oq_format(
+        "toy_v41_shared_no_refine", refine_off=True
+    )
+    formats.register(no_refine)
+    try:
+        output = tmp_path / "shared-no-refine"
+        with testing.verified("deepseek_v41"):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(output),
+                3,
+                enhanced=True,
+                quant_format=no_refine.mode,
+                target_bpw=32,
+                hard_cap_bpw=32,
+                imatrix_num_samples=2,
+                imatrix_seq_length=8,
+                sensitivity_map_override={i: 1.0 for i in range(5)},
+            )
+        report = json.loads((output / "quantization_report.json").read_text())
+        assert report["refine"]["format_kept"] > 0
+        assert report["refine"]["kept"] == 0
+        assert report["refine"]["format_tensors"] == 0
+        assert report["refine"]["format_hessian_error_reduction"] == 0.0
+    finally:
+        formats._FORMATS.pop(no_refine.mode, None)
 
 
 def test_v41_oq_prices_float32_format_tensors(tmp_path, monkeypatch):

@@ -538,6 +538,7 @@ _WOA_NB = r"""
     }
 """
 
+# GROUPED is unused: four-row tiles accumulate per lane across K (C2).
 _FOUR_ROW_TILE = r"""
 template <int K, int NB, int KS = 2, int STRIDE = K, bool GROUPED = false, typename F, typename X>
 METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint ks,

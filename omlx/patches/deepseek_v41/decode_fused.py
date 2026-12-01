@@ -745,7 +745,7 @@ def window_attention_bq(att, q, win, parts, memo, cos, sin, c):
         output_shapes=[(b_n * h * d,)], output_dtypes=[mx.float32])[0].reshape(b_n, h * d)
 
 
-def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
+def decode_block_nb(blk, h, pre, caches, shareds, starts, c):
     """decode_block for B requests at their own positions. h: [B, 1, hc, dim] bf16, pre:
     [B, 1, hc]; caches / shareds / starts: per request. Weight-streaming kernels run once for
     the batch; window, compressor, indexer and attention run per request."""
@@ -858,10 +858,9 @@ def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
 def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     """decode_block_verify for B requests' verify blocks of R tokens each (h: [B, R, hc,
     dim], pre: [B, R, hc]; caches / shareds / starts per request). The weight-streaming
-    kernels run once for all B * R rows; they are per-row arithmetic (rows kernels, or
-    matrix tiles whose padded columns never mix), so each request gets the result its own
-    decode_block_verify gives. The window, compressor, indexer and attention run per
-    request."""
+    kernels run once for all B * R rows; logits match one-token decode within FP32
+    summation rounding (C2); kernel choice depends on B*R. The window, compressor,
+    indexer and attention run per request."""
     b_n, r_n = h.shape[0], h.shape[1]
     t_n = b_n * r_n
     hc, dim = c.hc_mult, c.dim
@@ -934,19 +933,19 @@ def _block_plan(blk, c):
 
 
 def supported(blk, c):
-    """Whether the block has a fused projection plan."""
-    return _block_plan(blk, c) is not None
+    """Return the block's fused projection plan, or None when unsupported."""
+    return _block_plan(blk, c)
 
 
-def decode_block(blk, h, pre, cache, shared, start, c):
+def decode_block(blk, h, pre, cache, shared, start, c, plan=None):
     """Block.__call__ for one token. h: [1, 1, hc, dim] bf16, pre: [1, 1, hc] fp32."""
+    if plan is None:
+        plan = _block_plan(blk, c)
     hc, dim = c.hc_mult, c.dim
     hf = h.reshape(-1)
     coef_a, x, xq, _ = mix(blk, "attn", c, hf, pre.reshape(-1))
     ap, ao, ac = coef_a[:hc], coef_a[hc:2 * hc], coef_a[2 * hc:]
-    a = blk.sum_ranks(
-        decode_attention(blk.attn, _block_plan(blk, c), x, xq, cache, shared, start, c)
-    )
+    a = blk.sum_ranks(decode_attention(blk.attn, plan, x, xq, cache, shared, start, c))
     coef_f, x2, _, h2 = mix(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:hc], coef_f[hc:2 * hc], coef_f[2 * hc:]
     f = DM.fused_decode_moe(blk.ffn, x2.reshape(1, 1, -1), c)[0].reshape(-1)

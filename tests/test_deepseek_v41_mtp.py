@@ -383,11 +383,14 @@ def test_dspark_stages_batched_across_requests_match_each_request(prompts):
             np.testing.assert_allclose(other.keys, ring.keys, atol=2e-5, rtol=2e-4)
 
 
+@pytest.mark.parametrize("width", (4, 5))
 @pytest.mark.parametrize("keep", range(6))
-def test_verify_commit_keeps_its_own_packed_rows(keep):
+def test_verify_commit_keeps_its_own_packed_rows(width, keep):
+    if keep > width:
+        pytest.skip("keep exceeds verify block width")
     model = build(vocab_size=4096, dspark_target_layer_ids=(2, 3, 4))
     prompt = mx.array([[3, 4, 5, 6, 7, 8, 9]])
-    tokens = mx.array([[13, 17, 19, 23, 29]])
+    tokens = mx.array([[13, 17, 19, 23, 29]])[:, :width]
 
     def prefill():
         cache = model.make_cache()

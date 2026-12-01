@@ -1318,3 +1318,106 @@ def test_warm_dot_warms_stored_float_affine_placeholders(monkeypatch):
         assert key.inputs[0][0] == mx.bfloat16
         assert key.inputs[2][0] == mx.bfloat16
         assert key.inputs[3][0] == mx.bfloat16
+
+
+def test_warm_layer_warms_sorted_blocks(monkeypatch):
+    from omlx.formats import mxfp, tile_gather, tuning
+
+    fmt = mxfp.MXFP4
+    k, n, experts = 5120, 2304, 4
+    layout = fmt.layout(k, n, 4, 32)
+    tensors = {
+        name: mx.zeros((experts, *shape), dtype)
+        for name, (shape, dtype) in layout.items()
+    }
+    captured_tasks = []
+
+    monkeypatch.setattr(
+        "omlx.formats.linear.kernels.warm", lambda instances: (_Future(),)
+    )
+
+    def fake_warm_proofs(tasks):
+        captured_tasks.extend(tasks)
+        return (_Future(),)
+
+    monkeypatch.setattr("omlx.formats.linear.kernels.warm_proofs", fake_warm_proofs)
+    monkeypatch.setattr(tuning, "current_chip", lambda: "applegpu_g15d_c80")
+    tuning.reset_cache()
+    try:
+        with testing.verified("deepseek_v41"):
+            warm_layer(
+                FormatSwitchLinear,
+                fmt,
+                4,
+                32,
+                k,
+                tensors,
+                layout,
+                dtypes=(mx.bfloat16,),
+            )
+    finally:
+        tuning.reset_cache()
+
+    block_tasks = [
+        (proof, metal, build)
+        for proof, metal, build in captured_tasks
+        if isinstance(metal, tuple)
+        and len(metal) == 5
+        and isinstance(metal[3], tuning.DenseTilePolicy)
+    ]
+    assert block_tasks, "expected sorted_blocks warm proof tasks"
+    assert {metal[4] for _, metal, _ in block_tasks} == {False, True}
+    # Each build closure must pass stream through to tile_gather.launch_blocks.
+    seen_streams = []
+
+    def spy_launch(mm, x, operands, indices, policy, *, stream=None):
+        seen_streams.append((stream, len(operands)))
+        return x
+
+    monkeypatch.setattr(tile_gather, "launch_blocks", spy_launch)
+    for _, _, build in block_tasks[:2]:
+        arrays, fn = build(mx.cpu)
+        fn(*arrays)
+    assert all(s is mx.cpu for s, _ in seen_streams) and {
+        n_ops for _, n_ops in seen_streams
+    } == {1, 2}
+
+
+def test_sorted_blocks_proof_failure_falls_back(monkeypatch):
+    from omlx.formats import mxfp, tile_gather, tuning
+
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    fmt = mxfp.MXFP4
+    k, n, experts = 256, 64, 4
+    layout = fmt.layout(k, n, 4, 32)
+    tensors = {
+        name: mx.zeros((experts, *shape), dtype)
+        for name, (shape, dtype) in layout.items()
+    }
+    policy = tuning.DenseTilePolicy("steel", 32, 32, 32, 1, 2, gx=8)
+    monkeypatch.setattr(
+        tuning,
+        "row_bounds",
+        lambda route, **kw: (16,) if route == "sorted_gather" else (),
+    )
+    monkeypatch.setattr(
+        tuning,
+        "lookup",
+        lambda route, face, **kw: policy if route == "sorted_gather" else None,
+    )
+
+    bad_mm = mx.fast.metal_kernel(
+        name="omlx_sorted_blocks_bad_canary",
+        input_names=["x", "w", "s", "tiles", "count"],
+        output_names=["y"],
+        source="this_is_invalid_metal_syntax(;",
+    )
+    monkeypatch.setattr(tile_gather, "block_kernel", lambda *a, **kw: bad_mm)
+    with testing.fresh_proofs(), testing.verified("deepseek_v41"):
+        layer = FormatSwitchLinear(fmt, 4, 32, k, tensors)
+        x = mx.zeros((16, 1, k), mx.bfloat16)
+        idx = mx.zeros((16,), mx.uint32)
+        assert layer._sorted_blocks(x, idx, layer._keep()) is None
+        # Subsequent call sees failed proof and returns None without re-proving.
+        assert layer._sorted_blocks(x, idx, layer._keep()) is None

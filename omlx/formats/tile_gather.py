@@ -424,7 +424,7 @@ def block_kernel(face: Tile, policy: DenseTilePolicy, paired: bool):
         )
 
 
-def launch_blocks(mm, x, operands, indices, policy: DenseTilePolicy):
+def launch_blocks(mm, x, operands, indices, policy: DenseTilePolicy, *, stream=None):
     """Project sorted expert blocks into one or two adjacent output matrices."""
     if not 1 <= len(operands) <= 2 or not operands[0] or operands[0][0].ndim != 3:
         raise ValueError("sorted gather requires one or two expert matrices")
@@ -449,8 +449,9 @@ def launch_blocks(mm, x, operands, indices, policy: DenseTilePolicy):
         or policy.split_k != 1
     ):
         raise ValueError("unsupported sorted gather geometry")
+    kw = {} if stream is None else {"stream": stream}
     tiles, count, max_tiles = nax._tiles(
-        nax._get_kernel("scan"), indices, experts, bm, {}
+        nax._get_kernel("scan"), indices, experts, bm, kw
     )
     columns = n // bn * len(operands)
     gx = policy.gx
@@ -476,4 +477,5 @@ def launch_blocks(mm, x, operands, indices, policy: DenseTilePolicy):
         threadgroup=(threads, 1, 1),
         output_shapes=[(rows, 1, n * len(operands))],
         output_dtypes=[x.dtype],
+        **kw,
     )[0]

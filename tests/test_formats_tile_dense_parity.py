@@ -2004,3 +2004,6 @@ def test_m5_default_same_at_511_and_512():
     assert default(8, 511, 2048, 2048) == default(8, 512, 2048, 2048)
     assert default(8, 511, 2048, 4096) == default(8, 512, 2048, 4096)
     assert default(8, 320, 2048, 4096) != default(8, 512, 2048, 4096)
+    assert default(8, 321, 2048, 2048) == default(8, 512, 2048, 2048)
+    assert default(8, 512, 1280, 2048) == default(8, 512, 2048, 2048)
+    assert default(8, 512, 1216, 2048) != default(8, 512, 1280, 2048)

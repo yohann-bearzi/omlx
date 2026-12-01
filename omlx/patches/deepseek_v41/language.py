@@ -1024,9 +1024,12 @@ class Block(nn.Module):
             and h.shape[0] == 1
             and h.shape[1] == 1
             and getattr(cache, "_mtp_verify_state", None) is None
-            and decode_fused.supported(self, self._config)
         ):
-            return decode_fused.decode_block(self, h, pre, cache, shared, start, self._config)
+            plan = decode_fused.supported(self, self._config)
+            if plan:
+                return decode_fused.decode_block(
+                    self, h, pre, cache, shared, start, self._config, plan
+                )
         if (
             shared.get("_verify_rows")
             and ced_tail is None
@@ -1359,8 +1362,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         shareds = [{} for _ in range(b_n)]
         engram_ids = list(c.engram_layer_ids)
         stage = self._stage()
-        shared_rows = getattr(self, "mtp_shared_verify_rows", None)
-        together = callable(shared_rows) and shared_rows() > 0
         prefetch = getattr(self, "_engram_prefetch", None)
         with prefetch.forward() if prefetch is not None else nullcontext():
             first = self._next_engram(stage, -1)
@@ -1381,7 +1382,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             hashes[:, :, engram_ids.index(following)],
                         )
                 h, pre = decode_fused.decode_block_nb(
-                    layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c, together
+                    layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c
                 )
                 # Submit each layer: the GPU runs it while the next one is built.
                 mx.async_eval(h, pre)
@@ -1425,11 +1426,13 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             return False
         return all(not item.empty() for item in cache) and self._stages_decode_fused()
 
-    def _forward_verify_batched(self, input_ids, cache, verify_states, capture, skip_logits=False):
-        """_forward for B requests' verify blocks ([B, R] tokens): each request gets the
-        result of its own verify forward (decode_fused.decode_block_verify_nb), with the
-        weights read once for all B * R rows. verify_states[r] holds request r's per-layer
-        rollback states."""
+    def _forward_verify_batched(
+        self, input_ids, cache, verify_states, capture, skip_logits=False
+    ):
+        """_forward for B requests' verify blocks ([B, R] tokens): logits match
+        one-token decode within FP32 summation rounding (C2); kernel choice depends
+        on B*R, with the weights read once for all B * R rows. verify_states[r]
+        holds request r's per-layer rollback states."""
         c = self._config
         b_n, r_n = input_ids.shape
         rcs = [[item.extract(row) for item in cache] for row in range(b_n)]
@@ -1610,9 +1613,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             elif self.pipeline_rank < self.pipeline_size - 1:
                 h, pre = _receive_stage(h, pre, self.pipeline_rank + 1)
             shared = {} if stage_input is None else dict(stage_input["shared"])
-            # An MTP verify block runs through the fused decode kernels token-exactly
-            # (decode_fused.decode_block_verify: each token gets its single-token decode
-            # result, so speculation cannot change greedy output) when every layer has them.
+            # MTP verify blocks use the fused kernels; logits match one-token
+            # decode within FP32 summation rounding.
             if (
                 verify_states is not None
                 and inputs_embeds is None

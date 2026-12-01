@@ -904,6 +904,10 @@ def test_sorted_expert_blocks_project_each_matrix_through_its_tile(
     else:
         policy = DenseTilePolicy("steel", 32, 32, 32, 1, 2, gx=8)
     kernel = tile_gather.block_kernel(face, policy, paired)
+    if interleaved:
+        assert kernel is tile_gather._build_blocks(
+            face, "prefetch", True, paired, False
+        )
     operands = [(stack["codes"], stack["group_scales"]) for stack in stacks]
     actual = tile_gather.launch_blocks(kernel, x, operands, ids, policy)
     expected = mx.concatenate([_want(stack, x, ids) for stack in stacks], axis=-1)

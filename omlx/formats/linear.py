@@ -629,6 +629,35 @@ def _record_proof(proofs: dict, inst, proof_obj, metal) -> None:
         targets.append(entry)
 
 
+def _sorted_blocks_proof(face: Tile, dtypes: tuple, paired: bool) -> kernels.Proof:
+    return kernels.proof("sorted_blocks", face, (dtypes, paired))
+
+
+def _sorted_blocks_stand_in(kernel, dtype, k, operands, policy, paired, stream=None):
+    op_specs = _switch_stand_in_specs(operands)
+    n_ops = len(op_specs)
+    specs = (
+        ((8, 1, k), dtype),
+        ((8,), mx.uint32),
+        *(op_specs * (2 if paired else 1)),
+    )
+    arrays = (
+        kernels.zeros(*specs)
+        if stream is None
+        else kernels.zeros(*specs, stream=stream)
+    )
+
+    def launch(x, idx, *ops):
+        matrices = (ops[:n_ops], ops[n_ops:]) if paired else (ops,)
+        if stream is None:
+            return tile_gather.launch_blocks(kernel, x, matrices, idx, policy)
+        return tile_gather.launch_blocks(
+            kernel, x, matrices, idx, policy, stream=stream
+        )
+
+    return arrays, launch
+
+
 def _plan_switch_warm(
     stand_in,
     k: int,
@@ -688,9 +717,72 @@ def _plan_switch_warm(
     experts = tile.operands[0].shape[0]
     n = stand_in.output_dims
     op_specs = _switch_stand_in_specs(tile.operands)
-    if not _nax_host():
-        from . import tile_gather
+    if 0 < experts <= tile_gather.nax._MAX_EXPERTS and n > 0 and k > 0:
+        chip = tuning.current_chip()
+        block_dtypes = tuple(a.dtype for a in tile.operands)
+        for dtype in target_dtypes:
+            if not tile.face.exact_for(dtype):
+                continue
+            seen_policies: set = set()
+            low = 8
+            for high in tuning.row_bounds("sorted_gather", chip=chip):
+                if high < low:
+                    continue
+                policy = tuning.lookup(
+                    "sorted_gather",
+                    tile.face,
+                    dtype=dtype,
+                    bits=stand_in.bits,
+                    group=stand_in.group_size,
+                    n=n,
+                    k=k,
+                    rows=high,
+                    chip=chip,
+                )
+                low = high + 1
+                if policy is None or policy in seen_policies:
+                    continue
+                seen_policies.add(policy)
+                if policy.split_k != 1 or n % policy.bn or k % policy.bk:
+                    continue
+                for paired in (False, True):
+                    blk_mm = tile_gather.block_kernel(tile.face, policy, paired)
+                    if blk_mm is None:
+                        continue
+                    blk_proof = _sorted_blocks_proof(tile.face, block_dtypes, paired)
+                    if blk_proof.failed:
+                        continue
+                    metal = (dtype, k, n, policy, paired)
+                    n_ops = len(op_specs)
+                    blk_specs = (
+                        ((8, 1, k), dtype),
+                        ((8,), mx.uint32),
+                        *(op_specs * (2 if paired else 1)),
+                    )
 
+                    def build_blocks(
+                        stream,
+                        blk_mm=blk_mm,
+                        policy=policy,
+                        blk_specs=blk_specs,
+                        n_ops=n_ops,
+                        paired=paired,
+                    ):
+                        arrays = kernels.zeros(*blk_specs, stream=stream)
+                        return (
+                            arrays,
+                            lambda x, idx, *ops: tile_gather.launch_blocks(
+                                blk_mm,
+                                x,
+                                (ops[:n_ops], ops[n_ops:]) if paired else (ops,),
+                                idx,
+                                policy,
+                                stream=stream,
+                            ),
+                        )
+
+                    proof_tasks.append((blk_proof, metal, build_blocks))
+    if not _nax_host():
         if tile.proof.failed or k % 32 or n <= 0 or experts <= 0:
             return
         mm = tile.kernel
@@ -2761,7 +2853,9 @@ class FormatSwitchLinear(_FormatLayer):
                         chip=chip,
                     )
                     if policy is not None:
-                        schedule.append((low, high, (face, policy, operands)))
+                        schedule.append(
+                            (low, high, (face, policy, operands, [_UNBUILT, _UNBUILT]))
+                        )
                     low = high + 1
             routes = kept._slots.setdefault(key, tuple(schedule))
         return next((entry for lo, hi, entry in routes if lo <= rows <= hi), None)
@@ -2781,7 +2875,7 @@ class FormatSwitchLinear(_FormatLayer):
         route = self._block_route(kept, x.dtype, rows)
         if route is None:
             return None
-        face, policy, operands = route
+        face, policy, operands, slots = route
         matrices = [operands]
         if other is not None:
             if (self.input_dims, self.output_dims, self.num_experts) != (
@@ -2808,13 +2902,33 @@ class FormatSwitchLinear(_FormatLayer):
             if kept.tx is not None:
                 x = transforms.prepare_bound(kept.tx, x)
             matrices.append(second[2])
-        key = ("block_kernel", policy, other is not None)
-        kernel = kept._slots.get(key, _UNBUILT)
-        if kernel is _UNBUILT:
-            kernel = kept._slots.setdefault(
-                key, tile_gather.block_kernel(face, policy, other is not None)
-            )
-        if kernel is None:
+        paired = other is not None
+        slot_idx = int(paired)
+        entry = slots[slot_idx]
+        if entry is _UNBUILT:
+            kernel = tile_gather.block_kernel(face, policy, paired)
+            if kernel is None:
+                slots[slot_idx] = None
+                return None
+            proof = _sorted_blocks_proof(face, tuple(a.dtype for a in operands), paired)
+            metal = (x.dtype, self.input_dims, self.output_dims, policy, paired)
+            if not proof.prove(
+                metal,
+                lambda: _sorted_blocks_stand_in(
+                    kernel, x.dtype, self.input_dims, operands, policy, paired
+                ),
+                logger,
+                f"quant format face {face.key}: sorted block kernel engaged",
+                f"quant format face {face.key}: sorted block kernel failed; fallback",
+            ):
+                slots[slot_idx] = None
+                return None
+            entry = (kernel, proof)
+            slots[slot_idx] = entry
+        if entry is None:
+            return None
+        kernel, proof = entry
+        if proof.failed:
             return None
         return tile_gather.launch_blocks(kernel, x, matrices, indices, policy)
 

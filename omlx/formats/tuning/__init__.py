@@ -225,7 +225,8 @@ def register_skeleton(route: str, text: str, *, variant: str | None = None) -> N
 
 
 def skeleton_digest(route: str, params=None) -> str | None:
-    """The hash of the skeleton template the route emits today."""
+    """The hash of the skeleton the route emits today for ``params``, with the
+    split-K BF16 reducer when it uses one."""
     base_route = route
     if (
         route in ("dense_tile", "sorted_gather")

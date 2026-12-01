@@ -666,13 +666,27 @@ def refine_experts(
         logger.info("V4.1 oQe refine: layer %d done (%d/%d)", i, done, len(layers))
     writer.finish()
     gain = 1.0 - stats["after"] / stats["before"] if stats["before"] > 0 else 0.0
+    fgain = (
+        1.0 - stats["format_after"] / stats["format_before"]
+        if stats["format_before"] > 0
+        else 0.0
+    )
     logger.info(
-        "V4.1 oQe refine: %d expert tensors refined (%d kept), Hessian error -%.1f%%",
+        "V4.1 oQe refine: %d expert tensors refined (%d kept), Hessian error -%.1f%%"
+        ", format %d refined (%d kept), -%.1f%%",
         stats["tensors"],
         stats["kept"],
         100.0 * gain,
+        stats["format_tensors"],
+        stats["format_kept"],
+        100.0 * fgain,
     )
-    return {"status": "done", **stats, "hessian_error_reduction": round(gain, 4)}
+    return {
+        "status": "done",
+        **stats,
+        "hessian_error_reduction": round(gain, 4),
+        "format_hessian_error_reduction": round(fgain, 4),
+    }
 
 
 def quantize(

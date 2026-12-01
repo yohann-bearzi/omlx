@@ -752,7 +752,6 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
             ("TOPK", topk),
             ("DIM", dim),
             ("INTER", inter),
-            ("NB", nb),
             ("RPS", rps),
         ],
         grid=(grid_x * threads, grid_y, 1),

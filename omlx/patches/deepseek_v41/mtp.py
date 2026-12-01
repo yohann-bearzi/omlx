@@ -151,9 +151,10 @@ class DSparkMixin:
         """Verify B requests' MTP blocks (inputs: [B, R]) in one forward.
 
         row_caches holds each request's cache. Returns (logits [B, R, V], DSpark target
-        hidden [B, R, taps * dim], the requests' advanced caches): each request's cache
-        and rollback record are those of its own verify forward, so mtp_partial_rollback
-        then runs on each request alone.
+        hidden [B, R, taps * dim], the requests' advanced caches): logits match
+        one-token decode within FP32 summation rounding (C2; kernel choice depends on
+        B*R), and each request keeps its own cache and rollback record so
+        mtp_partial_rollback runs on each request alone.
         """
         merged = [type(row_caches[0][i]).merge([rc[i] for rc in row_caches]) for i in range(len(row_caches[0]))]
         logits, hidden = self(inputs, cache=merged, return_hidden=True, n_confirmed=1)
