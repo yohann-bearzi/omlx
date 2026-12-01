@@ -111,7 +111,9 @@ def set_module(model, path, module):
         setattr(parent, parts[-1], module)
 
 
-def _build_format_layer(name, spec, values, expected_shapes, reader, checkpoint):
+def _build_format_layer(
+    name, spec, values, expected_shapes, reader, checkpoint, per_rows=(1,)
+):
     all_names = formats.all_tensor_names(reader)
     missing = [t for t in all_names if f"{name}.{t}" not in values]
     if missing:
@@ -182,7 +184,15 @@ def _build_format_layer(name, spec, values, expected_shapes, reader, checkpoint)
         _load_layout=layout,
     )
     layer.refuse_placeholders()
-    format_load._warm_layer(layer, reader, layout, k, layer_tensors, checkpoint)
+    format_load._warm_layer(
+        layer,
+        reader,
+        layout,
+        k,
+        layer_tensors,
+        checkpoint,
+        per_rows=per_rows if stack else (1,),
+    )
     return layer
 
 
@@ -538,6 +548,16 @@ def load(
                         reader = format_reader(spec["mode"])
                         if reader is not None:
                             if f"{name}.{reader.codes_name}" in values:
+                                topk = (
+                                    config.dspark_n_activated_experts
+                                    if ".mtp." in name
+                                    else config.n_activated_experts
+                                )
+                                per_rows = (
+                                    (1, topk)
+                                    if name.endswith((".w1", ".w3")) and topk > 1
+                                    else (1,)
+                                )
                                 layer = _build_format_layer(
                                     name,
                                     spec,
@@ -545,6 +565,7 @@ def load(
                                     expected_shapes,
                                     reader,
                                     checkpoint,
+                                    per_rows=per_rows,
                                 )
                                 set_module(model, name, layer)
                                 replaced.add(name)

@@ -1020,7 +1020,7 @@ def _format_mode(config) -> str | None:
 # layers instead of MLX's own quantized layers. Checked once at load before
 # any layer is built; fail-closed on format-marked checkpoints of unlisted
 # families.
-PORTED: frozenset[str] = frozenset({"qwen4_exp"})
+PORTED: frozenset[str] = frozenset({"qwen4_exp", "deepseek_v41"})
 
 # Plugin-format allowlist: the (model family, format mode) pairs verified
 # end to end to load through plugin format layers. A checkpoint outside
@@ -1719,13 +1719,14 @@ def _format_layer(layer, layer_cls, signature, arguments):
     return built
 
 
-def _warm_layer(built, fmt, layout, k, tensors, checkpoint) -> None:
+def _warm_layer(built, fmt, layout, k, tensors, checkpoint, *, per_rows=(1,)) -> None:
     """Start building the Metals ``built``'s served routes would prove, so
     that a load's first request finds them built: one build for each face,
     geometry and checkpoint activation dtype of the checkpoint's format layers.
     From the declared tensors alone (``linear.warm_layer``): a load keeps no
     array of them in a warm-up. Fails closed: a planning error fails the load."""
     experts = built.num_experts if isinstance(built, FormatSwitchLinear) else None
+    per_rows = tuple(dict.fromkeys(per_rows))
     key = (
         type(built).__name__,
         fmt.mode,
@@ -1734,6 +1735,7 @@ def _warm_layer(built, fmt, layout, k, tensors, checkpoint) -> None:
         built.bits,
         built.group_size,
         experts,
+        per_rows,
     )
     if _is_verifying(checkpoint.shown):
         # A writer's verification load: its contract reads the reader's
@@ -1749,6 +1751,9 @@ def _warm_layer(built, fmt, layout, k, tensors, checkpoint) -> None:
             or key in checkpoint._checked
         ):
             return
+        kw = {"dtypes": checkpoint.warm_dtypes}
+        if per_rows != (1,):
+            kw["per_rows"] = per_rows
         planned = warm_layer(
             type(built),
             fmt,
@@ -1757,7 +1762,7 @@ def _warm_layer(built, fmt, layout, k, tensors, checkpoint) -> None:
             k,
             tensors,
             layout,
-            dtypes=checkpoint.warm_dtypes,
+            **kw,
         )
         if planned is None:
             checkpoint._checked.add(key)

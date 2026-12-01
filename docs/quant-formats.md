@@ -1501,6 +1501,9 @@ Its tile face gives each weight as `scale * q + bias` computed in float32, which
 | M3 sorted gather for format switch layers | tile | `omlx/formats/tile_gather.py` |
 | M5 sorted prefill and fused SwiGLU | tile | `omlx/patches/m5_gather_qmm_nax.py` |
 | Row-exact verify projections | dot (shared rows) | `omlx/patches/row_exact_qmv.py` |
+| DeepSeek V4.1 fused MoE decode and verify (B=1..8, R=2..6) | dot and tile | `omlx/patches/deepseek_v41/decode_moe.py` |
+| DeepSeek V4.1 fused attention, RoPE, and short GEMV decode/verify | dot and tile | `omlx/patches/deepseek_v41/decode_layer.py`, `omlx/patches/deepseek_v41/gemv.py`, `omlx/patches/deepseek_v41/engram.py` |
+| DeepSeek V4.1 sorted expert block prefill (gate/up pair and down) | tile | `omlx/formats/tile_gather.py` |
 
 The Qwen4 hyper-connection decode preserves the original kernel's summation order
 for MLX affine projections at 4, 5, 6 and 8 bits with groups of 32 or 64.

@@ -16,7 +16,7 @@ def test_source_affine_checkpoint_loads_whatever_the_index_order(
 ):
     """Load packed rows with metadata before or after their weights."""
     from omlx.patches.deepseek_v41.loading import load
-    from omlx.patches.deepseek_v41.quantization import QuantizedProjection
+    from omlx.patches.deepseek_v41.quantization import V41FormatLinear
 
     source, _ = write_affine_checkpoint(
         tmp_path, vision=False, bits=bits, index_order=index_order
@@ -24,7 +24,7 @@ def test_source_affine_checkpoint_loads_whatever_the_index_order(
     model, _ = load(source)
     try:
         packed = model.language_model.layers[0].attn.wq_a
-        assert isinstance(packed, QuantizedProjection)
+        assert isinstance(packed, V41FormatLinear)
         assert (packed.bits, packed.mode, packed.group_size) == (bits, "affine", 64)
     finally:
         model.close()
@@ -41,16 +41,19 @@ def test_sorted_index_puts_metadata_before_its_weight(tmp_path):
 
 
 def test_source_affine_checkpoint_loads_packed_and_declared_dense(tmp_path):
-    """Packed projections become QuantizedProjection, declared-dense ones do not."""
+    """Packed projections become V41FormatLinear, declared-dense ones do not."""
     from omlx.patches.deepseek_v41.loading import load
-    from omlx.patches.deepseek_v41.quantization import QuantizedProjection
+    from omlx.patches.deepseek_v41.quantization import (
+        QuantizedProjection,
+        V41FormatLinear,
+    )
 
     source, _ = write_affine_checkpoint(tmp_path, vision=False)
     model, _ = load(source)
     try:
         layer = model.language_model.layers[0]
         packed = layer.attn.wq_a
-        assert isinstance(packed, QuantizedProjection)
+        assert isinstance(packed, V41FormatLinear)
         assert (packed.bits, packed.mode, packed.group_size) == (2, "affine", 64)
         assert packed.weight.dtype == mx.uint32
         assert packed.scales.dtype == mx.bfloat16
@@ -58,7 +61,7 @@ def test_source_affine_checkpoint_loads_packed_and_declared_dense(tmp_path):
         # A third-party conversion quantizes weights only.
         assert packed.quantize_input is False
         # The router keeps its own dense bias, so it must stay unpacked.
-        assert not isinstance(layer.ffn.gate, QuantizedProjection)
+        assert not isinstance(layer.ffn.gate, (QuantizedProjection, V41FormatLinear))
         assert hasattr(layer.ffn.gate, "bias")
         assert type(layer.attn.wo_a).__name__ == "Linear"
     finally:

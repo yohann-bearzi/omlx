@@ -196,25 +196,25 @@ def _write_converted_mixed_checkpoint(tmp_path: Path, *, include_toy: bool) -> P
 def test_v41_loader_builds_format_layers_for_mxfp_affine_and_toy_plugin(
     tmp_path, monkeypatch
 ):
-    assert "deepseek_v41" not in format_load.PORTED
+    assert "deepseek_v41" in format_load.PORTED
 
     ckpt = _write_converted_mixed_checkpoint(tmp_path, include_toy=True)
     stock_ckpt = _write_converted_mixed_checkpoint(
         tmp_path / "stock", include_toy=False
     )
 
-    # Stock checkpoint with PORTED patched vs unpatched matches within D4.
-    stock_ref, _ = load(stock_ckpt, engram_ssd_offload=True)
+    # Stock checkpoint with PORTED enabled matches legacy QuantizedProjection within D4.
+    with monkeypatch.context() as unported:
+        unported.setattr(
+            format_load, "PORTED", format_load.PORTED - frozenset({"deepseek_v41"})
+        )
+        stock_ref, _ = load(stock_ckpt, engram_ssd_offload=True)
     try:
         tokens = mx.array([[3, 4, 5, 6]])
         ref_logits = stock_ref(tokens).astype(mx.float32)
         mx.eval(ref_logits)
     finally:
         stock_ref.close()
-
-    monkeypatch.setattr(
-        format_load, "PORTED", format_load.PORTED | frozenset({"deepseek_v41"})
-    )
 
     ported_stock, _ = load(stock_ckpt, engram_ssd_offload=True)
     try:
@@ -326,7 +326,12 @@ def test_v41_loader_builds_format_layers_for_mxfp_affine_and_toy_plugin(
             model.close()
 
 
-def test_v41_loader_without_ported_keeps_stock_quantized_projection(tmp_path):
+def test_v41_loader_without_ported_keeps_stock_quantized_projection(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        format_load, "PORTED", format_load.PORTED - frozenset({"deepseek_v41"})
+    )
     assert "deepseek_v41" not in format_load.PORTED
     stock_ckpt = _write_converted_mixed_checkpoint(tmp_path, include_toy=False)
     model, _ = load(stock_ckpt, engram_ssd_offload=True)

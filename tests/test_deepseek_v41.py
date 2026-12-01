@@ -1004,7 +1004,7 @@ def test_quantized_conversion_and_loaded_projection(tmp_path):
 
     from omlx.patches.deepseek_v41.convert import convert
     from omlx.patches.deepseek_v41.loading import load
-    from omlx.patches.deepseek_v41.quantization import QuantizedProjection
+    from omlx.patches.deepseek_v41.quantization import V41FormatLinear
 
     source, _ = write_checkpoint(tmp_path, vision=False)
     name = "layers.0.attn.wq_a"
@@ -1026,7 +1026,7 @@ def test_quantized_conversion_and_loaded_projection(tmp_path):
     convert(source, tmp_path / "converted")
     model, _ = load(tmp_path / "converted")
     projection = model.language_model.layers[0].attn.wq_a
-    assert isinstance(projection, QuantizedProjection)
+    assert isinstance(projection, V41FormatLinear)
     values = np.random.default_rng(14).normal(0, 0.1, (2, 32)).astype(np.float32)
     x = reference_activation(values)
     weight = decode_e4m3(fp8) * 0.125
