@@ -1449,6 +1449,10 @@ def test_decode_layer_kernel_cache_ignores_rows_within_variant():
     k2 = decode_layer.kernel("gemv_fp8_nb", dot_bindings, 2)
     k3 = decode_layer.kernel("gemv_fp8_nb", dot_bindings, 3)
     assert k2 is k3
+    k5 = decode_layer.kernel("gemv_fp8_nb", dot_bindings, 5)
+    k6 = decode_layer.kernel("gemv_fp8_nb", dot_bindings, 6)
+    assert k5 is k6
+    assert k2 is not k5
     m4 = decode_layer.kernel("gemv_fp8_mma", tile_bindings, 4)
     m5 = decode_layer.kernel("gemv_fp8_mma", tile_bindings, 5)
     m6 = decode_layer.kernel("gemv_fp8_mma", tile_bindings, 6)

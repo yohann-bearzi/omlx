@@ -12497,12 +12497,12 @@
         "bk": 32,
         "wm": 2,
         "wn": 2,
-        "split_k": 4
+        "split_k": 1
       },
       "face_sha256": "c3b96c757681",
       "skeleton_sha256": "002b9a5d7231",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-29T22:30:51.752242+00:00"
+      "measured_at": "2026-12-01T09:58:00+00:00"
     },
     {
       "key": {
@@ -12532,7 +12532,7 @@
         "group": 32,
         "n": 2304,
         "k": 5120,
-        "rows_bucket": "64-2048"
+        "rows_bucket": "64-512"
       },
       "params": {
         "backend": "steel",
@@ -12550,6 +12550,31 @@
       "skeleton_sha256": "002b9a5d7231",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T21:05:37.013954+00:00"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "mxfp8_tile",
+        "dtype": "bf16",
+        "bits": 8,
+        "group": 32,
+        "n": 2304,
+        "k": 5120,
+        "rows_bucket": "513-2048"
+      },
+      "params": {
+        "backend": "steel",
+        "bm": 64,
+        "bn": 32,
+        "bk": 32,
+        "wm": 2,
+        "wn": 2,
+        "split_k": 1
+      },
+      "face_sha256": "c3b96c757681",
+      "skeleton_sha256": "002b9a5d7231",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-01T09:58:00+00:00"
     },
     {
       "key": {
@@ -12830,7 +12855,7 @@
         "group": 32,
         "n": 5120,
         "k": 8192,
-        "rows_bucket": "64-2048"
+        "rows_bucket": "64-512"
       },
       "params": {
         "backend": "steel",
@@ -12847,6 +12872,31 @@
       "skeleton_sha256": "002b9a5d7231",
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T21:09:51.556440+00:00"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "mxfp8_tile",
+        "dtype": "bf16",
+        "bits": 8,
+        "group": 32,
+        "n": 5120,
+        "k": 8192,
+        "rows_bucket": "513-2048"
+      },
+      "params": {
+        "backend": "steel",
+        "bm": 64,
+        "bn": 32,
+        "bk": 32,
+        "wm": 2,
+        "wn": 2,
+        "split_k": 1
+      },
+      "face_sha256": "c3b96c757681",
+      "skeleton_sha256": "002b9a5d7231",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-01T09:58:00+00:00"
     },
     {
       "key": {

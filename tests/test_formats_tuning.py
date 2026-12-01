@@ -417,6 +417,50 @@ def test_v41_shapes_present_in_tuning_tables(monkeypatch, chip):
     assert missing == []
 
 
+def test_deepseek_v41_m3u_2048_mxfp8_dense_avoids_split_k(monkeypatch):
+    monkeypatch.setattr(tuning, "_TABLE_DIRS", [tuning._V1])
+    tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_REGISTER_TEXT, variant="register_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_PACKED_WIDE_TEXT, variant="packed_wide"
+    )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._STEEL_PACKED_REGISTER_TEXT,
+        variant="packed_register_fp32",
+    )
+    face = mxfp._tile(8)
+    dense = (
+        (1280, 5120),
+        (512, 5120),
+        (32768, 1280),
+        (4096, 1280),
+        (5120, 8192),
+        (2304, 5120),
+        (5120, 2304),
+        (25600, 6144),
+    )
+    split_shapes = []
+    for n, k in dense:
+        pol = tuning.lookup(
+            "dense_tile",
+            face,
+            dtype="bf16",
+            bits=8,
+            group=32,
+            n=n,
+            k=k,
+            rows=2048,
+            chip="applegpu_g15d_c80",
+        )
+        assert pol is not None, (n, k)
+        if pol.split_k != 1:
+            split_shapes.append((n, k, pol.split_k))
+    assert split_shapes == []
+
+
 def test_every_in_tree_entry_is_current(tmp_path):
     # Re-register all live skeletons (fresh_tuner swaps in a dummy digest) and
     # validate every shipped entry's skeleton_sha256, face_sha256, and legality

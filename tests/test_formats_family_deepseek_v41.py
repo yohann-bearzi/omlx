@@ -257,7 +257,7 @@ def test_deepseek_v41_family_ci_decode_verify_prefill_ced_rollback(
                     lambda *a, **kw: pytest.fail("format.decode() called after load"),
                 )
 
-            # Zero lazy format/face Metal compiles permitted after load.
+            # Zero lazy format/face mx.fast.metal_kernel builds permitted after load.
             lazy_format_compiles = []
             real_metal_kernel = mx.fast.metal_kernel
             format_prefixes = (
@@ -332,8 +332,8 @@ def test_deepseek_v41_family_ci_decode_verify_prefill_ced_rollback(
             mx.eval(step_b2)
             assert mx.all(mx.isfinite(step_b2)).item()
 
-            # 3. MTP verify blocks (R=3 rows kernel, R=4 MMA tile) + rollback.
-            for rows, keep in ((3, 2), (4, 2)):
+            # 3. MTP verify blocks (R=3 rows, R=4 tile4 MMA, R=5 MMA) + rollback.
+            for rows, keep in ((3, 2), (4, 2), (5, 2)):
                 vcache = lm.make_cache()
                 mx.eval(lm(prompt, cache=vcache))
                 vtokens = mx.array([[13 + j for j in range(rows)]])
@@ -350,9 +350,10 @@ def test_deepseek_v41_family_ci_decode_verify_prefill_ced_rollback(
                 f"lazy Metal proofs fired after load: "
                 f"{proofs_after_load} -> {kernels.proof_count()}"
             )
-            assert (
-                not lazy_format_compiles
-            ), f"lazy format Metal compiles fired after load: {lazy_format_compiles}"
+            assert not lazy_format_compiles, (
+                "lazy format/face mx.fast.metal_kernel builds fired after load: "
+                f"{lazy_format_compiles}"
+            )
 
             # 4. D2b act_quant census across all loaded mxfp8/mxfp4/affine layers.
             aq_calls = []
@@ -383,3 +384,13 @@ def test_deepseek_v41_family_ci_decode_verify_prefill_ced_rollback(
             assert np.isfinite(np.asarray(logits_prefill.astype(mx.float32))).all()
         finally:
             model.close()
+
+
+def test_v41_verifying_load_skips_warm_model(tmp_path, monkeypatch):
+    ckpt = _write_c9g_v41_checkpoint(tmp_path / "ckpt")
+    calls = []
+    monkeypatch.setattr(decode_fused, "warm_model", lambda lm: calls.append(lm))
+    with format_load.verifying(ckpt):
+        model, _ = load(ckpt, engram_ssd_offload=True)
+        model.close()
+    assert calls == []
