@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from omlx import formats
-from omlx.formats import testing
+from omlx.formats import kernels, testing
 from omlx.formats.linear import FormatLinear
 from omlx.formats.mxfp import MXFP4, MXFP8
 from omlx.patches import moe_verify_gather, qwen35_moe_routed_decode, row_exact_qmv
@@ -409,7 +409,7 @@ def test_dot_distinct_tiny_row_lifts_max_finite_scale_and_tail_guard(fmt, bits):
 
 @pytest.mark.parametrize("fmt,bits", [(MXFP8, 8), (MXFP4, 4)])
 def test_dot_mixed_zero_scale_and_ftz_headroom(fmt, bits):
-    """scaled_dot preserves s=0 (2^-127), normal small products under FTZ, s=254, and s=255."""
+    """scaled_dot preserves s=0 (2^-127), FTZ headroom, s+offset==255, s=254, s=255."""
     k, n = 512, 8
     codes = np.full((n, k), 0x38 if bits == 8 else 0x02, dtype=np.uint8)
     word_bytes = codes if bits == 8 else (codes[:, ::2] | (codes[:, 1::2] << 4))
@@ -420,6 +420,8 @@ def test_dot_mixed_zero_scale_and_ftz_headroom(fmt, bits):
     s_np[2, 0] = 10
     s_np[3, :] = 254
     s_np[4, :] = 255
+    s_np[5, :] = 255 - (12 if bits == 8 else 14)
+    s_np[7, :] = 0
     s = mx.array(s_np)
     dot = fmt.dot(_layer(bits, w, s), k, n)
     assert dot is not None
@@ -430,6 +432,9 @@ def test_dot_mixed_zero_scale_and_ftz_headroom(fmt, bits):
         (3, [2.0**-10] * k, 2.0**126),
         (4, [0.0] * k, np.nan),
         (4, [1.0] * k, np.nan),
+        (5, [2.0**-20] * k, 2.0 ** (105 if bits == 8 else 103)),
+        (5, [0.0] * k, 0.0),
+        (7, [2.0**-16] * k, 2.0**-134),
     )
     for row, xv, want in cases:
         x = mx.array(xv, mx.float32)
@@ -442,3 +447,66 @@ def test_dot_mixed_zero_scale_and_ftz_headroom(fmt, bits):
         else:
             assert got_dot == np.float32(want)
             assert got_shared == np.float32(want)
+
+
+@pytest.mark.parametrize("fmt,bits,k", [(MXFP8, 8, 512), (MXFP4, 4, 1024)])
+def test_dot_lane_parts_tiny_rows_across_blocks(fmt, bits, k):
+    """Placed Lanes(m, row, j) matches stepped cursors for j >= 32 on tiny rows."""
+    n = 8
+    codes = np.full((n, k), 0x38 if bits == 8 else 0x02, dtype=np.uint8)
+    word_bytes = codes if bits == 8 else (codes[:, ::2] | (codes[:, 1::2] << 4))
+    w = mx.array(word_bytes.view(np.uint32))
+    s_np = np.full((n, k // 32), 127, dtype=np.uint8)
+    s_np[0, :] = 0
+    s = mx.array(s_np)
+    dot = fmt.dot(_layer(bits, w, s), k, n)
+    assert dot is not None
+    for scale in (1.0, 0.0625):
+        x = mx.full((k,), scale, mx.float32)
+        stepped, placed = testing.lane_parts(dot, (w, s), x, n)
+        assert np.array_equal(
+            np.array(stepped.view(mx.uint32)),
+            np.array(placed.view(mx.uint32)),
+        )
+
+
+@pytest.mark.parametrize("fmt,bits,k", [(MXFP8, 8, 512), (MXFP4, 4, 1024)])
+def test_dot_lanes_non_uniform_row_simdgroup(fmt, bits, k):
+    """Lanes(m, row, 0) stays row-local when lanes in a simdgroup hold distinct rows."""
+    n = 32
+    codes = np.full((n, k), 0x38 if bits == 8 else 0x02, dtype=np.uint8)
+    word_bytes = codes if bits == 8 else (codes[:, ::2] | (codes[:, 1::2] << 4))
+    w = mx.array(word_bytes.view(np.uint32))
+    s_np = np.full((n, k // 32), 127, dtype=np.uint8)
+    s_np[0, :] = 0
+    s_np[1, :] = 0
+    s = mx.array(s_np)
+    dot = fmt.dot(_layer(bits, w, s), k, n)
+    assert dot is not None
+    matrices = kernels.Matrices()
+    inputs = ["x", *matrices.add("m", dot)]
+    kern = mx.fast.metal_kernel(
+        name=f"test_mxfp_nonunif_row_{dot.key}_{k}",
+        input_names=inputs,
+        output_names=["out"],
+        header=matrices.header,
+        source=matrices.declarations + f"""
+        uint lid = thread_position_in_grid.x;
+        using L = typename {dot.type}::template Lanes<{k}>;
+        float xt[L::VPT];
+        L c(m, lid, 0u);
+        auto aux = L::load(x, xt);
+        out[lid] = c.finish(0, L::madd(0.0f, c.row(0), xt, aux));
+        """,
+    )
+    x = mx.ones((k,), mx.float32)
+    out = kern(
+        inputs=[x, w, s],
+        grid=(n, 1, 1),
+        threadgroup=(n, 1, 1),
+        output_shapes=[(n,)],
+        output_dtypes=[mx.float32],
+    )[0]
+    vpt = dot.vpt
+    want = np.array([vpt * (2.0**-127)] * 2 + [float(vpt)] * (n - 2), dtype=np.float32)
+    assert np.array_equal(np.array(out), want)

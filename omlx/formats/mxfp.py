@@ -92,19 +92,13 @@ struct Dot {
       : w((const device uint*)m.codes + (row * K + lane * VPT) / (32 / BITS)),
         s(m.scales + row * (K / 32) + lane * VPT / 32),
         first(m.scales + row * (K / 32)), lifts(0) {
-      // Group 0 bounds row peak from below; lanes 0..3 probe one byte each.
+      // Group 0 bounds row peak from below (4 L1-broadcast byte reads).
       uint lo = 255u;
-      if (lane < 4u && row + lane < __ROWS__) lo = uint(first[lane * (K / 32)]);
-      if (__builtin_expect(metal::simd_any(lo < LIMIT), 0)) {
-        uint pk = lo;
-        if (pk < LIMIT) {
-          const device uchar* g = first + lane * (K / 32);
-          for (int j = 1; j < K / 32; ++j) {
-            pk = max(pk, uint(g[j]));
-            if (pk >= LIMIT) break;
-          }
-        }
-        lifts = metal::simd_sum(pk < LIMIT ? ((LIMIT - pk) << (8 * lane)) : 0u);
+      for (uint r = 0; r < 4u; ++r)
+        if (row + r < __ROWS__) lo = min(lo, uint(first[r * (K / 32)]));
+      if (__builtin_expect(lo < LIMIT, 0)) {
+        for (uint r = 0; r < 4u; ++r)
+          if (row + r < __ROWS__) lifts |= row_lift(r) << (8 * r);
       }
     }
     static constant constexpr uint LIMIT =

@@ -490,8 +490,9 @@ def test_deepseek_v41_mxfp4_sorted_gather_covers_2047_and_8k_chunks(monkeypatch,
                     pol.bk,
                     pol.wm,
                     pol.wn,
+                    pol.x_nreads,
                     pol.gx,
-                ) == ("steel", 32, 32, 32, 1, 2, 8), (n, k, rows, pol)
+                ) == ("steel", 32, 32, 32, 1, 2, 4, 8), (n, k, rows, pol)
             elif rows in (49146, 49152):
                 assert (
                     pol.backend,
