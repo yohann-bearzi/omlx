@@ -355,12 +355,15 @@ def test_dot_distinct_tiny_row_lifts_max_finite_scale_and_tail_guard(fmt, bits):
     s_np[2, :] = 20
     s_np[3, :] = 30
     # Row 4: s=254 max finite E8M0 scale; Row 5: NaN; Row 6: group-0 tiny only;
-    # Row 7: group-0 normal, rest tiny; Rows 8..10: tail tile where row+3 >= n.
+    # Row 7: group-0 normal, rest tiny; Rows 8..10: tail tile where row+3 >= n
+    # (row 9 stays tiny until the last group so scan depth reaches K // 32 - 1).
     s_np[4, :] = 254
     s_np[5, :] = 255
     s_np[6, 0] = 0
     s_np[7, 1:] = 0
     s_np[8, :] = 0
+    s_np[9, :-1] = 0
+    s_np[9, -1] = 200
     s_np[10, :] = 12
     s = mx.array(s_np)
     dot = fmt.dot(_layer(bits, w, s), k, n)
@@ -402,3 +405,40 @@ def test_dot_distinct_tiny_row_lifts_max_finite_scale_and_tail_guard(fmt, bits):
                 np.array(got_4[row : row + 1].view(mx.uint32)),
                 np.array(shared[row : row + 1].view(mx.uint32)),
             )
+
+
+@pytest.mark.parametrize("fmt,bits", [(MXFP8, 8), (MXFP4, 4)])
+def test_dot_mixed_zero_scale_and_ftz_headroom(fmt, bits):
+    """scaled_dot preserves s=0 (2^-127), normal small products under FTZ, s=254, and s=255."""
+    k, n = 512, 8
+    codes = np.full((n, k), 0x38 if bits == 8 else 0x02, dtype=np.uint8)
+    word_bytes = codes if bits == 8 else (codes[:, ::2] | (codes[:, 1::2] << 4))
+    w = mx.array(word_bytes.view(np.uint32))
+    s_np = np.full((n, k // 32), 127, dtype=np.uint8)
+    s_np[0, 0] = 0
+    s_np[1, :] = 115
+    s_np[2, 0] = 10
+    s_np[3, :] = 254
+    s_np[4, :] = 255
+    s = mx.array(s_np)
+    dot = fmt.dot(_layer(bits, w, s), k, n)
+    assert dot is not None
+    cases = (
+        (0, [2.0**120] * 32 + [0.0] * (k - 32), 0.25),
+        (1, [2.0**-106] * k, 2.0**-109),
+        (2, [0.125] * 32 + [0.0] * (k - 32), 2.0**-115),
+        (3, [2.0**-10] * k, 2.0**126),
+        (4, [0.0] * k, np.nan),
+        (4, [1.0] * k, np.nan),
+    )
+    for row, xv, want in cases:
+        x = mx.array(xv, mx.float32)
+        got_dot = np.array(testing.dot_rows(dot, (w, s), x, n, packs=(4, 0)))[row]
+        got_shared = np.array(testing.shared_rows(dot, (w, s), x[None], n, rps=4)[0])[
+            row
+        ]
+        if np.isnan(want):
+            assert np.isnan(got_dot) and np.isnan(got_shared)
+        else:
+            assert got_dot == np.float32(want)
+            assert got_shared == np.float32(want)

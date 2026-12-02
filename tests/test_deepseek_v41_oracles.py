@@ -796,24 +796,33 @@ def test_single_up_threadgroup_by_generation(monkeypatch):
         shared_gs=32,
     )
     x = _act_quant_f32(1, cfg.dim, 123).astype(mx.bfloat16)[:, None]
-    plan = live_moe._plan(moe, cfg)
-    (up, tensors), down = plan.single
-    groups = []
-
-    def spy(**kw):
-        groups.append(kw["threadgroup"])
-        return up(**kw)
-
-    bound = replace(plan, single=((spy, tensors), down))
-    monkeypatch.setattr(live_moe, "_plan", lambda *_: bound)
     expected = oracle.fused_decode_moe(moe, x, cfg)
-    for gen in (14, 15, 17):
+    groups = []
+    for gen in (14, 15, 16, 17):
+        if hasattr(moe, "_omlx_v41_moe_plan"):
+            delattr(moe, "_omlx_v41_moe_plan")
         monkeypatch.setattr(
             live_moe, "gpu_generation", lambda gen=gen: gen, raising=False
         )
+        plan = live_moe._plan(moe, cfg)
+        (up, tensors), down = plan.single
+
+        def spy(up=up, **kw):
+            groups.append(kw["threadgroup"])
+            return up(**kw)
+
+        bound = replace(plan, single=((spy, tensors), down))
+        monkeypatch.setattr(live_moe, "_plan", lambda *_, bound=bound: bound)
+        monkeypatch.setattr(
+            live_moe,
+            "gpu_generation",
+            lambda: (_ for _ in ()).throw(AssertionError("gpu_generation called")),
+            raising=False,
+        )
         got = live_moe.fused_decode_moe(moe, x, cfg)
         assert all(_same(a, b) for a, b in zip(got, expected))
-    assert groups == [(256, 1, 1), (512, 1, 1), (1024, 1, 1)]
+        monkeypatch.undo()
+    assert groups == [(256, 1, 1), (512, 1, 1), (1024, 1, 1), (1024, 1, 1)]
 
 
 @_GPU

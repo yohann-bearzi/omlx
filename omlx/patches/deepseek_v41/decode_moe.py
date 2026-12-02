@@ -474,6 +474,7 @@ class _Plan:
     single: tuple
     routed: tuple
     routed_rows: int
+    single_rows: int
     rows: tuple
     rows_unrolled: tuple
     tiles: tuple
@@ -635,10 +636,12 @@ def _make_plan(moe, dim, inter):
             inputs
         )
 
+    gen = gpu_generation()
     return _Plan(
         (bind("up", _UP_ROLES), bind("down", ("R2", "S2"))),
         (bind("up_r_nb", ("R1", "R3")), bind("down_r_nb", ("R2",))),
-        2 if gpu_generation() == 15 else 4,
+        2 if gen == 15 else 4,
+        2 if gen == 15 else (1 if gen > 15 else 4),
         (bind("up_s_nb", ("S1", "S3")), bind("down_s_nb", ("S2",))),
         (
             bind("up_s_nb", ("S1", "S3"), unrolled=True),
@@ -822,8 +825,8 @@ def fused_decode_moe(moe, x, config):
     scores, xq = _gate(moe, x.reshape(1, -1), config)
     e = moe.experts
     rot_x, rot_h = plan.rotate_x, plan.rotate_h
-    gen = gpu_generation()
-    rps = 2 if gen == 15 else (1 if gen > 15 else 4)
+    rps = plan.single_rows
+    threads = 1024 // rps
     hq, idx, w, *hb = up_k(
         inputs=[
             scores,
@@ -841,8 +844,8 @@ def fused_decode_moe(moe, x, config):
             ("INTER", inter),
             ("RPS", rps),
         ],
-        grid=(inter // 32 * (1024 // rps), topk + 1, 1),
-        threadgroup=(1024 // rps, 1, 1),
+        grid=(inter // 32 * threads, topk + 1, 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[((topk + 1) * inter,), (topk,), (topk,)]
         + [(topk * inter,)] * rot_h,
         output_dtypes=[mx.bfloat16, mx.int32, mx.float32] + [mx.bfloat16] * rot_h,

@@ -58,9 +58,11 @@ inline float lower(float v, uint shift) {
 constant constexpr int RESERVE = BITS == 8 ? 4 : 0;
 
 inline float scaled_dot(float acc, float v, uint s) {
-    constexpr float mul = float(1u << (SHIFT + RESERVE));
+    constexpr uint offset = SHIFT + RESERVE;
+    if (__builtin_expect(s + offset < 255u, 1))
+        return fma(v, as_type<float>((s + offset) << 23), acc);
     float sc = as_type<float>(s == 255u ? 0x7fc00000u : (s << 23));
-    return fma(v * sc, mul, acc);
+    return fma(v * sc, float(1u << offset), acc);
 }
 
 inline uint scan_row_lift(const device uchar* groups, int n_groups, uint limit) {

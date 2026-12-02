@@ -1497,6 +1497,8 @@ def test_sorted_blocks_routes_and_warms_open_upper_tail(monkeypatch):
         if route != "sorted_gather":
             return None
         rows = kw["rows"]
+        if rows < 8:
+            return None
         if rows <= 16:
             return pol_lo
         if rows <= 32:
@@ -1508,7 +1510,7 @@ def test_sorted_blocks_routes_and_warms_open_upper_tail(monkeypatch):
     monkeypatch.setattr(
         tuning,
         "row_bounds",
-        lambda route, **kw: (16, 32, 48) if route == "sorted_gather" else (),
+        lambda route, **kw: (4, 16, 32, 48) if route == "sorted_gather" else (),
     )
     monkeypatch.setattr(tuning, "lookup", fake_lookup)
 
@@ -1548,9 +1550,13 @@ def test_sorted_blocks_routes_and_warms_open_upper_tail(monkeypatch):
     with testing.verified("deepseek_v41"):
         layer = FormatSwitchLinear(fmt, 4, 32, k, dict(tensors))
         kept = layer._keep()
+        assert layer._block_route(kept, mx.bfloat16, 7) is None
+        assert layer._block_route(kept, mx.bfloat16, 8)[1] == pol_lo
         assert layer._block_route(kept, mx.bfloat16, 16)[1] == pol_lo
         assert layer._block_route(kept, mx.bfloat16, 24) is None
+        assert layer._block_route(kept, mx.bfloat16, 33)[1] == pol_lo
         assert layer._block_route(kept, mx.bfloat16, 48)[1] == pol_lo
+        assert layer._block_route(kept, mx.bfloat16, 49)[1] == pol_hi
         assert layer._block_route(kept, mx.bfloat16, 49152)[1] == pol_hi
 
     if mx.metal.is_available():
@@ -1558,7 +1564,7 @@ def test_sorted_blocks_routes_and_warms_open_upper_tail(monkeypatch):
         monkeypatch.setattr(
             tuning,
             "row_bounds",
-            lambda route, **kw: (16, 32, 48) if route == "sorted_gather" else (),
+            lambda route, **kw: (4, 16, 32, 48) if route == "sorted_gather" else (),
         )
         monkeypatch.setattr(tuning, "lookup", fake_lookup)
         with testing.fresh_proofs(), testing.verified("deepseek_v41"):
