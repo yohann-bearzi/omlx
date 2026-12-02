@@ -813,7 +813,7 @@ def test_single_up_threadgroup_by_generation(monkeypatch):
         )
         got = live_moe.fused_decode_moe(moe, x, cfg)
         assert all(_same(a, b) for a, b in zip(got, expected))
-    assert groups == [(256, 1, 1), (1024, 1, 1), (1024, 1, 1)]
+    assert groups == [(256, 1, 1), (512, 1, 1), (1024, 1, 1)]
 
 
 @_GPU

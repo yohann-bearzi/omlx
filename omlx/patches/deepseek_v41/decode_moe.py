@@ -822,7 +822,8 @@ def fused_decode_moe(moe, x, config):
     scores, xq = _gate(moe, x.reshape(1, -1), config)
     e = moe.experts
     rot_x, rot_h = plan.rotate_x, plan.rotate_h
-    rps = 1 if gpu_generation() >= 15 else 4
+    gen = gpu_generation()
+    rps = 2 if gen == 15 else (1 if gen > 15 else 4)
     hq, idx, w, *hb = up_k(
         inputs=[
             scores,

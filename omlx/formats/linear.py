@@ -658,6 +658,34 @@ def _sorted_blocks_stand_in(kernel, dtype, k, operands, policy, paired, stream=N
     return arrays, launch
 
 
+def _sorted_gather_schedule(face, dtype, bits, group, n, k, chip):
+    schedule = []
+    low = 8
+    for high in (*tuning.row_bounds("sorted_gather", chip=chip), None):
+        if high is not None and high < low:
+            continue
+        sample = low if high is None else high
+        policy = tuning.lookup(
+            "sorted_gather",
+            face,
+            dtype=dtype,
+            bits=bits,
+            group=group,
+            n=n,
+            k=k,
+            rows=sample,
+            chip=chip,
+        )
+        if policy is not None:
+            if schedule and schedule[-1][1] == low - 1 and schedule[-1][2] == policy:
+                schedule[-1] = (schedule[-1][0], high, policy)
+            else:
+                schedule.append((low, high, policy))
+        if high is not None:
+            low = high + 1
+    return tuple(schedule)
+
+
 def _plan_switch_warm(
     stand_in,
     k: int,
@@ -724,23 +752,10 @@ def _plan_switch_warm(
             if not tile.face.exact_for(dtype):
                 continue
             seen_policies: set = set()
-            low = 8
-            for high in tuning.row_bounds("sorted_gather", chip=chip):
-                if high < low:
-                    continue
-                policy = tuning.lookup(
-                    "sorted_gather",
-                    tile.face,
-                    dtype=dtype,
-                    bits=stand_in.bits,
-                    group=stand_in.group_size,
-                    n=n,
-                    k=k,
-                    rows=high,
-                    chip=chip,
-                )
-                low = high + 1
-                if policy is None or policy in seen_policies:
+            for _, _, policy in _sorted_gather_schedule(
+                tile.face, dtype, stand_in.bits, stand_in.group_size, n, k, chip
+            ):
+                if policy in seen_policies:
                     continue
                 seen_policies.add(policy)
                 if policy.split_k != 1 or n % policy.bn or k % policy.bk:
@@ -2837,28 +2852,27 @@ class FormatSwitchLinear(_FormatLayer):
             if face is not None and face.exact_for(dtype):
                 chip = tuning.current_chip()
                 operands = tuple(self[n] for n in (kept.weight_key, *face.tensors))
-                low = 8
-                for high in tuning.row_bounds("sorted_gather", chip=chip):
-                    if high < low:
-                        continue
-                    policy = tuning.lookup(
-                        "sorted_gather",
+                schedule = [
+                    (lo, hi, (face, policy, operands, [_UNBUILT, _UNBUILT]))
+                    for lo, hi, policy in _sorted_gather_schedule(
                         face,
-                        dtype=dtype,
-                        bits=self.bits,
-                        group=self.group_size,
-                        n=self.output_dims,
-                        k=self.input_dims,
-                        rows=high,
-                        chip=chip,
+                        dtype,
+                        self.bits,
+                        self.group_size,
+                        self.output_dims,
+                        self.input_dims,
+                        chip,
                     )
-                    if policy is not None:
-                        schedule.append(
-                            (low, high, (face, policy, operands, [_UNBUILT, _UNBUILT]))
-                        )
-                    low = high + 1
+                ]
             routes = kept._slots.setdefault(key, tuple(schedule))
-        return next((entry for lo, hi, entry in routes if lo <= rows <= hi), None)
+        return next(
+            (
+                entry
+                for lo, hi, entry in routes
+                if lo <= rows and (hi is None or rows <= hi)
+            ),
+            None,
+        )
 
     def _sorted_blocks(self, x, indices, kept, other=None):
         rows = indices.size

@@ -37,8 +37,7 @@ constant constexpr int HALF_WORD = 16 / BITS;
 _DOT = """
 // Shift the result back even when it is subnormal. Metal arithmetic would
 // flush that result; the discarded significand bits round to nearest even.
-__attribute__((noinline))
-float lower_slow(float v, uint shift) {
+inline float lower_slow(float v, uint shift) {
     uint raw = as_type<uint>(v), mag = raw & 0x7fffffffu;
     if (mag >= 0x7f800000u) return v;
     int e = int(mag >> 23) - int(shift);
@@ -58,16 +57,13 @@ inline float lower(float v, uint shift) {
 // in load() so their partial dot stays finite for finite FP32 activations.
 constant constexpr int RESERVE = BITS == 8 ? 4 : 0;
 
-inline float scaled_dot(float v, uint s) {
-    constexpr uint offset = SHIFT + RESERVE;
-    if (__builtin_expect(s + offset < 255u, 1))
-        return v * as_type<float>((s + offset) << 23);
-    float scale = as_type<float>(s == 255u ? 0x7fc00000u : s << 23);
-    return (v * float(1u << offset)) * scale;
+inline float scaled_dot(float acc, float v, uint s) {
+    constexpr float mul = float(1u << (SHIFT + RESERVE));
+    float sc = as_type<float>(s == 255u ? 0x7fc00000u : (s << 23));
+    return fma(v * sc, mul, acc);
 }
 
-__attribute__((noinline))
-uint scan_row_lift(const device uchar* groups, int n_groups, uint limit) {
+inline uint scan_row_lift(const device uchar* groups, int n_groups, uint limit) {
     uint peak = groups[0];
     if (peak >= limit) return 0;
     for (int g = 1; g < n_groups; ++g) {
@@ -94,19 +90,19 @@ struct Dot {
       : w((const device uint*)m.codes + (row * K + lane * VPT) / (32 / BITS)),
         s(m.scales + row * (K / 32) + lane * VPT / 32),
         first(m.scales + row * (K / 32)), lifts(0) {
-      // Probe step 0's scales when K >= BLOCK (uniform across the simdgroup).
+      // Group 0 bounds row peak from below; lanes 0..3 probe one byte each.
       uint lo = 255u;
-      if constexpr (K >= BLOCK) {
-        for (uint r = 0; r < 4u; ++r)
-          if (row + r < __ROWS__) lo = min(lo, uint(s[r * (K / 32)]));
-        lo = metal::simd_min(lo);
-      } else {
-        for (uint r = 0; r < 4u; ++r)
-          if (row + r < __ROWS__) lo = min(lo, uint(first[r * (K / 32)]));
-      }
-      if (__builtin_expect(lo < LIMIT, 0)) {
-        for (uint r = 0; r < 4u; ++r)
-          if (row + r < __ROWS__) lifts |= row_lift(r) << (8 * r);
+      if (lane < 4u && row + lane < __ROWS__) lo = uint(first[lane * (K / 32)]);
+      if (__builtin_expect(metal::simd_any(lo < LIMIT), 0)) {
+        uint pk = lo;
+        if (pk < LIMIT) {
+          const device uchar* g = first + lane * (K / 32);
+          for (int j = 1; j < K / 32; ++j) {
+            pk = max(pk, uint(g[j]));
+            if (pk >= LIMIT) break;
+          }
+        }
+        lifts = metal::simd_sum(pk < LIMIT ? ((LIMIT - pk) << (8 * lane)) : 0u);
       }
     }
     static constant constexpr uint LIMIT =
@@ -148,7 +144,7 @@ struct Dot {
     __OMLX_READ_APPLY__ {
       float v = 0;
       for (int i = 0; i < VPT; ++i) v += xt[i] * d.v[i];
-      return acc + scaled_dot(v, d.s);
+      return scaled_dot(acc, v, d.s);
     }
     __OMLX_READ_MADD__ {
       float v = 0;
@@ -163,7 +159,7 @@ struct Dot {
         }
         for (int j = 0; j < 2 * HALF_WORD; ++j) v += xt[i + j] * wv[j];
       }
-      return acc + scaled_dot(v, r.s);
+      return scaled_dot(acc, v, r.s);
     }
     float finish(int r, float v) const { return lower(v, lift(r)); }
   };

@@ -461,6 +461,40 @@ def test_deepseek_v41_m3u_2048_mxfp8_dense_avoids_split_k(monkeypatch):
     assert split_shapes == []
 
 
+@pytest.mark.parametrize("chip", ("applegpu_g15d_c80", "applegpu_g17s_c40"))
+def test_deepseek_v41_mxfp4_sorted_gather_covers_2047_and_8k_chunks(monkeypatch, chip):
+    monkeypatch.setattr(tuning, "_TABLE_DIRS", [tuning._V1])
+    tuning.register_skeleton("sorted_gather", tile_gather._BLOCK_SKELETON_TEXT)
+    face = mxfp._tile(4)
+    missing = []
+    for n, k in ((2304, 5120), (5120, 2304)):
+        for rows in (12282, 12288, 49146, 49152):
+            pol = tuning.lookup(
+                "sorted_gather",
+                face,
+                dtype="bf16",
+                bits=4,
+                group=32,
+                n=n,
+                k=k,
+                rows=rows,
+                chip=chip,
+            )
+            if pol is None:
+                missing.append((n, k, rows))
+            elif chip == "applegpu_g15d_c80":
+                assert (
+                    pol.backend,
+                    pol.bm,
+                    pol.bn,
+                    pol.bk,
+                    pol.wm,
+                    pol.wn,
+                    pol.gx,
+                ) == ("steel", 32, 32, 32, 1, 2, 8), (n, k, rows, pol)
+    assert missing == []
+
+
 def test_every_in_tree_entry_is_current(tmp_path):
     # Re-register all live skeletons (fresh_tuner swaps in a dummy digest) and
     # validate every shipped entry's skeleton_sha256, face_sha256, and legality

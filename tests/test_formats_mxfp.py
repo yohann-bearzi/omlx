@@ -332,3 +332,73 @@ def test_dot_extreme_scales_mixed_rows_and_short_k(fmt, bits):
                 np.array(got[row : row + 1].view(mx.uint32)),
                 np.array(shared[row : row + 1].view(mx.uint32)),
             )
+
+
+@pytest.mark.parametrize("fmt,bits", [(MXFP8, 8), (MXFP4, 4)])
+def test_dot_distinct_tiny_row_lifts_max_finite_scale_and_tail_guard(fmt, bits):
+    """Per-lane tiny-row lift packing (lanes 0..3), s=254 max finite, and row tail."""
+    k, n = 512, 11
+    rng = np.random.default_rng(910 + bits)
+    codes = rng.integers(0, 1 << bits, (n, k), dtype=np.uint8)
+    if bits == 8:
+        codes[(codes & 127) == 127] -= 1
+        codes[5, :] = 0x38
+        word_bytes = codes
+    else:
+        codes[5, :] = 0x02
+        word_bytes = codes[:, ::2] | (codes[:, 1::2] << 4)
+    w = mx.array(word_bytes.view(np.uint32))
+    s_np = np.full((n, k // 32), 120, dtype=np.uint8)
+    # Rows 0..3: four distinct tiny scales within one 4-row simdgroup.
+    s_np[0, :] = 0
+    s_np[1, :] = 10
+    s_np[2, :] = 20
+    s_np[3, :] = 30
+    # Row 4: s=254 max finite E8M0 scale; Row 5: NaN; Row 6: group-0 tiny only;
+    # Row 7: group-0 normal, rest tiny; Rows 8..10: tail tile where row+3 >= n.
+    s_np[4, :] = 254
+    s_np[5, :] = 255
+    s_np[6, 0] = 0
+    s_np[7, 1:] = 0
+    s_np[8, :] = 0
+    s_np[10, :] = 12
+    s = mx.array(s_np)
+    dot = fmt.dot(_layer(bits, w, s), k, n)
+    assert dot is not None
+    x = mx.full((k,), 2.0**-24, mx.float32)
+    got_4 = testing.dot_rows(dot, (w, s), x, 8, packs=(4, 0))
+    got_1 = testing.dot_rows(dot, (w, s), x, n, packs=(1, 0))
+    shared = testing.shared_rows(dot, (w, s), x[None], n, rps=4)[0]
+    ref_codes = mx.dequantize(
+        w,
+        mx.full(s.shape, 127, mx.uint8),
+        bits=bits,
+        group_size=32,
+        mode=fmt.mode,
+        dtype=mx.float32,
+        stream=mx.cpu,
+    )
+    scale_f64 = np.where(
+        s_np == 255, np.nan, np.ldexp(1.0, s_np.astype(np.int32) - 127)
+    )
+    ref = (
+        np.array(ref_codes, dtype=np.float64) * np.repeat(scale_f64, 32, axis=1)
+    ) @ np.array(x, dtype=np.float64)
+    got_np = np.array(got_1)
+    assert np.isnan(got_np[5])
+    assert np.isnan(np.array(got_4)[5])
+    assert np.isnan(np.array(shared)[5])
+    finite_rows = tuple(r for r in range(n) if r != 5)
+    for row in finite_rows:
+        np.testing.assert_allclose(
+            got_np[row], np.float32(ref[row]), rtol=1e-4, atol=2.0**-146
+        )
+        assert np.array_equal(
+            np.array(got_1[row : row + 1].view(mx.uint32)),
+            np.array(shared[row : row + 1].view(mx.uint32)),
+        )
+        if row < 8:
+            assert np.array_equal(
+                np.array(got_4[row : row + 1].view(mx.uint32)),
+                np.array(shared[row : row + 1].view(mx.uint32)),
+            )

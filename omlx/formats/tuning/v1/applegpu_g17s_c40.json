@@ -15500,6 +15500,36 @@
         "dtype": "bf16",
         "bits": 4,
         "group": 32,
+        "n": 2304,
+        "k": 5120,
+        "rows_bucket": "12289+"
+      },
+      "params": {
+        "backend": "nax",
+        "sched": "prefetch",
+        "bm": 64,
+        "bn": 32,
+        "bk": 64,
+        "wm": 4,
+        "wn": 1,
+        "x_nreads": 4,
+        "gx": 8,
+        "row_pad": 0,
+        "interleaved_weights": true,
+        "vec_store": false
+      },
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-02T01:55:20+00:00",
+      "face_sha256": "cc919f4290f3",
+      "skeleton_sha256": "7967db1f5810"
+    },
+    {
+      "key": {
+        "route": "sorted_gather",
+        "face_id": "mxfp4_tile",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 32,
         "n": 5120,
         "k": 2304,
         "rows_bucket": "1024-1536"
@@ -15551,6 +15581,36 @@
       },
       "exactness": "rule17_fp32",
       "measured_at": "2026-11-29T18:35:21.010420+00:00",
+      "face_sha256": "cc919f4290f3",
+      "skeleton_sha256": "7967db1f5810"
+    },
+    {
+      "key": {
+        "route": "sorted_gather",
+        "face_id": "mxfp4_tile",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 32,
+        "n": 5120,
+        "k": 2304,
+        "rows_bucket": "12289+"
+      },
+      "params": {
+        "backend": "nax",
+        "sched": "prefetch",
+        "bm": 64,
+        "bn": 32,
+        "bk": 64,
+        "wm": 4,
+        "wn": 1,
+        "x_nreads": 4,
+        "gx": 8,
+        "row_pad": 0,
+        "interleaved_weights": true,
+        "vec_store": false
+      },
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-02T01:55:20+00:00",
       "face_sha256": "cc919f4290f3",
       "skeleton_sha256": "7967db1f5810"
     }

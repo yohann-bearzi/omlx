@@ -1478,3 +1478,107 @@ def test_sorted_blocks_warm_matches_serve(monkeypatch):
         dtypes = tuple(a.dtype for a in operands)
         linear._sorted_blocks_proof(face, dtypes, False).failed = True
         assert w1._sorted_blocks(x, idx, w1._keep()) is None
+
+
+def test_sorted_blocks_routes_and_warms_open_upper_tail(monkeypatch):
+    from omlx.formats import mxfp, tuning
+
+    fmt = mxfp.MXFP4
+    k, n, experts = 256, 64, 4
+    layout = fmt.layout(k, n, 4, 32)
+    tensors = {
+        name: mx.zeros((experts, *shape), dtype)
+        for name, (shape, dtype) in layout.items()
+    }
+    pol_lo = tuning.DenseTilePolicy("steel", 8, 32, 64, 1, 2)
+    pol_hi = tuning.DenseTilePolicy("steel", 32, 32, 32, 1, 2, gx=8)
+
+    def fake_lookup(route, face, **kw):
+        if route != "sorted_gather":
+            return None
+        rows = kw["rows"]
+        if rows <= 16:
+            return pol_lo
+        if rows <= 32:
+            return None
+        if rows <= 48:
+            return pol_lo
+        return pol_hi
+
+    monkeypatch.setattr(
+        tuning,
+        "row_bounds",
+        lambda route, **kw: (16, 32, 48) if route == "sorted_gather" else (),
+    )
+    monkeypatch.setattr(tuning, "lookup", fake_lookup)
+
+    captured_tasks = []
+    monkeypatch.setattr(
+        "omlx.formats.linear.kernels.warm", lambda instances: (_Future(),)
+    )
+    monkeypatch.setattr(
+        "omlx.formats.linear.kernels.warm_proofs",
+        lambda tasks: captured_tasks.extend(tasks) or (_Future(),),
+    )
+    with testing.verified("deepseek_v41"):
+        warm_layer(
+            FormatSwitchLinear,
+            fmt,
+            4,
+            32,
+            k,
+            tensors,
+            layout,
+            dtypes=(mx.bfloat16,),
+        )
+    warmed_policies = {
+        (metal[3], metal[4])
+        for _, metal, _ in captured_tasks
+        if isinstance(metal, tuple)
+        and len(metal) == 5
+        and isinstance(metal[3], tuning.DenseTilePolicy)
+    }
+    assert warmed_policies == {
+        (pol_lo, False),
+        (pol_lo, True),
+        (pol_hi, False),
+        (pol_hi, True),
+    }
+
+    with testing.verified("deepseek_v41"):
+        layer = FormatSwitchLinear(fmt, 4, 32, k, dict(tensors))
+        kept = layer._keep()
+        assert layer._block_route(kept, mx.bfloat16, 16)[1] == pol_lo
+        assert layer._block_route(kept, mx.bfloat16, 24) is None
+        assert layer._block_route(kept, mx.bfloat16, 48)[1] == pol_lo
+        assert layer._block_route(kept, mx.bfloat16, 49152)[1] == pol_hi
+
+    if mx.metal.is_available():
+        monkeypatch.undo()
+        monkeypatch.setattr(
+            tuning,
+            "row_bounds",
+            lambda route, **kw: (16, 32, 48) if route == "sorted_gather" else (),
+        )
+        monkeypatch.setattr(tuning, "lookup", fake_lookup)
+        with testing.fresh_proofs(), testing.verified("deepseek_v41"):
+            for fut in warm_layer(
+                FormatSwitchLinear,
+                fmt,
+                4,
+                32,
+                k,
+                tensors,
+                layout,
+                dtypes=(mx.bfloat16,),
+            ):
+                fut.result()
+            before = kernels.proof_count()
+            layer = FormatSwitchLinear(fmt, 4, 32, k, dict(tensors))
+            x = mx.zeros((64, 1, k), mx.bfloat16)
+            idx = mx.zeros((64,), mx.uint32)
+            out = layer._sorted_blocks(x, idx, layer._keep())
+            assert out is not None
+            mx.eval(out)
+            assert out.shape == (64, 1, n)
+            assert kernels.proof_count() == before
