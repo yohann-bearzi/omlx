@@ -336,7 +336,7 @@ def test_dot_extreme_scales_mixed_rows_and_short_k(fmt, bits):
 
 @pytest.mark.parametrize("fmt,bits", [(MXFP8, 8), (MXFP4, 4)])
 def test_dot_distinct_tiny_row_lifts_max_finite_scale_and_tail_guard(fmt, bits):
-    """Per-lane tiny-row lift packing (lanes 0..3), s=254 max finite, and row tail."""
+    """Distinct tiny-row lift packing (r=0..3), s=254 max finite, and row tail."""
     k, n = 512, 11
     rng = np.random.default_rng(910 + bits)
     codes = rng.integers(0, 1 << bits, (n, k), dtype=np.uint8)
@@ -510,3 +510,80 @@ def test_dot_lanes_non_uniform_row_simdgroup(fmt, bits, k):
     vpt = dot.vpt
     want = np.array([vpt * (2.0**-127)] * 2 + [float(vpt)] * (n - 2), dtype=np.float32)
     assert np.array_equal(np.array(out), want)
+
+
+@pytest.mark.parametrize("fmt,bits", [(MXFP8, 8), (MXFP4, 4)])
+def test_dot_finish_rows_short_k_and_isolated_tiny_lanes(fmt, bits):
+    """K < BLOCK finish_rows clamps lanes >= K/VPT, and each isolated r in 0..3 lifts."""
+    k64, n = 64, 7
+    codes = np.full((n, k64), 0x38 if bits == 8 else 0x02, dtype=np.uint8)
+    wb = codes if bits == 8 else (codes[:, ::2] | (codes[:, 1::2] << 4))
+    w64 = mx.array(wb.view(np.uint32))
+    s64_np = np.full((n, k64 // 32), 127, dtype=np.uint8)
+    s64_np[0, :] = 0
+    s64_np[n - 1, :] = 0
+    s64 = mx.array(s64_np)
+    ops64 = (w64[None], s64[None]) if bits == 4 else (w64, s64)
+    dot64 = fmt.dot(_layer(bits, *ops64), k64, n)
+    assert dot64 is not None
+    limit = 127 - (9 if bits == 8 else 3) - (k64 - 1).bit_length()
+    sums = mx.array([1.0, -2.0, 0.5, 4.0, 2.0**-20, -0.25, 0.0, 8.0], mx.float32)
+    got64 = np.array(testing.finish_rows(dot64, ops64, k64, n, sums, mx.float32))
+    want_tiny = np.array(sums, dtype=np.float32) * np.float32(2.0**-limit)
+    want_norm = np.array(sums, dtype=np.float32)
+    for row in (0, n - 1):
+        for lane in range(32):
+            np.testing.assert_array_equal(
+                got64[row, lane].view(np.uint32), want_tiny.view(np.uint32)
+            )
+    for row in range(1, n - 1):
+        for lane in range(32):
+            np.testing.assert_array_equal(
+                got64[row, lane].view(np.uint32), want_norm.view(np.uint32)
+            )
+
+    # Each isolated tiny row r in 0..3 within a 4-row tile (and tail row n-1) must lift.
+    k = 512
+    c512 = np.full((n, k), 0x38 if bits == 8 else 0x02, dtype=np.uint8)
+    wb512 = c512 if bits == 8 else (c512[:, ::2] | (c512[:, 1::2] << 4))
+    w512 = mx.array(wb512.view(np.uint32))
+    x = mx.full((k,), 2.0**-24, mx.float32)
+    want_sub = np.float32(k * (2.0**-24) * (2.0**-127))
+    for tiny_r in (0, 1, 2, 3, n - 1):
+        s_np = np.full((n, k // 32), 127, dtype=np.uint8)
+        s_np[tiny_r, :] = 0
+        s = mx.array(s_np)
+        dot = fmt.dot(_layer(bits, w512, s), k, n)
+        assert dot is not None
+        got_shared = np.array(testing.shared_rows(dot, (w512, s), x[None], n, rps=4)[0])
+        np.testing.assert_allclose(
+            got_shared[tiny_r], want_sub, rtol=1e-4, atol=2.0**-146
+        )
+        if tiny_r < 4:
+            got_dot = np.array(testing.dot_rows(dot, (w512, s), x, 4, packs=(4, 0)))
+            np.testing.assert_allclose(
+                got_dot[tiny_r], want_sub, rtol=1e-4, atol=2.0**-146
+            )
+
+
+@pytest.mark.parametrize("fmt,bits", [(MXFP8, 8), (MXFP4, 4)])
+def test_dot_hot_path_out_of_line_cold_lift_and_branchless_scale(fmt, bits):
+    """Dot keeps cold lift/lower out of line, scaled_dot branchless, and s[] probe."""
+    k, n = 512, 8
+    w = mx.zeros((n, k * bits // 32), mx.uint32)
+    s = mx.full((n, k // 32), 127, mx.uint8)
+    dot = fmt.dot(_layer(bits, w, s), k, n)
+    assert dot is not None
+    src = dot.source
+    assert "__attribute__((noinline))\nfloat lower_slow(" in src
+    assert "__attribute__((noinline, pure))\nuint compute_lifts(" in src
+    sd_start = src.index("inline float scaled_dot(")
+    sd_body = src[sd_start : src.index("\n}", sd_start) + 2]
+    assert "if (" not in sd_body
+    ctor_start = src.index("Lanes(Dot m, size_t row, uint lane)")
+    ctor_body = src[
+        ctor_start : src.index("static constant constexpr uint LIMIT", ctor_start)
+    ]
+    assert "(lane < uint(K / VPT)) ? s : first" in ctor_body
+    assert "compute_lifts(" in ctor_body
+    assert "simd_" not in ctor_body

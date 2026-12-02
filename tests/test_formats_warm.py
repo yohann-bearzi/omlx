@@ -1535,14 +1535,15 @@ def test_sorted_blocks_routes_and_warms_open_upper_tail(monkeypatch):
             layout,
             dtypes=(mx.bfloat16,),
         )
-    warmed_policies = {
+    warmed_policies = [
         (metal[3], metal[4])
         for _, metal, _ in captured_tasks
         if isinstance(metal, tuple)
         and len(metal) == 5
         and isinstance(metal[3], tuning.DenseTilePolicy)
-    }
-    assert warmed_policies == {
+    ]
+    assert len(warmed_policies) == 4
+    assert set(warmed_policies) == {
         (pol_lo, False),
         (pol_lo, True),
         (pol_hi, False),
@@ -1596,10 +1597,10 @@ def test_sorted_blocks_routes_and_warms_open_upper_tail(monkeypatch):
                 fut.result()
             before = kernels.proof_count()
             layer = FormatSwitchLinear(fmt, 4, 32, k, dict(tensors))
-            x = mx.zeros((64, 1, k), mx.bfloat16)
-            idx = mx.zeros((64,), mx.uint32)
+            x = mx.zeros((72, 1, k), mx.bfloat16)
+            idx = mx.zeros((72,), mx.uint32)
             out = layer._sorted_blocks(x, idx, layer._keep())
             assert out is not None
             mx.eval(out)
-            assert out.shape == (64, 1, n)
+            assert out.shape == (72, 1, n)
             assert kernels.proof_count() == before

@@ -468,7 +468,7 @@ def test_deepseek_v41_mxfp4_sorted_gather_covers_2047_and_8k_chunks(monkeypatch,
     face = mxfp._tile(4)
     missing = []
     for n, k in ((2304, 5120), (5120, 2304)):
-        for rows in (6150, 12282, 12288, 49146, 49152):
+        for rows in (6145, 6150, 12282, 12288, 49146, 49152):
             pol = tuning.lookup(
                 "sorted_gather",
                 face,
