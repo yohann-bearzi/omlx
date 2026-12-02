@@ -1629,7 +1629,22 @@ def test_m3_ultra_single_row_dot_covers_outputs_with_one_simdgroup(toy, monkeypa
 
     y_deep = linear._rows(record_deep, 4096, 40, x_deep, plan_deep.operands, 1, (40,))
     assert _equal(y_deep, want_deep)
-    assert deep_launches == [((320, 1, 1), (32, 1, 1))]
+    assert deep_launches == [((640, 1, 1), (32, 1, 1))]
+
+    wide, x_wide, want_wide = _toy_linear(2056, 4096)
+    plan_wide = linear._plan(wide)
+    assert plan_wide.kernel is not plan_deep.kernel
+    wide_launches = []
+
+    def record_wide(**kwargs):
+        wide_launches.append((kwargs["grid"], kwargs["threadgroup"]))
+        return plan_wide.kernel(**kwargs)
+
+    y_wide = linear._rows(
+        record_wide, 4096, 2056, x_wide, plan_wide.operands, 1, (2056,)
+    )
+    assert _equal(y_wide, want_wide)
+    assert wide_launches == [((16448, 1, 1), (32, 1, 1))]
 
     shallow, x_shallow, want_shallow = _toy_linear(40, 2560)
     plan_shallow = linear._plan(shallow)
@@ -1669,12 +1684,22 @@ def test_m3_ultra_x_grid_runs_each_row(toy, monkeypatch):
     )
     mx.eval(got, want)
     assert mx.array_equal(got.view(mx.uint32), want.view(mx.uint32)).item()
-    assert launches == [((320, 3, 1), (32, 1, 1))]
+    assert launches == [((640, 3, 1), (32, 1, 1))]
 
 
 def test_dot_grid_and_warm_stand_in_match_x_grid_threadgroup(toy, monkeypatch):
-    assert linear._dot_grid(1, 1, True) == ((64, 1, 1), (32, 1, 1))
-    assert linear._dot_grid(1, 1, False) == ((32, 2, 1), (32, 2, 1))
+    assert linear._dot_grid(1, 1, 2) == ((128, 1, 1), (32, 1, 1))
+    assert linear._dot_grid(1, 1, 1) == ((64, 1, 1), (32, 1, 1))
+    assert linear._dot_grid(1, 1, 0) == ((32, 2, 1), (32, 2, 1))
+    assert linear._dot_output_x(False, 5120, 17408, "applegpu_g15d") == 2
+    assert linear._dot_output_x(False, 17408, 5120, "applegpu_g15d") == 1
+    assert linear._dot_output_x(False, 2**27 - 8, 2**28, "applegpu_g15d") == 2
+    assert linear._dot_output_x(False, 2**27, 2**28, "applegpu_g15d") == 1
+    assert linear._dot_output_x(False, 2**28 - 8, 4096, "applegpu_g15d") == 1
+    assert linear._dot_output_x(False, 2**28, 4096, "applegpu_g15d") == 0
+    assert "constexpr int RPS = 2;" in linear._SOURCE_X_NARROW
+    assert "constexpr int RPS = 4;" in linear._SOURCE_X
+    assert "constexpr int RPS = 4;" in linear._SOURCE
 
     monkeypatch.setattr(linear, "_metal_architecture", lambda: "applegpu_g15d")
     toy(_toy("single_simd_warm"))
@@ -1697,7 +1722,7 @@ def test_dot_grid_and_warm_stand_in_match_x_grid_threadgroup(toy, monkeypatch):
         if getattr(inst.kernel, "native", inst.kernel) is plan_kernel
     ]
     assert len(row_stand_ins) == 1
-    assert row_stand_ins[0].grid == (64, 1, 1)
+    assert row_stand_ins[0].grid == (128, 1, 1)
     assert row_stand_ins[0].threadgroup == (32, 1, 1)
 
 

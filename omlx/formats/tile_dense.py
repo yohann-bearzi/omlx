@@ -4042,6 +4042,63 @@ def table_group(fmt, group_size: int) -> int:
     return group_size or getattr(fmt, "row_tile_group", 128)
 
 
+def _dot_ungrouped_dram_bound(bound: int, dot_vpt: int, k: int, n: int) -> bool:
+    if bound < 3 or dot_vpt < 1 or k < 4096 or n < 256:
+        return False
+    limit = kernels.ROW_VALUES_BUDGET // dot_vpt
+    return not any(g <= limit and bound % g == 0 for g in (4, 3, 2))
+
+
+def _small_register_multitile(pol: DenseTilePolicy, bound: int) -> bool:
+    return (
+        pol.backend == "steel"
+        and pol.sched == "register_fp32"
+        and pol.bm <= 4
+        and pol.bm < bound
+    )
+
+
+def _lookup_steel_register_fallback(
+    table_face: Tile,
+    face: Tile,
+    dtype: mx.Dtype,
+    bits: int,
+    group: int,
+    k: int,
+    n: int,
+    lo: int,
+    bound: int,
+    *,
+    tensor_units: bool,
+    chip: str,
+) -> DenseTilePolicy | None:
+    if tensor_units or not (3 <= lo <= bound < 8) or k < 4096 or n < 256:
+        return None
+    for probe in (4, 8):
+        if probe <= bound:
+            continue
+        up = tuning.lookup(
+            "dense_tile",
+            table_face,
+            dtype=dtype,
+            bits=bits,
+            group=group,
+            n=n,
+            k=k,
+            rows=probe,
+            chip=chip,
+        )
+        if (
+            isinstance(up, DenseTilePolicy)
+            and up.backend == "steel"
+            and up.sched == "register_fp32"
+            and up.bm >= bound
+            and up.is_legal(face, k, n, bound, chip, dtype)
+        ):
+            return up
+    return None
+
+
 def _resolve_cell(
     layer,
     face: Tile,
@@ -4053,6 +4110,7 @@ def _resolve_cell(
     tensor_units: bool,
     chip: str,
     dot_ok: bool = True,
+    dot_vpt: int = 0,
 ) -> DenseRoute:
     """One schedule bucket's route, resolved from the DATA once (rule 28).
 
@@ -4070,6 +4128,19 @@ def _resolve_cell(
         else face
     )
     group = table_group(layer.fmt, layer.group_size)
+    steel_fb = _lookup_steel_register_fallback(
+        table_face,
+        face,
+        dtype,
+        layer.bits,
+        group,
+        k,
+        n,
+        lo,
+        bound,
+        tensor_units=tensor_units,
+        chip=chip,
+    )
     pol = tuning.lookup(
         "dense_tile",
         table_face,
@@ -4090,8 +4161,17 @@ def _resolve_cell(
         and not (pol.backend == "mlx" and layer.mode != "affine")
         and not (pol.backend == "wide" and not _wide_legal(face, k, chip))
         and not (
-            pol.backend == "dot" and (not dot_ok or bound > tuning.schema._DOT_MAX_ROWS)
+            pol.backend == "dot"
+            and (
+                not dot_ok
+                or bound > tuning.schema._DOT_MAX_ROWS
+                or (
+                    steel_fb is not None
+                    and _dot_ungrouped_dram_bound(bound, dot_vpt, k, n)
+                )
+            )
         )
+        and not (steel_fb is not None and _small_register_multitile(pol, bound))
     ):
         candidates.append((2, "dense_tile", pol.backend, pol))
     for prio, route_name, backend, cls in (
@@ -4145,6 +4225,8 @@ def _resolve_cell(
         # legal, else the Dot plan; never the prefill default tiles.
         if layer.mode == "affine":
             return DenseRoute(hi, "mlx", DenseTilePolicy("mlx"))
+        if steel_fb is not None:
+            return DenseRoute(hi, "steel", steel_fb)
         if _wide_legal(face, k, chip):
             return DenseRoute(hi, "wide", DenseTilePolicy("wide"))
         return DenseRoute(hi, "dot", None)
@@ -4164,6 +4246,7 @@ def _build_schedule(
     tensor_units: bool,
     chip: str,
     dot_ok: bool = True,
+    dot_vpt: int = 0,
 ) -> tuple[DenseRoute, ...]:
     cuts = tuple(
         sorted(
@@ -4191,6 +4274,7 @@ def _build_schedule(
             tensor_units=tensor_units,
             chip=chip,
             dot_ok=dot_ok,
+            dot_vpt=dot_vpt,
         )
         last = schedule[-1]
         if last.backend == route.backend and last.policy == route.policy:
@@ -4209,6 +4293,7 @@ def _build_schedule(
         tensor_units=tensor_units,
         chip=chip,
         dot_ok=dot_ok,
+        dot_vpt=dot_vpt,
     )
     last = schedule[-1]
     if last.backend == tail.backend and last.policy == tail.policy:
@@ -4245,6 +4330,7 @@ def build_plan(
         schedules = {}
         for dt in plan_dtypes:
             dot_ok = dot_face is not None and dot_face.exact_for(dt)
+            dot_vpt = dot_face.vpt if dot_ok else 0
             cache_key = (
                 layer.mode,
                 face,
@@ -4256,6 +4342,7 @@ def build_plan(
                 tensor_units,
                 chip_id,
                 dot_ok,
+                dot_vpt,
             )
             sched = _schedule_cache.get(cache_key)
             if sched is None:
@@ -4266,21 +4353,23 @@ def build_plan(
                     tensor_units=tensor_units,
                     chip=chip_id,
                     dot_ok=dot_ok,
+                    dot_vpt=dot_vpt,
                 )
                 _schedule_cache[cache_key] = sched
             schedules[dt] = sched
     else:
-        schedules = {
-            dt: _build_schedule(
+        schedules = {}
+        for dt in plan_dtypes:
+            dot_ok = dot_face is not None and dot_face.exact_for(dt)
+            schedules[dt] = _build_schedule(
                 layer,
                 face,
                 dt,
                 tensor_units=tensor_units,
                 chip=chip_id,
-                dot_ok=dot_face is not None and dot_face.exact_for(dt),
+                dot_ok=dot_ok,
+                dot_vpt=dot_face.vpt if dot_ok else 0,
             )
-            for dt in plan_dtypes
-        }
     schedule = schedules[plan_dtypes[0]]
     route = "format_linear_tile_nax" if tensor_units else "format_linear_tile_steel"
     packed = layer.fmt.codes_name

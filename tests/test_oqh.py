@@ -522,6 +522,8 @@ def test_dense_checkpoint_serves_on_the_format_bridge(tmp_path, group_size):
     mods = [m for _, m in model.named_modules()]
     assert sum(isinstance(m, FormatLinear) and m.mode == mode for m in mods) == count
     assert isinstance(model.model.layers[0].mlp, transforms._FusedMLP)
+    assert isinstance(model.model.layers[0].input_layernorm, transforms._DualNorm)
+    assert isinstance(model.model.layers[0].linear_attn.norm, transforms._DualGatedNorm)
     ids = mx.array([[1, 5, 9, 2, 7, 3, 11, 4]])
     want = ref(ids).astype(mx.float32)
     tol = 0.03 if group_size is None else 0.06

@@ -718,7 +718,7 @@ def test_27b_oqh_affine_and_row_scale_hit_tuning_tables_both_chips(monkeypatch):
 
     missing = []
     for chip in ("applegpu_g15d_c80", "applegpu_g17s_c40"):
-        g128_rows = (2, 4, 8, 16, 64, 512, 2048)
+        g128_rows = (2, 4, 8, 16, 64, 128, 256, 512, 1024, 2047, 2048, 4096)
         if chip == "applegpu_g17s_c40":
             g128_rows += (9, 12, 15, 17, 24, 25, 32, 33, 48)
         for (n, k), bit_list in g128_shapes.items():

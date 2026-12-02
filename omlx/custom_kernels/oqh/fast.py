@@ -50,9 +50,10 @@ def qmv(
 
     With ``w_b`` / ``rscale_b`` (e.g. up next to gate) one call returns [..., 2N].
     """
-    return _require().qmv(
-        x, w, rscale, bits, w_b, rscale_b, **native_stream_kwargs(stream)
-    )
+    ext = _ext if _ext is not None else _require()
+    if stream is None:
+        return ext.qmv(x, w, rscale, bits, w_b, rscale_b)
+    return ext.qmv(x, w, rscale, bits, w_b, rscale_b, **native_stream_kwargs(stream))
 
 
 def gather_qmv(
@@ -67,7 +68,10 @@ def gather_qmv(
 ) -> mx.array:
     """Routed experts: x has 1 row (shared) or one row per index. Returns [P, N],
     or [P, 2N] with ``w_b`` / ``rscale_b`` as in qmv."""
-    return _require().gather_qmv(
+    ext = _ext if _ext is not None else _require()
+    if stream is None:
+        return ext.gather_qmv(x, w, rscale, indices, bits, w_b, rscale_b)
+    return ext.gather_qmv(
         x, w, rscale, indices, bits, w_b, rscale_b, **native_stream_kwargs(stream)
     )
 
@@ -163,9 +167,11 @@ def gather_qmm(
 
 def rmsnorm_had(x, weight, signs, eps: float, stream=None):
     """(rotated, plain): RMSNorm(x) * weight as MLX rounds it, and its 256-block rotation."""
-    rot, plain = _require().rmsnorm_had(
-        x, weight, signs, eps, **native_stream_kwargs(stream)
-    )
+    ext = _ext if _ext is not None else _require()
+    if stream is None:
+        rot, plain = ext.rmsnorm_had(x, weight, signs, eps)
+        return rot, plain
+    rot, plain = ext.rmsnorm_had(x, weight, signs, eps, **native_stream_kwargs(stream))
     return rot, plain
 
 
@@ -174,21 +180,27 @@ def act_split_had(y, signs, block: int, limit=None, stream=None) -> mx.array:
 
     With ``limit``, the clamped SwiGLU silu(min(gate, limit)) * clamp(up, -limit, limit).
     """
-    return _require().act_split_had(
-        y, signs, block, limit, **native_stream_kwargs(stream)
-    )
+    ext = _ext if _ext is not None else _require()
+    if stream is None:
+        return ext.act_split_had(y, signs, block, limit)
+    return ext.act_split_had(y, signs, block, limit, **native_stream_kwargs(stream))
 
 
 def act_pair_had(a, b, signs, block: int, limit=None, stream=None) -> mx.array:
     """act_split_had for gate and up as two separate inputs."""
-    return _require().act_pair_had(
-        a, b, signs, block, limit, **native_stream_kwargs(stream)
-    )
+    ext = _ext if _ext is not None else _require()
+    if stream is None:
+        return ext.act_pair_had(a, b, signs, block, limit)
+    return ext.act_pair_had(a, b, signs, block, limit, **native_stream_kwargs(stream))
 
 
 def gnorm_had(x, z, weight, signs, eps: float, block: int, stream=None):
     """(rotated, plain) of the gated RMSNorm over 128-wide heads."""
-    rot, plain = _require().gnorm_had(
+    ext = _ext if _ext is not None else _require()
+    if stream is None:
+        rot, plain = ext.gnorm_had(x, z, weight, signs, eps, block)
+        return rot, plain
+    rot, plain = ext.gnorm_had(
         x, z, weight, signs, eps, block, **native_stream_kwargs(stream)
     )
     return rot, plain
@@ -196,4 +208,7 @@ def gnorm_had(x, z, weight, signs, eps: float, block: int, stream=None):
 
 def rotate(x, signs, block: int, stream=None) -> mx.array:
     """The input rotation alone, for callers that pass an unrotated activation."""
-    return _require().rotate(x, signs, block, **native_stream_kwargs(stream))
+    ext = _ext if _ext is not None else _require()
+    if stream is None:
+        return ext.rotate(x, signs, block)
+    return ext.rotate(x, signs, block, **native_stream_kwargs(stream))

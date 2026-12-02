@@ -100,14 +100,22 @@ def test_the_descriptor_is_versioned_and_reads_only_its_own_records():
 def test_the_memo_is_thread_local_and_drops_with_its_plain_array():
     transforms.clear()
     plain, rotated = mx.ones((2, 256)), mx.zeros((2, 256))
-    key = ("k",)
+    rotated_b = mx.ones((2, 256)) * 2
+    keeper, keeper_rot = mx.ones((2, 256)) * 3, mx.ones((2, 256)) * 4
+    key, key_b = ("k",), ("k2",)
     transforms.remember(plain, rotated, key)
+    transforms.remember(plain, rotated_b, key_b)
+    transforms.remember(keeper, keeper_rot, key)
+    assert transforms.recall(keeper, key) is keeper_rot
+    assert transforms.recall(plain, key_b) is rotated_b
     assert transforms.recall(plain, key) is rotated
     assert transforms.recall(mx.ones((2, 256)), key) is None
     assert transforms.recall(plain, ("other",)) is None
     del plain
     gc.collect()
     assert transforms.recall(mx.ones((2, 256)), key) is None
+    assert transforms.recall(keeper, key) is keeper_rot
+    assert len(transforms._MEMO.entries) == 1
     transforms.clear()
 
 

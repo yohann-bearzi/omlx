@@ -1828,7 +1828,9 @@ def test_qwen35_plugin_refused_and_decision_models_stay_off_oqh_bridge(tmp_path)
     named.mkdir()
     (named / "config.json").write_text(json.dumps(oqh_cfg))
     model = _StockSingle()
-    with format_load.loading(named):
+    with format_load.loading(named) as cp:
+        assert cp.verified is True
+        assert format_load._ported(cp) is True
         model.load_weights(weights, strict=True)
     assert isinstance(model.proj, FormatLinear)
 

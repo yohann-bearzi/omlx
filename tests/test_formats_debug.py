@@ -690,11 +690,17 @@ def test_dump_metal_byte_identical_to_live_emitters(monkeypatch):
         deep_dense.fmt, deep_dense, 4096, 256, Dot, "dot"
     )
     assert dot_face_deep is not None
-    cap_dot_x = _capture(lambda: linear._kernel(dot_face_deep, False, True))
+    cap_dot_x = _capture(
+        lambda: linear._kernel(
+            dot_face_deep,
+            False,
+            linear._dot_output_x(False, 256, 4096, "applegpu_g15d"),
+        )
+    )
     res_dot_x = debug.dump_metal(
         deep_dense, rows=1, route="dot", chip="applegpu_g15d_c80"
     )
-    assert res_dot_x.launch.grid == (2048, 1, 1)
+    assert res_dot_x.launch.grid == (4096, 1, 1)
     assert res_dot_x.launch.threadgroup == (32, 1, 1)
 
     # 2. dot_shared
@@ -2999,3 +3005,35 @@ def test_dump_metal_row_scale_uses_table_group(monkeypatch):
                 assert ("msg_tile", 128) in seen, seen
     finally:
         tuning.reset_cache()
+
+
+def test_explain_parity_small_m_steel_register_g128():
+    tuning.reset_cache()
+    chip = "applegpu_g15d_c80"
+    cases = (
+        ("oqh_affine", 5, 128, 17408, 5120),
+        ("oqh_affine", 5, 128, 5120, 10240),
+        ("oqh_affine", 5, 128, 6144, 5120),
+        ("oqh_affine", 4, 128, 5120, 17408),
+        ("oqh_affine", 5, 128, 5120, 48),
+        ("oqh_affine", 4, 64, 2560, 2560),
+    )
+    for mode, bits, gs, k, n in cases:
+        layer = debug.make_layer(mode, bits=bits, group_size=gs, k=k, n=n)
+        res = debug.explain(layer, rows=(2, 3, 4, 8), dtype=mx.bfloat16, chip=chip)
+        with testing.fresh_proofs():
+            plan = tile_dense.build_plan(layer, tensor_units=False, chip=chip)
+        assert plan is not None
+        for trace in res.row_traces:
+            expected = tile_dense.route_for(plan, trace.rows, mx.bfloat16)
+            assert trace.selected_backend == expected.backend, (
+                bits,
+                gs,
+                k,
+                n,
+                trace.rows,
+                trace.selected_backend,
+                expected.backend,
+            )
+            if expected.backend != "dot":
+                assert trace.policy_repr == repr(expected.policy)

@@ -1198,3 +1198,56 @@ def test_block_kernel_name_marks_short_rows_above_bm8():
     narrow = DenseTilePolicy("steel", 8, 16, 32, 2, 2)
     assert tile_gather.block_kernel_name(face, wide, False).endswith("_short")
     assert not tile_gather.block_kernel_name(face, narrow, False).endswith("_short")
+
+
+def test_small_m_steel_register_avoids_multipass_and_wide_on_m3u():
+    """On Steel (M3 Ultra), DRAM-bound small-M rows (3 <= M < 8) avoid
+    multi-pass bm<M register_fp32, ungrouped dot(g=1), and unmeasured wide when
+    the layer already has a tuned single-tile bm>=M register_fp32 policy."""
+    from omlx.formats import debug, tuning
+
+    tuning.reset_cache()
+    m3 = "applegpu_g15d_c80"
+    m5 = "applegpu_g17s_c40"
+
+    # Multi-tile bm=2 (from "2-3" bucket) promotes to M=4's single-tile bm=8 at M=3,
+    # while keeping M=2 on bm=2.
+    mlp_dn = debug.make_layer("oqh_affine", bits=5, group_size=128, k=17408, n=5120)
+    plan_dn = tile_dense.build_plan(mlp_dn, tensor_units=False, chip=m3)
+    r2 = tile_dense.route_for(plan_dn, 2, mx.bfloat16)
+    r3 = tile_dense.route_for(plan_dn, 3, mx.bfloat16)
+    r4 = tile_dense.route_for(plan_dn, 4, mx.bfloat16)
+    assert r2.backend == "steel" and r2.policy.bm == 2
+    assert r3.backend == "steel" and r3.policy == r4.policy and r3.policy.bm == 8
+
+    # Ungrouped dot (vpt=16 -> limit=2, 3%2 != 0) promotes to single-tile bm=8 at M=3,
+    # while keeping M=2 on grouped dot.
+    for n, k in ((10240, 5120), (12288, 5120), (6144, 5120)):
+        layer = debug.make_layer("oqh_affine", bits=5, group_size=128, k=k, n=n)
+        plan = tile_dense.build_plan(layer, tensor_units=False, chip=m3)
+        assert tile_dense.route_for(plan, 2, mx.bfloat16).backend == "dot"
+        m3_route = tile_dense.route_for(plan, 3, mx.bfloat16)
+        m4_route = tile_dense.route_for(plan, 4, mx.bfloat16)
+        assert m3_route.backend == "steel"
+        assert m3_route.policy == m4_route.policy and m3_route.policy.bm == 8
+
+    # Unmeasured M=3 on DRAM-bound shapes takes single-tile bm=8 instead of wide.
+    for n, k, bits in ((17408, 5120, 4), (5120, 6144, 5)):
+        layer = debug.make_layer("oqh_affine", bits=bits, group_size=128, k=k, n=n)
+        plan = tile_dense.build_plan(layer, tensor_units=False, chip=m3)
+        m3_route = tile_dense.route_for(plan, 3, mx.bfloat16)
+        m4_route = tile_dense.route_for(plan, 4, mx.bfloat16)
+        assert m3_route.backend == "steel"
+        assert m3_route.policy == m4_route.policy and m3_route.policy.bm == 8
+
+    # Boundaries stay untouched: K < 4096 (gate2), N < 256 (ab), and M5 NAX.
+    small_k = debug.make_layer("oqh_affine", bits=4, group_size=64, k=2560, n=2560)
+    plan_sk = tile_dense.build_plan(small_k, tensor_units=False, chip=m3)
+    assert tile_dense.route_for(plan_sk, 3, mx.bfloat16).backend == "dot"
+
+    small_n = debug.make_layer("oqh_affine", bits=5, group_size=128, k=5120, n=48)
+    plan_sn = tile_dense.build_plan(small_n, tensor_units=False, chip=m3)
+    assert tile_dense.route_for(plan_sn, 3, mx.bfloat16).backend == "dot"
+
+    plan_m5 = tile_dense.build_plan(mlp_dn, tensor_units=True, chip=m5)
+    assert tile_dense.route_for(plan_m5, 3, mx.bfloat16).backend == "nax"

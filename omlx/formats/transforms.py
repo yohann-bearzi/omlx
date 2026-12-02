@@ -42,6 +42,8 @@ TRANSFORM_VERSION = 1
 MAX_BLOCK = 256
 # The transforms this oMLX knows how to read a record of.
 KINDS = ("signed_wht",)
+_HALF_DTYPES = (mx.bfloat16, mx.float16)
+_FP32 = mx.float32
 
 
 def _identifier(name) -> bool:
@@ -247,12 +249,23 @@ def _signed_wht_fns(block: int):
         return _inverse_mlx(w_rot, signs, block)
 
     def _rmsnorm(x, weight, signs, *rest, eps):
+        ext = fast._ext
+        if ext is not None:
+            rot, plain = ext.rmsnorm_had(x, weight, signs, eps)
+            return rot, plain
         return fast.rmsnorm_had(x, weight, signs, eps)
 
     def _gated_norm(x, gate, weight, signs, *rest, eps):
+        ext = fast._ext
+        if ext is not None:
+            rot, plain = ext.gnorm_had(x, gate, weight, signs, eps, block)
+            return rot, plain
         return fast.gnorm_had(x, gate, weight, signs, eps, block)
 
     def _act_pair(a, b, signs, *rest, limit=None):
+        ext = fast._ext
+        if ext is not None:
+            return ext.act_pair_had(a, b, signs, block, limit)
         return fast.act_pair_had(a, b, signs, block, limit)
 
     spec = ProducerSpec(
@@ -301,8 +314,17 @@ class _Memo(threading.local):
     """A thread's rotated activations, kept while their plain array lives."""
 
     def __init__(self) -> None:
-        self.entries: list[tuple[weakref.ref, mx.array, tuple, tuple]] = []
+        entries: list[tuple[weakref.ref, mx.array, tuple, tuple]] = []
+        self.entries = entries
         self.handed: tuple[tuple, mx.array, tuple] | None = None
+
+        def drop(ref):
+            for i, entry in enumerate(entries):
+                if entry[0] is ref:
+                    del entries[i]
+                    return
+
+        self.drop = drop
 
 
 _MEMO = _Memo()
@@ -329,8 +351,9 @@ def key(tx: InputTransform, tensors: tuple) -> tuple:
 
 def clear() -> None:
     """Forget this thread's memo and handoff."""
-    _MEMO.entries.clear()
-    _MEMO.handed = None
+    memo = _MEMO
+    memo.entries.clear()
+    memo.handed = None
 
 
 def remember(plain: mx.array, rotated: mx.array, k: tuple, tensors: tuple = ()) -> None:
@@ -338,20 +361,24 @@ def remember(plain: mx.array, rotated: mx.array, k: tuple, tensors: tuple = ()) 
 
     ``tensors`` are pinned with the entry: they own the identities in ``k``,
     and letting their addresses be reused would let a stale key match."""
-    entries = _MEMO.entries
-
-    def drop(ref):
-        entries[:] = [entry for entry in entries if entry[0] is not ref]
-
-    entries.append((weakref.ref(plain, drop), rotated, k, tensors))
+    memo = _MEMO
+    entries = memo.entries
+    entries.append((weakref.ref(plain, memo.drop), rotated, k, tensors))
     if len(entries) > _MEMO_SIZE:
         del entries[0]
 
 
 def recall(plain: mx.array, k: tuple) -> mx.array | None:
     """The rotated copy of ``plain`` if this thread kept one for ``k``."""
-    for ref, rotated, held, _ in reversed(_MEMO.entries):
-        if held == k and ref() is plain:
+    entries = _MEMO.entries
+    if not entries:
+        return None
+    ref, rotated, held, _ = entries[-1]
+    if ref() is plain and (held is k or held == k):
+        return rotated
+    for i in range(len(entries) - 2, -1, -1):
+        ref, rotated, held, _ = entries[i]
+        if ref() is plain and (held is k or held == k):
             return rotated
     return None
 
@@ -368,16 +395,15 @@ def hand_off(k: tuple, rotated: mx.array, tensors: tuple = ()) -> None:
 
 def take(k: tuple, plain: mx.array) -> mx.array | None:
     """The handed-off rotation for ``k``, shaped as ``plain``, once."""
-    handed = _MEMO.handed
-    if (
-        handed is None
-        or handed[0] != k
-        or handed[1].size != plain.size
-        or handed[1].dtype != plain.dtype
-    ):
+    memo = _MEMO
+    handed = memo.handed
+    if handed is None or handed[0] != k:
         return None
-    _MEMO.handed = None
-    return handed[1].reshape(plain.shape)
+    rot = handed[1]
+    if rot.size != plain.size or rot.dtype != plain.dtype:
+        return None
+    memo.handed = None
+    return rot.reshape(plain.shape)
 
 
 def bind(layer) -> tuple[InputTransform, tuple] | None:
@@ -393,10 +419,11 @@ def prepare_bound(bound, x: mx.array) -> mx.array:
     plan calls this, so no call asks the format again."""
     tx, tensors = bound[0], bound[1]
     k = bound[2] if len(bound) > 2 else key(tx, tensors)
-    rotated = take(k, x)
-    if rotated is not None:
-        remember(x, rotated, k, tensors)
-        return rotated
+    if _MEMO.handed is not None:
+        rotated = take(k, x)
+        if rotated is not None:
+            remember(x, rotated, k, tensors)
+            return rotated
     rotated = recall(x, k)
     if rotated is None:
         rotated = tx.apply(x, *tensors)
@@ -528,19 +555,25 @@ class _DualNorm:
 
     def __call__(self, x):
         weight = self["weight"]
-        if (
-            x.size == 0
-            or x.dtype not in (mx.bfloat16, mx.float16)
-            or x.dtype != weight.dtype
-        ):
+        xd = x.dtype
+        wd = weight.dtype
+        if xd not in _HALF_DTYPES or xd != wd or x.size == 0:
             return super().__call__(x)
-        cached_dtype, tensors = self._omlx_tx_cast
-        if cached_dtype != weight.dtype:
-            tensors = _cast_tensors(self._omlx_tx_raw_tensors, weight.dtype)
-            _set(self, "_omlx_tx_cast", (weight.dtype, tensors))
-        rot, plain = self._omlx_tx_rmsnorm(x, weight, *tensors, eps=self.eps)
-        for k, orig in self._omlx_tx_entries:
-            remember(plain, rot, k, orig)
+        cached_dtype, tensors, single = self._omlx_tx_cast
+        if cached_dtype != wd:
+            tensors = _cast_tensors(self._omlx_tx_raw_tensors, wd)
+            single = tensors[0] if len(tensors) == 1 else None
+            _set(self, "_omlx_tx_cast", (wd, tensors, single))
+        if single is not None:
+            rot, plain = self._omlx_tx_rmsnorm(x, weight, single, eps=self.eps)
+        else:
+            rot, plain = self._omlx_tx_rmsnorm(x, weight, *tensors, eps=self.eps)
+        entry = self._omlx_tx_entry
+        if entry is not None:
+            remember(plain, rot, entry[0], entry[1])
+        else:
+            for k, orig in self._omlx_tx_entries:
+                remember(plain, rot, k, orig)
         return plain
 
 
@@ -548,27 +581,37 @@ class _DualGatedNorm:
     """GDN gated RMSNorm that hands the rotated input to its format out_proj."""
 
     def __call__(self, x, gate=None):
-        out_proj = self._omlx_tx_reader
-        if (
-            gate is None
-            or x.size == 0
-            or x.ndim < 2
-            or x.shape != gate.shape
-            or x.shape[-1] != self._omlx_tx_head_dim
-            or x.shape[-1] * x.shape[-2] != out_proj.input_dims
-            or gate.dtype not in (mx.bfloat16, mx.float16)
-            or x.dtype not in (gate.dtype, mx.float32)
-        ):
-            if (
-                _MEMO.handed is not None
-                and _MEMO.handed[0] == self._omlx_tx_handoff_key
-            ):
+        if gate is None:
+            handed = _MEMO.handed
+            if handed is not None and handed[0] == self._omlx_tx_handoff_key:
                 _MEMO.handed = None
             return super().__call__(x, gate)
-        rot, plain = self._omlx_tx_gated_norm(
-            x, gate, self["weight"], *self._omlx_tx_tensors, eps=self.eps
-        )
-        hand_off(self._omlx_tx_handoff_key, rot, self._omlx_tx_tensors)
+        xs = x.shape
+        gd = gate.dtype
+        xd = x.dtype
+        if (
+            len(xs) < 2
+            or xs != gate.shape
+            or xs[-1] != self._omlx_tx_head_dim
+            or xs[-1] * xs[-2] != self._omlx_tx_reader.input_dims
+            or gd not in _HALF_DTYPES
+            or (xd != gd and xd != _FP32)
+            or 0 in xs
+        ):
+            handed = _MEMO.handed
+            if handed is not None and handed[0] == self._omlx_tx_handoff_key:
+                _MEMO.handed = None
+            return super().__call__(x, gate)
+        single = self._omlx_tx_single_tensor
+        if single is not None:
+            rot, plain = self._omlx_tx_gated_norm(
+                x, gate, self["weight"], single, eps=self.eps
+            )
+        else:
+            rot, plain = self._omlx_tx_gated_norm(
+                x, gate, self["weight"], *self._omlx_tx_tensors, eps=self.eps
+            )
+        _MEMO.handed = (self._omlx_tx_handoff_key, rot, self._omlx_tx_tensors)
         return plain
 
 
@@ -576,20 +619,24 @@ class _FusedMLP:
     """Dense MLP whose SwiGLU fuses into down_proj's InputTransform."""
 
     def __call__(self, x):
-        gate, up, down = self.gate_proj, self.up_proj, self.down_proj
-        if self._omlx_tx_gu is not None and x.size:
-            rx = prepare_bound(self._omlx_tx_gu, x)
+        gate, up, down = self["gate_proj"], self["up_proj"], self["down_proj"]
+        gu = self._omlx_tx_gu
+        if gu is not None and x.size:
+            rx = recall(x, gu[2]) if _MEMO.handed is None else None
+            if rx is None:
+                rx = prepare_bound(gu, x)
             g_out = gate._call_prepared(rx)
             u_out = up._call_prepared(rx)
         else:
             g_out = gate(x)
             u_out = up(x)
-        if (
-            g_out.size
-            and g_out.dtype in (mx.bfloat16, mx.float16)
-            and u_out.dtype == g_out.dtype
-        ):
-            act = self._omlx_tx_act_pair(g_out, u_out, *self._omlx_tx_down_tensors)
+        gd = g_out.dtype
+        if gd in _HALF_DTYPES and u_out.dtype == gd and g_out.size:
+            single = self._omlx_tx_down_single
+            if single is not None:
+                act = self._omlx_tx_act_pair(g_out, u_out, single)
+            else:
+                act = self._omlx_tx_act_pair(g_out, u_out, *self._omlx_tx_down_tensors)
             return down._call_prepared(act)
         return down(nn.silu(g_out) * u_out)
 
@@ -638,10 +685,17 @@ def _bind_dual_norm(norm, readers: list) -> bool:
         if k not in seen:
             seen.add(k)
             entries.append((k, bound[1]))
+    cast = _cast_tensors(tensors, weight.dtype)
     _set(self := norm, "_omlx_tx_rmsnorm", spec.rmsnorm)
     _set(self, "_omlx_tx_raw_tensors", tensors)
-    _set(self, "_omlx_tx_cast", (weight.dtype, _cast_tensors(tensors, weight.dtype)))
-    _set(self, "_omlx_tx_entries", tuple(entries))
+    _set(
+        self,
+        "_omlx_tx_cast",
+        (weight.dtype, cast, cast[0] if len(cast) == 1 else None),
+    )
+    entries_tuple = tuple(entries)
+    _set(self, "_omlx_tx_entries", entries_tuple)
+    _set(self, "_omlx_tx_entry", entries_tuple[0] if len(entries_tuple) == 1 else None)
     _rebase(norm, _DualNorm)
     return True
 
@@ -675,6 +729,7 @@ def _bind_gated_norm(norm, out_proj) -> bool:
     _set(norm, "_omlx_tx_reader", out_proj)
     _set(norm, "_omlx_tx_handoff_key", key(tx, tensors))
     _set(norm, "_omlx_tx_tensors", tensors)
+    _set(norm, "_omlx_tx_single_tensor", tensors[0] if len(tensors) == 1 else None)
     _rebase(norm, _DualGatedNorm)
     return True
 
@@ -745,6 +800,7 @@ def _install_dense_mlp(mlp, fusable: frozenset[type]) -> tuple[bool, list]:
     _set(mlp, "_omlx_tx_gu", gu_entry)
     _set(mlp, "_omlx_tx_act_pair", spec.act_pair)
     _set(mlp, "_omlx_tx_down_tensors", d_tensors)
+    _set(mlp, "_omlx_tx_down_single", d_tensors[0] if len(d_tensors) == 1 else None)
     _rebase(mlp, _FusedMLP)
     return True, readers
 

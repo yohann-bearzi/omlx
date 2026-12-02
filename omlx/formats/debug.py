@@ -852,6 +852,8 @@ def _trace_route_candidates(
     chip: str,
     tensor_units: bool,
     dot_ok: bool,
+    dot_vpt: int = 0,
+    steel_fb_ok: bool = False,
 ) -> tuple[
     list[TuningCandidateTrace],
     tuple[Any, tuple[int, int]] | None,
@@ -944,6 +946,18 @@ def _trace_route_candidates(
                     reasons.append(
                         f"post-filter: dot unavailable or bound={bound} > 16"
                     )
+                elif (
+                    pol.backend == "dot"
+                    and steel_fb_ok
+                    and tile_dense._dot_ungrouped_dram_bound(bound, dot_vpt, k, n)
+                ):
+                    reasons.append(
+                        f"post-filter: dot vpt={dot_vpt} ungrouped for bound={bound}"
+                    )
+                elif steel_fb_ok and tile_dense._small_register_multitile(pol, bound):
+                    reasons.append(
+                        f"post-filter: register_fp32 bm={pol.bm} < bound={bound}"
+                    )
             elif route_name in ("mma_tile", "msg_tile") and not pol.is_legal(
                 actual_face, k, n, bound, chip, dtype
             ):
@@ -1017,6 +1031,7 @@ def _trace_resolve_cell(
     tensor_units: bool,
     chip: str,
     dot_ok: bool,
+    dot_vpt: int = 0,
 ) -> tuple[tile_dense.DenseRoute, str, tuple[TuningCandidateTrace, ...], list[str]]:
     """Pure mirror of ``tile_dense._resolve_cell`` returning full trace metadata."""
     k, n = layer.input_dims, layer.output_dims
@@ -1025,6 +1040,19 @@ def _trace_resolve_cell(
         affine.tile_face(layer.bits, layer.group_size, dtype)
         if layer.mode == "oqh_affine"
         else face
+    )
+    steel_fb = tile_dense._lookup_steel_register_fallback(
+        table_face,
+        face,
+        dtype,
+        layer.bits,
+        tile_dense.table_group(layer.fmt, layer.group_size),
+        k,
+        n,
+        lo,
+        bound,
+        tensor_units=tensor_units,
+        chip=chip,
     )
 
     all_probes: list[TuningCandidateTrace] = []
@@ -1047,6 +1075,8 @@ def _trace_resolve_cell(
             chip=chip,
             tensor_units=tensor_units,
             dot_ok=dot_ok,
+            dot_vpt=dot_vpt,
+            steel_fb_ok=steel_fb is not None,
         )
         all_probes.extend(probes)
         if winner is not None:
@@ -1111,6 +1141,13 @@ def _trace_resolve_cell(
                 tuple(all_probes),
                 declines,
             )
+        if steel_fb is not None:
+            return (
+                tile_dense.DenseRoute(hi, "steel", steel_fb),
+                "unmeasured_short_fallback",
+                tuple(all_probes),
+                declines,
+            )
         if tile_dense._wide_legal(face, k, chip):
             return (
                 tile_dense.DenseRoute(hi, "wide", DenseTilePolicy("wide")),
@@ -1164,6 +1201,7 @@ def _build_traced_schedule(
     tensor_units: bool,
     chip: str,
     dot_ok: bool,
+    dot_vpt: int = 0,
 ) -> tuple[
     list[
         tuple[
@@ -1214,6 +1252,7 @@ def _build_traced_schedule(
             tensor_units=tensor_units,
             chip=chip,
             dot_ok=dot_ok,
+            dot_vpt=dot_vpt,
         )
         cells.append((lo, top, route, source, probes, declines))
         lo = top + 1
@@ -1228,6 +1267,7 @@ def _build_traced_schedule(
         tensor_units=tensor_units,
         chip=chip,
         dot_ok=dot_ok,
+        dot_vpt=dot_vpt,
     )
     cells.append((lo, None, tail_route, tail_src, tail_probes, tail_declines))
 
@@ -1934,6 +1974,7 @@ def explain(
                 tensor_units=tu,
                 chip=chip_id,
                 dot_ok=dot_exact,
+                dot_vpt=dot_face.vpt if dot_exact and dot_face is not None else 0,
             )
         for r in row_list:
             row_traces.append(
@@ -2632,7 +2673,7 @@ def dump_metal(
         output_x = linear._dot_output_x(False, n, k, arch)
         kernel_name = linear._dot_kernel_name(face, False, output_x)
         skeleton_header = kernels.STORE_ROWS
-        source = linear._SOURCE_X if output_x else linear._SOURCE
+        source = linear._dot_source(output_x)
         skeleton_body = source.replace("__MATRIX__", "0").replace("__X_ROW__", "pair")
         template: list[tuple[str, Any]] = [("T", dt), ("K_SIZE", k), ("N_SIZE", n)]
         grid, threadgroup = linear._dot_grid(n // 8, rows, output_x)

@@ -39,6 +39,7 @@ from ..patches.module_cache import cached_per_module
 from . import Dot, Tile, kernels, tile_dense, tile_gather, transforms, tuning
 
 logger = logging.getLogger(__name__)
+_TX_MEMO = transforms._MEMO
 
 
 def packed_name(layer) -> str:
@@ -88,7 +89,8 @@ _DECODE_BYTES = 1 << 28
 # One threadgroup per pair (a row of x and the matrix it meets) and tile of 8
 # of the pair's outputs: 4 for each of the threadgroup's two simdgroups. On M3
 # Ultra, unstacked K>=4096 and N>=16 run one simdgroup per threadgroup on the X
-# grid. __MATRIX__ is the pair's matrix in the stack, __X_ROW__ its row of x.
+# grid (RPS=2 when K>=2*N, RPS=4 otherwise). __MATRIX__ is the pair's matrix in
+# the stack, __X_ROW__ its row of x.
 _STACKED = r"""
     static_assert(
         PAIRS_PER_ROW >= 1,
@@ -118,6 +120,11 @@ _SOURCE = _DOT_BODY.replace(
 )
 _SOURCE_X = _DOT_BODY.replace(
     "__OUTPUT_TILE__", "size_t(threadgroup_position_in_grid.x) * RPS"
+)
+_SOURCE_X_NARROW = (
+    _DOT_BODY.replace("constexpr int RPS = 4;", "constexpr int RPS = 2;")
+    .replace("N_SIZE % (2 * RPS) == 0", "N_SIZE % 8 == 0")
+    .replace("__OUTPUT_TILE__", "size_t(threadgroup_position_in_grid.x) * RPS")
 )
 
 
@@ -244,13 +251,26 @@ def _occupancy_table(generation: int) -> dict:
     return table
 
 
-def _dot_kernel_name(face: Dot, stacked: bool, output_x: bool) -> str:
-    route = "switch_linear" if stacked else ("linear_x" if output_x else "linear")
+def _dot_source(output_x: int | bool) -> str:
+    if output_x == 2:
+        return _SOURCE_X_NARROW
+    return _SOURCE_X if output_x else _SOURCE
+
+
+def _dot_kernel_name(face: Dot, stacked: bool, output_x: int | bool) -> str:
+    if stacked:
+        route = "switch_linear"
+    elif output_x == 2:
+        route = "linear_xn"
+    elif output_x:
+        route = "linear_x"
+    else:
+        route = "linear"
     return f"omlx_format_{route}_{face.key}"
 
 
 @cache
-def _kernel(face: Dot, stacked: bool, output_x: bool = False):
+def _kernel(face: Dot, stacked: bool, output_x: int | bool = False):
     matrices = kernels.Matrices()
     inputs = ["x", *matrices.add("m", face)]
     if stacked:
@@ -258,7 +278,7 @@ def _kernel(face: Dot, stacked: bool, output_x: bool = False):
         matrix, x_row = "rhs[pair]", "pair / uint(PAIRS_PER_ROW)"
     else:
         matrix, x_row = "0", "pair"
-    source = _SOURCE_X if output_x else _SOURCE
+    source = _dot_source(output_x)
     return mx.fast.metal_kernel(
         name=_dot_kernel_name(face, stacked, output_x),
         input_names=inputs,
@@ -377,18 +397,20 @@ def _said(key: str) -> tuple[str, str]:
     )
 
 
-def _dot_output_x(stacked: bool, n: int, k: int, architecture: str | None) -> bool:
-    # MLX takes signed int32 grid dimensions; the X grid uses eight threads per
-    # output and beats the 2-SG Z grid only on deep-K projections (K >= 4096).
-    return (
-        not stacked
-        and k >= 4096
-        and 16 <= n < 2**28
-        and architecture == "applegpu_g15d"
-    )
+def _dot_output_x(stacked: bool, n: int, k: int, architecture: str | None) -> int:
+    # MLX takes signed int32 grid dimensions; on M3 Ultra deep-K projections
+    # (K >= 4096) use 1-SG X-grid: RPS=2 when K >= 2*N (narrow reduction-heavy
+    # outputs), RPS=4 otherwise.
+    if stacked or k < 4096 or n < 16 or architecture != "applegpu_g15d":
+        return 0
+    if k >= 2 * n and n < 2**27:
+        return 2
+    return 1 if n < 2**28 else 0
 
 
-def _dot_grid(tiles: int, pairs: int, output_x: bool):
+def _dot_grid(tiles: int, pairs: int, output_x: int | bool):
+    if output_x == 2:
+        return (128 * tiles, pairs, 1), (32, 1, 1)
     if output_x:
         return (64 * tiles, pairs, 1), (32, 1, 1)
     return (32, 2 * pairs, tiles), (32, 2, 1)
@@ -2054,6 +2076,7 @@ class _FormatLayer(nn.Module):
     dtypes replace, and refuses to compute while one is left."""
 
     _STACK = 0  # the axes ahead of one matrix's, in each of its tensors
+    _omlx_format_call = None
 
     def __init_subclass__(cls, *, transformed_from=None):
         super().__init_subclass__()
@@ -3220,7 +3243,7 @@ class _TransformedFormatLinear(
             kept._tx_dense = fast
 
     def _call_prepared(self, x: mx.array) -> mx.array:
-        kept = self.__dict__.get(_KEPT)
+        kept = self._omlx_format_call
         if kept is not None:
             fast = kept._tx_dot
             if fast is not None:
@@ -3235,20 +3258,25 @@ class _TransformedFormatLinear(
         return FormatLinear.__call__(self, x)
 
     def __call__(self, x: mx.array) -> mx.array:
-        kept = self.__dict__.get(_KEPT)
+        kept = self._omlx_format_call
         checked_tx = None
         if kept is not None:
-            tx = kept.tx
             fast = kept._tx_dot
-            fast2 = kept._tx_dense
+            fast2 = None if fast is not None else kept._tx_dense
             if fast is not None or fast2 is not None:
+                tx = kept.tx
                 if tx is None:
                     x_rot = x
                 else:
                     tx_key = tx[2]
-                    x_rot = transforms.take(tx_key, x)
-                    if x_rot is not None:
-                        transforms.remember(x, x_rot, tx_key, tx[1])
+                    if _TX_MEMO.handed is not None:
+                        x_rot = transforms.take(tx_key, x)
+                        if x_rot is not None:
+                            transforms.remember(x, x_rot, tx_key, tx[1])
+                        else:
+                            x_rot = transforms.recall(x, tx_key)
+                            if x_rot is None:
+                                checked_tx = tx_key
                     else:
                         x_rot = transforms.recall(x, tx_key)
                         if x_rot is None:
@@ -3258,6 +3286,7 @@ class _TransformedFormatLinear(
                         y = fast(self, x_rot)
                         if y is not None:
                             return y
+                        fast2 = kept._tx_dense
                     if fast2 is not None:
                         y = fast2(self, x_rot)
                         if y is not None:

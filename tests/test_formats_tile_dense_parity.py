@@ -2189,6 +2189,7 @@ def test_m3_steel_register_mma_fp32_parity():
     for dtype, bits, gs, bm, bn, wm, rows in (
         (mx.bfloat16, 4, 64, 16, 16, 8, 16),
         (mx.bfloat16, 4, 128, 8, 16, 8, 4),
+        (mx.bfloat16, 5, 128, 8, 16, 8, 3),
         (mx.bfloat16, 5, 64, 16, 8, 8, 11),
         (mx.bfloat16, 6, 64, 16, 16, 2, 16),
         (mx.bfloat16, 8, 64, 16, 32, 1, 20),

@@ -16740,12 +16740,12 @@
         "n": 17408,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T20:31:09.112545+00:00",
+      "measured_at": "2026-12-01T23:48:02.961257Z",
       "params": {
         "backend": "steel",
         "bk": 32,
@@ -16938,21 +16938,20 @@
         "n": 6144,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T18:06:53.966318+00:00",
+      "measured_at": "2026-12-01T23:40:40.002893Z",
       "params": {
         "backend": "steel",
-        "bk": 32,
-        "bm": 64,
-        "bn": 32,
-        "param_staging": "per_step",
+        "bk": 64,
+        "bm": 32,
+        "bn": 16,
         "wm": 2,
-        "wn": 2,
-        "x_nreads": 8
+        "wn": 1,
+        "x_nreads": 4
       }
     },
     {
@@ -17017,19 +17016,47 @@
         "n": 10240,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T18:54:08.073011+00:00",
+      "measured_at": "2026-12-02T00:02:11.703827Z",
       "params": {
         "backend": "steel",
-        "bk": 64,
+        "bk": 32,
         "bm": 64,
         "bn": 64,
+        "param_staging": "group_steps",
         "wm": 2,
-        "wn": 2
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b4g128_bf16",
+        "bits": 4,
+        "group": 128,
+        "n": 10240,
+        "k": 5120,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "12827349c4dc",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-02T00:02:11.703827Z",
+      "params": {
+        "backend": "steel",
+        "bk": 32,
+        "bm": 64,
+        "bn": 64,
+        "param_staging": "group_steps",
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
       }
     },
     {
@@ -17235,18 +17262,19 @@
         "n": 1024,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T17:34:41.824934+00:00",
+      "measured_at": "2026-12-01T23:38:46.527367Z",
       "params": {
         "backend": "steel",
-        "bk": 128,
-        "bm": 16,
-        "bn": 16,
+        "bk": 64,
+        "bm": 32,
+        "bn": 32,
         "param_staging": "per_step",
+        "split_k": 2,
         "wm": 2,
         "wn": 2,
         "x_nreads": 8
@@ -17333,21 +17361,20 @@
         "n": 10240,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T18:42:45.972765+00:00",
+      "measured_at": "2026-12-01T23:41:56.792988Z",
       "params": {
         "backend": "steel",
-        "bk": 32,
-        "bm": 64,
-        "bn": 32,
-        "param_staging": "per_step",
+        "bk": 64,
+        "bm": 32,
+        "bn": 16,
         "wm": 2,
-        "wn": 2,
-        "x_nreads": 8
+        "wn": 1,
+        "x_nreads": 4
       }
     },
     {
@@ -17900,12 +17927,38 @@
         "n": 1024,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T17:41:31.931372+00:00",
+      "measured_at": "2026-12-01T23:50:14.115838Z",
+      "params": {
+        "backend": "steel",
+        "bk": 32,
+        "bm": 64,
+        "bn": 32,
+        "param_staging": "per_step",
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b4g128_bf16",
+        "bits": 4,
+        "group": 128,
+        "n": 1024,
+        "k": 5120,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "12827349c4dc",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-01T23:50:14.115838Z",
       "params": {
         "backend": "steel",
         "bk": 32,
@@ -17926,21 +17979,19 @@
         "n": 5120,
         "k": 17408,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T23:01:14.046099+00:00",
+      "measured_at": "2026-12-01T23:45:47.410085Z",
       "params": {
         "backend": "steel",
-        "bk": 32,
+        "bk": 64,
         "bm": 64,
         "bn": 64,
-        "param_staging": "per_step",
         "wm": 2,
-        "wn": 2,
-        "x_nreads": 8
+        "wn": 2
       }
     },
     {
@@ -18003,18 +18054,44 @@
         "n": 12288,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T20:08:28.869004+00:00",
+      "measured_at": "2026-12-02T00:09:05.522738Z",
       "params": {
         "backend": "steel",
         "bk": 32,
         "bm": 64,
-        "bn": 32,
-        "param_staging": "per_step",
+        "bn": 64,
+        "param_staging": "group_steps",
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b4g128_bf16",
+        "bits": 4,
+        "group": 128,
+        "n": 12288,
+        "k": 5120,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "12827349c4dc",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-02T00:09:05.522738Z",
+      "params": {
+        "backend": "steel",
+        "bk": 32,
+        "bm": 64,
+        "bn": 64,
+        "param_staging": "group_steps",
         "wm": 2,
         "wn": 2,
         "x_nreads": 8
@@ -18029,18 +18106,44 @@
         "n": 5120,
         "k": 17408,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-29T00:28:16.804552+00:00",
+      "measured_at": "2026-12-02T00:18:49.185156Z",
       "params": {
         "backend": "steel",
         "bk": 32,
         "bm": 64,
-        "bn": 32,
-        "param_staging": "per_step",
+        "bn": 64,
+        "param_staging": "group_steps",
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b4g128_bf16",
+        "bits": 4,
+        "group": 128,
+        "n": 5120,
+        "k": 17408,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "12827349c4dc",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-02T00:18:49.185156Z",
+      "params": {
+        "backend": "steel",
+        "bk": 32,
+        "bm": 64,
+        "bn": 64,
+        "param_staging": "group_steps",
         "wm": 2,
         "wn": 2,
         "x_nreads": 8
@@ -18074,18 +18177,44 @@
         "n": 17408,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T21:02:11.845462+00:00",
+      "measured_at": "2026-12-02T00:33:37.995337Z",
       "params": {
         "backend": "steel",
         "bk": 32,
         "bm": 64,
-        "bn": 32,
-        "param_staging": "per_step",
+        "bn": 64,
+        "param_staging": "group_steps",
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b4g128_bf16",
+        "bits": 4,
+        "group": 128,
+        "n": 17408,
+        "k": 5120,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "12827349c4dc",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-02T00:33:37.995337Z",
+      "params": {
+        "backend": "steel",
+        "bk": 32,
+        "bm": 64,
+        "bn": 64,
+        "param_staging": "group_steps",
         "wm": 2,
         "wn": 2,
         "x_nreads": 8
@@ -18177,18 +18306,44 @@
         "n": 5120,
         "k": 6144,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T22:16:43.304823+00:00",
+      "measured_at": "2026-12-01T23:53:00.042995Z",
       "params": {
         "backend": "steel",
         "bk": 32,
         "bm": 64,
-        "bn": 32,
-        "param_staging": "per_step",
+        "bn": 64,
+        "param_staging": "group_steps",
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b4g128_bf16",
+        "bits": 4,
+        "group": 128,
+        "n": 5120,
+        "k": 6144,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "12827349c4dc",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-01T23:53:00.042995Z",
+      "params": {
+        "backend": "steel",
+        "bk": 32,
+        "bm": 64,
+        "bn": 64,
+        "param_staging": "group_steps",
         "wm": 2,
         "wn": 2,
         "x_nreads": 8
@@ -18229,18 +18384,17 @@
         "n": 48,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "cc5a3fcdc8cb",
       "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T16:40:47.876474+00:00",
+      "measured_at": "2026-12-01T23:29:26.142951Z",
       "params": {
         "backend": "steel",
         "bk": 128,
         "bm": 16,
         "bn": 16,
-        "param_staging": "per_step",
         "split_k": 4,
         "wm": 2,
         "wn": 2,
@@ -18275,12 +18429,38 @@
         "n": 6144,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T18:22:04.748332+00:00",
+      "measured_at": "2026-12-01T23:57:01.668005Z",
+      "params": {
+        "backend": "steel",
+        "bk": 32,
+        "bm": 64,
+        "bn": 32,
+        "param_staging": "per_step",
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b4g128_bf16",
+        "bits": 4,
+        "group": 128,
+        "n": 6144,
+        "k": 5120,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "12827349c4dc",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-01T23:57:01.668005Z",
       "params": {
         "backend": "steel",
         "bk": 32,
@@ -18345,17 +18525,46 @@
         "n": 48,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "cc5a3fcdc8cb",
       "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T16:32:40.872727+00:00",
+      "measured_at": "2026-12-01T23:31:37.465460Z",
       "params": {
         "backend": "steel",
         "bk": 128,
-        "bm": 32,
+        "bm": 16,
         "bn": 16,
+        "param_staging": "per_step",
+        "split_k": 4,
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b5g128_bf16",
+        "bits": 5,
+        "group": 128,
+        "n": 48,
+        "k": 5120,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-01T23:31:37.465460Z",
+      "params": {
+        "backend": "steel",
+        "bk": 128,
+        "bm": 16,
+        "bn": 16,
+        "param_staging": "per_step",
+        "split_k": 4,
         "wm": 2,
         "wn": 2,
         "x_nreads": 8
@@ -18420,17 +18629,46 @@
         "n": 48,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T16:32:16.815209+00:00",
+      "measured_at": "2026-12-01T23:49:08.887355Z",
       "params": {
         "backend": "steel",
         "bk": 128,
         "bm": 16,
         "bn": 16,
+        "param_staging": "per_step",
+        "split_k": 4,
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b4g128_bf16",
+        "bits": 4,
+        "group": 128,
+        "n": 48,
+        "k": 5120,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "12827349c4dc",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-01T23:49:08.887355Z",
+      "params": {
+        "backend": "steel",
+        "bk": 128,
+        "bm": 16,
+        "bn": 16,
+        "param_staging": "per_step",
+        "split_k": 4,
         "wm": 2,
         "wn": 2,
         "x_nreads": 8
@@ -18806,21 +19044,20 @@
         "n": 5120,
         "k": 6144,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "cc5a3fcdc8cb",
       "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T21:56:45.876592+00:00",
+      "measured_at": "2026-12-01T23:30:55.247226Z",
       "params": {
         "backend": "steel",
-        "bk": 32,
-        "bm": 64,
-        "bn": 32,
-        "param_staging": "per_step",
+        "bk": 64,
+        "bm": 32,
+        "bn": 16,
         "wm": 2,
-        "wn": 2,
-        "x_nreads": 8
+        "wn": 1,
+        "x_nreads": 4
       }
     },
     {
@@ -19159,12 +19396,12 @@
         "n": 1024,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "cc5a3fcdc8cb",
       "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T17:46:16.047952+00:00",
+      "measured_at": "2026-12-01T23:30:01.059723Z",
       "params": {
         "backend": "steel",
         "bk": 64,
@@ -19394,15 +19631,41 @@
         "n": 1024,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "cc5a3fcdc8cb",
       "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T17:49:58.851952+00:00",
+      "measured_at": "2026-12-01T23:32:51.121211Z",
       "params": {
         "backend": "steel",
-        "bk": 32,
+        "bk": 64,
+        "bm": 64,
+        "bn": 32,
+        "param_staging": "per_step",
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b5g128_bf16",
+        "bits": 5,
+        "group": 128,
+        "n": 1024,
+        "k": 5120,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-01T23:32:51.121211Z",
+      "params": {
+        "backend": "steel",
+        "bk": 64,
         "bm": 64,
         "bn": 32,
         "param_staging": "per_step",
@@ -19420,12 +19683,12 @@
         "n": 48,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T16:27:52.439050+00:00",
+      "measured_at": "2026-12-01T23:38:12.031487Z",
       "params": {
         "backend": "steel",
         "bk": 128,
@@ -19556,21 +19819,20 @@
         "n": 5120,
         "k": 6144,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T21:55:41.958503+00:00",
+      "measured_at": "2026-12-01T23:39:40.153396Z",
       "params": {
         "backend": "steel",
-        "bk": 32,
-        "bm": 64,
-        "bn": 32,
-        "param_staging": "per_step",
+        "bk": 64,
+        "bm": 32,
+        "bn": 16,
         "wm": 2,
-        "wn": 2,
-        "x_nreads": 8
+        "wn": 1,
+        "x_nreads": 4
       }
     },
     {
@@ -19626,12 +19888,12 @@
         "n": 12288,
         "k": 5120,
         "dtype": "bf16",
-        "rows_bucket": "512-512"
+        "rows_bucket": "65-512"
       },
       "face_sha256": "12827349c4dc",
       "skeleton_sha256": "78da71054791",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T19:29:35.225956+00:00",
+      "measured_at": "2026-12-01T23:43:43.773028Z",
       "params": {
         "backend": "steel",
         "bk": 32,
@@ -19652,12 +19914,38 @@
         "n": 5120,
         "k": 6144,
         "dtype": "bf16",
-        "rows_bucket": "2048-2048"
+        "rows_bucket": "513-2048"
       },
       "face_sha256": "cc5a3fcdc8cb",
       "skeleton_sha256": "1452cc6c762c",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-11-28T22:22:37.146676+00:00",
+      "measured_at": "2026-12-01T23:35:37.306461Z",
+      "params": {
+        "backend": "steel",
+        "bk": 32,
+        "bm": 64,
+        "bn": 32,
+        "param_staging": "per_step",
+        "wm": 2,
+        "wn": 2,
+        "x_nreads": 8
+      }
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "affine_tile_b5g128_bf16",
+        "bits": 5,
+        "group": 128,
+        "n": 5120,
+        "k": 6144,
+        "dtype": "bf16",
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "cc5a3fcdc8cb",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "exactness": "rule17_fp32",
+      "measured_at": "2026-12-01T23:35:37.306461Z",
       "params": {
         "backend": "steel",
         "bk": 32,
