@@ -373,13 +373,16 @@ def recall(plain: mx.array, k: tuple) -> mx.array | None:
     entries = _MEMO.entries
     if not entries:
         return None
-    ref, rotated, held, _ = entries[-1]
+    try:
+        ref, rotated, held, _ = entries[-1]
+    except IndexError:
+        return None
     if ref() is plain and (held is k or held == k):
         return rotated
-    for i in range(len(entries) - 2, -1, -1):
-        ref, rotated, held, _ = entries[i]
-        if ref() is plain and (held is k or held == k):
-            return rotated
+    if len(entries) > 1:
+        for ref, rotated, held, _ in reversed(entries):
+            if ref() is plain and (held is k or held == k):
+                return rotated
     return None
 
 

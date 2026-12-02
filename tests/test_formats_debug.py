@@ -3037,3 +3037,17 @@ def test_explain_parity_small_m_steel_register_g128():
             )
             if expected.backend != "dot":
                 assert trace.policy_repr == repr(expected.policy)
+
+
+def test_dump_metal_matches_explain_small_m_steel_register_g128():
+    tuning.reset_cache()
+    chip = "applegpu_g15d_c80"
+    for n in (10240, 12288, 6144):
+        layer = debug.make_layer("oqh_affine", bits=5, group_size=128, k=5120, n=n)
+        exp = debug.explain(layer, rows=(3,), dtype=mx.bfloat16, chip=chip)
+        dump = debug.dump_metal(layer, rows=3, dtype=mx.bfloat16, chip=chip)
+        tpl = dict(dump.launch.template)
+        assert dump.route == "steel", n
+        assert dump.policy_repr == exp.row_traces[0].effective_policy_repr, n
+        assert tpl["SCHED"] == 4, (n, tpl)
+        assert tpl["BM"] == 8, (n, tpl)

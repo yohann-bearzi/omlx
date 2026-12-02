@@ -1041,18 +1041,22 @@ def _trace_resolve_cell(
         if layer.mode == "oqh_affine"
         else face
     )
-    steel_fb = tile_dense._lookup_steel_register_fallback(
-        table_face,
-        face,
-        dtype,
-        layer.bits,
-        tile_dense.table_group(layer.fmt, layer.group_size),
-        k,
-        n,
-        lo,
-        bound,
-        tensor_units=tensor_units,
-        chip=chip,
+    steel_fb = (
+        None
+        if layer.mode == "affine"
+        else tile_dense._lookup_steel_register_fallback(
+            table_face,
+            face,
+            dtype,
+            layer.bits,
+            tile_dense.table_group(layer.fmt, layer.group_size),
+            k,
+            n,
+            lo,
+            bound,
+            tensor_units=tensor_units,
+            chip=chip,
+        )
     )
 
     all_probes: list[TuningCandidateTrace] = []
@@ -2634,6 +2638,7 @@ def dump_metal(
             tensor_units=tu,
             chip=chip_id,
             dot_ok=dot_ok,
+            dot_vpt=dot_face.vpt if dot_ok else 0,
         )
         scheduled_policy = tile_dense._route_for_rows(sched, rows).policy
         forced_table_face = (

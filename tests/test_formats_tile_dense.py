@@ -5,13 +5,15 @@ import builtins
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from threading import Barrier
 
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from omlx.formats import mxfp, testing, tile_dense, tile_gather
+from omlx import formats
+from omlx.formats import debug, mxfp, testing, tile_dense, tile_gather, tuning
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear
 from omlx.formats.tuning import DenseTilePolicy
 from omlx.formats.tuning.schema import SortedGatherPolicy
@@ -1251,3 +1253,68 @@ def test_small_m_steel_register_avoids_multipass_and_wide_on_m3u():
 
     plan_m5 = tile_dense.build_plan(mlp_dn, tensor_units=True, chip=m5)
     assert tile_dense.route_for(plan_m5, 3, mx.bfloat16).backend == "nax"
+
+
+def test_affine_small_m_routing_on_m3u():
+    tuning.reset_cache()
+    chip = "applegpu_g15d_c80"
+    layer = debug.make_layer("affine", bits=5, group_size=128, k=17408, n=5120)
+    plan = tile_dense.build_plan(layer, tensor_units=False, chip=chip)
+    r3 = tile_dense.route_for(plan, 3, mx.bfloat16)
+    assert r3.backend == "steel"
+    assert r3.policy.bm == 2
+    exp = debug.explain(layer, rows=(3,), dtype=mx.bfloat16, chip=chip)
+    assert exp.row_traces[0].selected_backend == "steel"
+    assert exp.row_traces[0].policy_repr == repr(r3.policy)
+
+    dot_layer = debug.make_layer("affine", bits=5, group_size=128, k=5120, n=10240)
+    dot_plan = tile_dense.build_plan(dot_layer, tensor_units=False, chip=chip)
+    assert tile_dense.route_for(dot_plan, 3, mx.bfloat16).backend == "dot"
+    dot_exp = debug.explain(dot_layer, rows=(3,), dtype=mx.bfloat16, chip=chip)
+    assert dot_exp.row_traces[0].selected_backend == "dot"
+
+
+def test_small_m_steel_register_fallback_rows_5_to_7_and_probe_8():
+    tuning.reset_cache()
+    chip = "applegpu_g15d_c80"
+    layer = debug.make_layer("oqh_affine", bits=4, group_size=128, k=5120, n=10240)
+    plan = tile_dense.build_plan(layer, tensor_units=False, chip=chip)
+    r4 = tile_dense.route_for(plan, 4, mx.bfloat16)
+    r8 = tile_dense.route_for(plan, 8, mx.bfloat16)
+    assert r4.backend == "dot"
+    assert r8.backend == "steel"
+    assert r8.policy.sched == "register_fp32"
+    assert r8.policy.bm == 8
+    # rows=3 misses probe=4 (dot) and hits probe=8; rows=5..7 exercise bound < 8
+    # and probe=8.
+    for rows in (3, 5, 6, 7):
+        route = tile_dense.route_for(plan, rows, mx.bfloat16)
+        assert route.backend == "steel", rows
+        assert route.policy == r8.policy, rows
+    exp = debug.explain(layer, rows=(3, 4, 5, 6, 7, 8), dtype=mx.bfloat16, chip=chip)
+    for trace in exp.row_traces:
+        expected = tile_dense.route_for(plan, trace.rows, mx.bfloat16)
+        assert trace.selected_backend == expected.backend, trace.rows
+        if expected.backend != "dot":
+            assert trace.policy_repr == repr(expected.policy), trace.rows
+
+
+def test_build_plan_schedule_cache_keys_on_dot_vpt():
+    tuning.reset_cache()
+    chip = "applegpu_g15d_c80"
+    layer = debug.make_layer("oqh_affine", bits=5, group_size=128, k=5120, n=10240)
+    dot_vpt16 = formats.dot(layer, 5120, 10240)
+    assert dot_vpt16 is not None and dot_vpt16.vpt == 16
+    dot_vpt8 = replace(dot_vpt16, vpt=8)
+    cache: dict = {}
+    plan_vpt8 = tile_dense.build_plan(
+        layer, tensor_units=False, chip=chip, dot_face=dot_vpt8, _schedule_cache=cache
+    )
+    plan_vpt16 = tile_dense.build_plan(
+        layer, tensor_units=False, chip=chip, dot_face=dot_vpt16, _schedule_cache=cache
+    )
+    assert tile_dense.route_for(plan_vpt8, 3, mx.bfloat16).backend == "dot"
+    r3_vpt16 = tile_dense.route_for(plan_vpt16, 3, mx.bfloat16)
+    assert r3_vpt16.backend == "steel"
+    assert r3_vpt16.policy.bm == 8
+    assert len(cache) == 2

@@ -4128,18 +4128,23 @@ def _resolve_cell(
         else face
     )
     group = table_group(layer.fmt, layer.group_size)
-    steel_fb = _lookup_steel_register_fallback(
-        table_face,
-        face,
-        dtype,
-        layer.bits,
-        group,
-        k,
-        n,
-        lo,
-        bound,
-        tensor_units=tensor_units,
-        chip=chip,
+    # Stock affine keeps its tuned small-M entries and mlx fallback.
+    steel_fb = (
+        None
+        if layer.mode == "affine"
+        else _lookup_steel_register_fallback(
+            table_face,
+            face,
+            dtype,
+            layer.bits,
+            group,
+            k,
+            n,
+            lo,
+            bound,
+            tensor_units=tensor_units,
+            chip=chip,
+        )
     )
     pol = tuning.lookup(
         "dense_tile",

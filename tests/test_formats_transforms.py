@@ -1363,3 +1363,41 @@ def test_fusable_mlp_types_reads_sys_modules_without_importing_and_ignores_non_t
         SimpleNamespace(Qwen3NextMLP=_FakeB),
     )
     assert transforms._fusable_mlp_types() == frozenset({_FakeA, _FakeB})
+
+
+def test_recall_survives_cross_thread_weakref_drop():
+    transforms.clear()
+    target = mx.zeros((1, 16))
+    rot = mx.zeros((1, 16))
+    to_drop: list[mx.array] = []
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    def _dropper():
+        try:
+            while not done.is_set() or to_drop:
+                if to_drop:
+                    arr = to_drop.pop()
+                    del arr
+        except BaseException as exc:
+            errors.append(exc)
+
+    old_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    t = threading.Thread(target=_dropper)
+    t.start()
+    try:
+        for _ in range(5000):
+            a = mx.zeros((1, 16))
+            transforms.remember(a, rot, ("k1",))
+            to_drop.append(a)
+            del a
+            assert transforms.recall(target, ("k2",)) is None
+            while len(to_drop) > 4:
+                assert transforms.recall(target, ("k2",)) is None
+    finally:
+        done.set()
+        t.join()
+        sys.setswitchinterval(old_interval)
+        transforms.clear()
+    assert not errors, f"dropper thread failed: {errors!r}"

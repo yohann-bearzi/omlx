@@ -1692,12 +1692,16 @@ def test_dot_grid_and_warm_stand_in_match_x_grid_threadgroup(toy, monkeypatch):
     assert linear._dot_grid(1, 1, 1) == ((64, 1, 1), (32, 1, 1))
     assert linear._dot_grid(1, 1, 0) == ((32, 2, 1), (32, 2, 1))
     assert linear._dot_output_x(False, 5120, 17408, "applegpu_g15d") == 2
+    assert linear._dot_output_x(False, 2048, 4096, "applegpu_g15d") == 2
+    assert linear._dot_output_x(False, 2056, 4096, "applegpu_g15d") == 1
     assert linear._dot_output_x(False, 17408, 5120, "applegpu_g15d") == 1
     assert linear._dot_output_x(False, 2**27 - 8, 2**28, "applegpu_g15d") == 2
     assert linear._dot_output_x(False, 2**27, 2**28, "applegpu_g15d") == 1
     assert linear._dot_output_x(False, 2**28 - 8, 4096, "applegpu_g15d") == 1
     assert linear._dot_output_x(False, 2**28, 4096, "applegpu_g15d") == 0
     assert "constexpr int RPS = 2;" in linear._SOURCE_X_NARROW
+    assert "N_SIZE % 8 == 0" in linear._SOURCE_X_NARROW
+    assert "N_SIZE % (2 * RPS) == 0" not in linear._SOURCE_X_NARROW
     assert "constexpr int RPS = 4;" in linear._SOURCE_X
     assert "constexpr int RPS = 4;" in linear._SOURCE
 
