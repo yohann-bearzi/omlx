@@ -1190,3 +1190,11 @@ def test_three_row_stacked_gdn_projection_three_rows_hold_c2(monkeypatch):
     bar = 1.05 * rel(base) + 1e-6
     assert rel(got.astype(mx.float32)) <= bar
     assert rel(per_row.astype(mx.float32)) <= bar
+
+
+def test_block_kernel_name_marks_short_rows_above_bm8():
+    face = mxfp._tile(8)
+    wide = DenseTilePolicy("steel", 16, 16, 32, 2, 2)
+    narrow = DenseTilePolicy("steel", 8, 16, 32, 2, 2)
+    assert tile_gather.block_kernel_name(face, wide, False).endswith("_short")
+    assert not tile_gather.block_kernel_name(face, narrow, False).endswith("_short")

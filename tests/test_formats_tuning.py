@@ -431,7 +431,13 @@ def test_deepseek_v41_m3u_2048_mxfp8_dense_avoids_split_k(monkeypatch):
         tile_dense._STEEL_PACKED_REGISTER_TEXT,
         variant="packed_register_fp32",
     )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._SKELETON_SPLITK_BF16_TEXT,
+        variant="splitk_bf16",
+    )
     face = mxfp._tile(8)
+    # 8 backbone dense shapes; mtp.0.main_proj (5120, 15360) is tuned separately.
     dense = (
         (1280, 5120),
         (512, 5120),
@@ -459,6 +465,114 @@ def test_deepseek_v41_m3u_2048_mxfp8_dense_avoids_split_k(monkeypatch):
         if pol.split_k != 1:
             split_shapes.append((n, k, pol.split_k))
     assert split_shapes == []
+    pol = tuning.lookup(
+        "dense_tile",
+        face,
+        dtype="bf16",
+        bits=8,
+        group=32,
+        n=1280,
+        k=5120,
+        rows=2048,
+        chip="applegpu_g15d_c80",
+    )
+    assert pol is not None
+    assert (pol.backend, pol.bm, pol.bn, pol.bk, pol.split_k) == (
+        "steel",
+        64,
+        32,
+        32,
+        1,
+    )
+    for n, k in ((2304, 5120), (5120, 8192)):
+        for rows in (513, 1024):
+            pol = tuning.lookup(
+                "dense_tile",
+                face,
+                dtype="bf16",
+                bits=8,
+                group=32,
+                n=n,
+                k=k,
+                rows=rows,
+                chip="applegpu_g15d_c80",
+            )
+            assert pol is not None, (n, k, rows)
+            assert pol.split_k == 1, (n, k, rows, pol.split_k)
+
+
+def test_m3u_2048_splitk_bf16_shadow_is_visible(tmp_path):
+    tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_REGISTER_TEXT, variant="register_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_PACKED_WIDE_TEXT, variant="packed_wide"
+    )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._STEEL_PACKED_REGISTER_TEXT,
+        variant="packed_register_fp32",
+    )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._SKELETON_SPLITK_BF16_TEXT,
+        variant="splitk_bf16",
+    )
+    face = mxfp._tile(8)
+    fallback = _entry(
+        face,
+        params={
+            "backend": "steel",
+            "bm": 64,
+            "bn": 32,
+            "bk": 32,
+            "wm": 2,
+            "wn": 2,
+            "split_k": 1,
+        },
+        dtype="bf16",
+        bits=8,
+        group=32,
+        n=5120,
+        k=8192,
+        rows_bucket="513-2048",
+    )
+    shadow = _entry(
+        face,
+        params={
+            "backend": "steel",
+            "bm": 64,
+            "bn": 32,
+            "bk": 32,
+            "wm": 2,
+            "wn": 2,
+            "split_k": 4,
+            "compensated_bf16": True,
+        },
+        dtype="bf16",
+        bits=8,
+        group=32,
+        n=5120,
+        k=8192,
+        rows_bucket="2048-2048",
+    )
+    shadow["skeleton_sha256"] = "55330bab78f9"
+    _write(tmp_path / "v1", "applegpu_g15d_c80", [fallback, shadow])
+    tuning.reset_cache()
+    pol = tuning.lookup(
+        "dense_tile",
+        face,
+        dtype="bf16",
+        bits=8,
+        group=32,
+        n=5120,
+        k=8192,
+        rows=2048,
+        chip="applegpu_g15d_c80",
+    )
+    assert pol is not None
+    assert pol.split_k == 4
 
 
 @pytest.mark.parametrize("chip", ("applegpu_g15d_c80", "applegpu_g17s_c40"))

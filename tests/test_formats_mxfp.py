@@ -567,6 +567,77 @@ def test_dot_finish_rows_short_k_and_isolated_tiny_lanes(fmt, bits):
 
 
 @pytest.mark.parametrize("fmt,bits", [(MXFP8, 8), (MXFP4, 4)])
+def test_dot_lift_exact_limit_boundary_and_high_scale(fmt, bits):
+    """A row at LIMIT stops lifting, one below lifts, and the high-scale edge stays finite."""
+    k, n = 256, 4
+    limit = 127 - (9 if bits == 8 else 3) - (k - 1).bit_length()
+    codes = np.full((n, k), 0x38 if bits == 8 else 0x02, dtype=np.uint8)
+    wb = codes if bits == 8 else (codes[:, ::2] | (codes[:, 1::2] << 4))
+    w = mx.array(wb.view(np.uint32))
+    s_np = np.full((n, k // 32), 127, dtype=np.uint8)
+    s_np[0, :] = limit - 1
+    s_np[1, :] = limit
+    s = mx.array(s_np)
+    dot = fmt.dot(_layer(bits, w, s), k, n)
+    assert dot is not None
+    sums = mx.array([1.0, -2.0, 0.5, 4.0, 2.0**-20, -0.25, 0.0, 8.0], mx.float32)
+    got = np.array(testing.finish_rows(dot, (w, s), k, n, sums, mx.float32))
+    lifted = (np.array(sums) * np.float32(0.5)).view(np.uint32)
+    flat = np.array(sums).view(np.uint32)
+    for lane in range(32):
+        np.testing.assert_array_equal(got[0, lane].view(np.uint32), lifted)
+        np.testing.assert_array_equal(got[1, lane].view(np.uint32), flat)
+
+    # A zero activation keeps the 255-edge row finite; 254-offset is exact.
+    offset = 12 if bits == 8 else 14
+    k1, n1 = 256, 1
+    unit = 0x38 if bits == 8 else 0x02
+    codes1 = np.full((n1, k1), unit, dtype=np.uint8)
+    wb1 = codes1 if bits == 8 else (codes1[:, ::2] | (codes1[:, 1::2] << 4))
+    w1 = mx.array(wb1.view(np.uint32))
+    edge_s = mx.full((n1, k1 // 32), 255 - offset, mx.uint8)
+    edge = fmt.dot(_layer(bits, w1, edge_s), k1, n1)
+    assert edge is not None
+    zero = testing.dot_rows(
+        edge, (w1, edge_s), mx.zeros((k1,), mx.float32), 1, packs=(1, 0)
+    )
+    assert np.array_equal(np.array(zero), np.zeros((1,), np.float32))
+    scale_s = mx.full((n1, k1 // 32), 254 - offset, mx.uint8)
+    scale = fmt.dot(_layer(bits, w1, scale_s), k1, n1)
+    assert scale is not None
+    half = mx.full((k1,), 2.0**-10, mx.float32)
+    scaled = np.array(testing.dot_rows(scale, (w1, scale_s), half, 1, packs=(1, 0)))
+    np.testing.assert_array_equal(scaled, np.array([2.0 ** (125 - offset)], np.float32))
+
+    for rows_n in (1, 2, 3, 4, 5):
+        s_tail_np = np.full((rows_n, k // 32), 127, dtype=np.uint8)
+        s_tail_np[-1, :] = 0
+        s_tail = mx.array(s_tail_np)
+        tail = np.full((rows_n, k), 0x38 if bits == 8 else 0x02, dtype=np.uint8)
+        wb_tail = tail if bits == 8 else (tail[:, ::2] | (tail[:, 1::2] << 4))
+        w_tail = mx.array(wb_tail.view(np.uint32))
+        dot_tail = fmt.dot(_layer(bits, w_tail, s_tail), k, rows_n)
+        assert dot_tail is not None
+        x = mx.full((k,), 2.0**-24, mx.float32)
+        want_tiny = np.float32(k * (2.0**-24) * (2.0**-127))
+        got_shared = np.array(
+            testing.shared_rows(dot_tail, (w_tail, s_tail), x[None], rows_n, rps=4)[0]
+        )
+        np.testing.assert_allclose(got_shared[-1], want_tiny, rtol=1e-4, atol=2.0**-146)
+        got_finish = np.array(
+            testing.finish_rows(dot_tail, (w_tail, s_tail), k, rows_n, sums, mx.float32)
+        )
+        tiny = (np.array(sums) * np.float32(2.0**-limit)).view(np.uint32)
+        normal = np.array(sums).view(np.uint32)
+        for lane in range(32):
+            np.testing.assert_array_equal(got_finish[-1, lane].view(np.uint32), tiny)
+            for row in range(rows_n - 1):
+                np.testing.assert_array_equal(
+                    got_finish[row, lane].view(np.uint32), normal
+                )
+
+
+@pytest.mark.parametrize("fmt,bits", [(MXFP8, 8), (MXFP4, 4)])
 def test_dot_hot_path_out_of_line_cold_lift_and_branchless_scale(fmt, bits):
     """Dot keeps cold lift/lower out of line, scaled_dot branchless, and s[] probe."""
     k, n = 512, 8
@@ -587,3 +658,6 @@ def test_dot_hot_path_out_of_line_cold_lift_and_branchless_scale(fmt, bits):
     assert "(lane < uint(K / VPT)) ? s : first" in ctor_body
     assert "compute_lifts(" in ctor_body
     assert "simd_" not in ctor_body
+    assert f"row + 3u < size_t({n})" in src
+    assert "row + r < rows" in src
+    assert f"row + r < size_t({n})" in src

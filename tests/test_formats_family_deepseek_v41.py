@@ -387,6 +387,8 @@ def test_deepseek_v41_family_ci_decode_verify_prefill_ced_rollback(
 
 
 def test_v41_verifying_load_skips_warm_model(tmp_path, monkeypatch):
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
     ckpt = _write_c9g_v41_checkpoint(tmp_path / "ckpt")
     calls = []
     monkeypatch.setattr(decode_fused, "warm_model", lambda lm: calls.append(lm))
