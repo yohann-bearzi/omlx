@@ -1318,3 +1318,25 @@ def test_build_plan_schedule_cache_keys_on_dot_vpt():
     assert r3_vpt16.backend == "steel"
     assert r3_vpt16.policy.bm == 8
     assert len(cache) == 2
+
+
+def test_small_m_steel_register_prefers_probe_4_and_keeps_exact_bm():
+    tuning.reset_cache()
+    chip = "applegpu_g15d_c80"
+    layer = debug.make_layer("oqh_affine", bits=6, group_size=128, k=5120, n=1024)
+    plan = tile_dense.build_plan(layer, tensor_units=False, chip=chip)
+    r2 = tile_dense.route_for(plan, 2, mx.bfloat16)
+    r3 = tile_dense.route_for(plan, 3, mx.bfloat16)
+    r4 = tile_dense.route_for(plan, 4, mx.bfloat16)
+    r8 = tile_dense.route_for(plan, 8, mx.bfloat16)
+    assert r2.backend == "steel" and r2.policy.bm == 2
+    assert r4.backend == "steel" and r4.policy.sched == "register_fp32"
+    assert r4.policy.bm == 4
+    assert r8.backend == "steel" and r8.policy.sched == "register_fp32"
+    assert r8.policy.bm == 8
+    assert r3.backend == "steel" and r3.policy == r4.policy and r3.policy.bm == 4
+    exp = debug.explain(layer, rows=(2, 3, 4, 8), dtype=mx.bfloat16, chip=chip)
+    for trace in exp.row_traces:
+        expected = tile_dense.route_for(plan, trace.rows, mx.bfloat16)
+        assert trace.selected_backend == expected.backend, trace.rows
+        assert trace.policy_repr == repr(expected.policy), trace.rows

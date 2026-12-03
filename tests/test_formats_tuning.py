@@ -16,6 +16,9 @@ from omlx.formats import (
     Dot,
     DotReads,
     Table,
+    Tile,
+    TileReads,
+    WeightRead,
     affine,
     mxfp,
     oqh,
@@ -47,6 +50,30 @@ _FACE_SHELL = (
     "  __OMLX_READ_MADD__ { return 0; }\n"
     "};\n"
 )
+
+_TILE_SHELL = (
+    "struct T {\n"
+    "  template <int K> struct Runs {\n"
+    "    __OMLX_READ_WEIGHT__ { return 0.0f; }\n"
+    "  };\n"
+    "};\n"
+)
+
+
+def _lut_tile_face(key: str, *, table_bytes: int) -> Tile:
+    tables = (
+        (Table("levels", mx.float32, tuple(range(table_bytes // 4))),)
+        if table_bytes > 0
+        else ()
+    )
+    return Tile(
+        key=key,
+        source=_TILE_SHELL,
+        type="T",
+        tensors=(),
+        tables=tables,
+        reads=TileReads(weight=WeightRead()),
+    )
 
 
 def _face(source=_FACE_SHELL, key="toy"):
@@ -772,6 +799,212 @@ def test_27b_oqh_affine_and_row_scale_hit_tuning_tables_both_chips(monkeypatch):
     assert missing == []
 
 
+def test_27b_lut_profile_wildcards_match_tabled_tile_face_on_both_chips(monkeypatch):
+    monkeypatch.setattr(tuning, "_TABLE_DIRS", [tuning._V1])
+    monkeypatch.setattr(tuning, "_EXTRA_DIRS", [])
+    tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
+    tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
+    tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
+    tuning.reset_cache()
+
+    lut_faces = {
+        3: _lut_tile_face("synthetic_lut_b3", table_bytes=32),
+        4: _lut_tile_face("synthetic_lut_b4", table_bytes=64),
+    }
+    lut_small_max = _lut_tile_face("synthetic_lut_small_max", table_bytes=256)
+    lut_tg_max = _lut_tile_face("synthetic_lut_tg_max", table_bytes=4096)
+    plain_face = _lut_tile_face("synthetic_tile_plain", table_bytes=0)
+    for face in (*lut_faces.values(), lut_small_max):
+        assert tuning.table_profile(face) == "lut_small"
+    assert tuning.table_profile(lut_tg_max) == "lut_tg"
+    assert tuning.table_profile(plain_face) == "plain"
+
+    large_shapes = (
+        (10240, 5120),
+        (6144, 5120),
+        (17408, 5120),
+        (5120, 17408),
+        (12288, 5120),
+        (5120, 6144),
+    )
+    small_shapes = ((1024, 5120), (48, 5120))
+
+    m3u_expected = {
+        **{
+            (bits, n, k): (2, 3, 4, 8, 16, 32, 64, 512, 2048, 4096)
+            for n, k in small_shapes
+            for bits in (3, 4)
+        },
+        **{
+            (bits, n, k): (2, 3, 4, 32, 64, 512, 2048, 4096)
+            for n, k in large_shapes
+            for bits in (3, 4)
+        },
+    }
+    m5_expected = {
+        (4, 48, 5120): (2, 3, 4, 8, 16, 48, 64, 512, 2048, 4096),
+        (3, 48, 5120): (2, 3, 4, 8, 16, 48, 64, 512, 2048, 4096),
+        (4, 1024, 5120): (2, 3, 4, 8, 12, 16, 24, 48, 2048, 4096),
+        (3, 1024, 5120): (2, 3, 4, 8, 12, 16, 24, 48, 2048, 4096),
+        (4, 5120, 6144): (2, 3, 4, 8, 16),
+        (3, 5120, 6144): (2, 3, 4),
+        (4, 6144, 5120): (2, 3, 16, 48, 64),
+        (3, 6144, 5120): (2, 3, 4, 48, 64),
+        (4, 10240, 5120): (2, 3),
+        (3, 10240, 5120): (2, 3, 4),
+        (4, 12288, 5120): (2, 3, 4, 8, 48, 64),
+        (3, 12288, 5120): (2, 3, 4, 64),
+        (4, 5120, 17408): (2, 3, 4, 8),
+        (3, 5120, 17408): (2, 3, 4),
+        (4, 17408, 5120): (2, 3, 8),
+        (3, 17408, 5120): (2, 3, 4),
+    }
+
+    routes = ("dense_tile", "mma_tile", "msg_tile")
+    missing = []
+    illegal = []
+    for chip, matrix in (
+        ("applegpu_g15d_c80", m3u_expected),
+        ("applegpu_g17s_c40", m5_expected),
+    ):
+        for (bits, n, k), rows_list in matrix.items():
+            face = lut_faces[bits]
+            for group in (16, 64):
+                for rows in rows_list:
+                    pols = [
+                        tuning.lookup(
+                            route,
+                            face,
+                            dtype=mx.bfloat16,
+                            bits=bits,
+                            group=group,
+                            n=n,
+                            k=k,
+                            rows=rows,
+                            chip=chip,
+                        )
+                        for route in routes
+                    ]
+                    valid = [
+                        p
+                        for p in pols
+                        if p is not None and getattr(p, "backend", None) != "mlx"
+                    ]
+                    if len(valid) != 1:
+                        missing.append((chip, bits, group, n, k, rows, valid))
+                        continue
+                    if not valid[0].is_legal(
+                        lut_small_max, k, n, rows, chip, mx.bfloat16
+                    ):
+                        illegal.append((chip, bits, group, n, k, rows, valid[0]))
+    assert missing == []
+    assert illegal == []
+
+    for group in (16, 64):
+        m3_msg = tuning.lookup(
+            "msg_tile",
+            lut_faces[4],
+            dtype=mx.bfloat16,
+            bits=4,
+            group=group,
+            n=17408,
+            k=5120,
+            rows=4,
+            chip="applegpu_g15d_c80",
+        )
+        assert m3_msg is not None and m3_msg.load_lifetime.value == "column"
+        m3_mma = tuning.lookup(
+            "mma_tile",
+            lut_faces[4],
+            dtype=mx.bfloat16,
+            bits=4,
+            group=group,
+            n=1024,
+            k=5120,
+            rows=8,
+            chip="applegpu_g15d_c80",
+        )
+        assert m3_mma is not None and m3_mma.bn == 16 and m3_mma.bk == 32
+        m3_steel = tuning.lookup(
+            "dense_tile",
+            lut_faces[3],
+            dtype=mx.bfloat16,
+            bits=3,
+            group=group,
+            n=17408,
+            k=5120,
+            rows=4096,
+            chip="applegpu_g15d_c80",
+        )
+        assert m3_steel is not None and m3_steel.backend == "steel"
+        assert (m3_steel.bm, m3_steel.bn, m3_steel.bk) == (64, 64, 32)
+        m5_nax = tuning.lookup(
+            "dense_tile",
+            lut_faces[4],
+            dtype=mx.bfloat16,
+            bits=4,
+            group=group,
+            n=1024,
+            k=5120,
+            rows=2048,
+            chip="applegpu_g17s_c40",
+        )
+        assert m5_nax is not None and m5_nax.backend == "nax"
+        assert (m5_nax.bm, m5_nax.bn, m5_nax.bk, m5_nax.sched) == (96, 64, 128, "seg")
+
+    for n, k in large_shapes:
+        for rows in (8, 16):
+            assert all(
+                tuning.lookup(
+                    r,
+                    lut_faces[4],
+                    dtype=mx.bfloat16,
+                    bits=4,
+                    group=16,
+                    n=n,
+                    k=k,
+                    rows=rows,
+                    chip="applegpu_g15d_c80",
+                )
+                is None
+                for r in routes
+            )
+        for rows in (512, 2048):
+            assert all(
+                tuning.lookup(
+                    r,
+                    lut_faces[4],
+                    dtype=mx.bfloat16,
+                    bits=4,
+                    group=16,
+                    n=n,
+                    k=k,
+                    rows=rows,
+                    chip="applegpu_g17s_c40",
+                )
+                is None
+                for r in routes
+            )
+
+    for other_face in (lut_tg_max, plain_face):
+        for chip in ("applegpu_g15d_c80", "applegpu_g17s_c40"):
+            for r in routes:
+                assert (
+                    tuning.lookup(
+                        r,
+                        other_face,
+                        dtype=mx.bfloat16,
+                        bits=4,
+                        group=16,
+                        n=1024,
+                        k=5120,
+                        rows=2048,
+                        chip=chip,
+                    )
+                    is None
+                )
+
+
 def test_every_in_tree_entry_is_current(tmp_path):
     # Re-register all live skeletons (fresh_tuner swaps in a dummy digest) and
     # validate every shipped entry's skeleton_sha256, face_sha256, and legality
@@ -872,6 +1105,11 @@ def test_every_in_tree_entry_is_current(tmp_path):
             reads=vpt_reads,
         ),
     }
+    profile_tile_faces = {
+        "*:plain": _lut_tile_face("profile_tile_plain", table_bytes=0),
+        "*:lut_small": _lut_tile_face("profile_tile_lut_small", table_bytes=256),
+        "*:lut_tg": _lut_tile_face("profile_tile_lut_tg", table_bytes=4096),
+    }
     chips: dict[str, list] = {}
     files = sorted(tuning._V1.glob("*.json"))
     assert {p.stem for p in files} >= {"applegpu_g15d_c80", "applegpu_g17s_c40"}
@@ -882,7 +1120,13 @@ def test_every_in_tree_entry_is_current(tmp_path):
     for chip, entries in chips.items():
         for entry in entries:
             fid = entry.key["face_id"]
-            face = profile_faces[fid] if fid.startswith("*:") else faces[fid]
+            if fid.startswith("*:"):
+                if entry.key["route"] in ("dense_tile", "mma_tile", "msg_tile"):
+                    face = profile_tile_faces[fid]
+                else:
+                    face = profile_faces[fid]
+            else:
+                face = faces[fid]
             span = entry.rows_span or tuning._parse_rows_span(entry.key["rows_bucket"])
             sample_m = (
                 span[1]

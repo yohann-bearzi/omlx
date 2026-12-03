@@ -29498,6 +29498,2960 @@
         "wn": 1
       },
       "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "2-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:25:34.213694Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "9-48"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:47:18.032450Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "49-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:52:22.395673Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "65-512"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:56:46.204009Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "513-2048"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:09:08.378481Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:09:08.378481Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:47:59.857767Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "4-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:25:57.838566Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "9-15"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:35:09.696506Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "16-16"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:11:09.958748Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 32,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "17-48"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:48:08.886083Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "513-2048"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:10:39.332781Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 96,
+        "bn": 64,
+        "gx": 4,
+        "sched": "seg",
+        "wm": 2,
+        "wn": 2
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:10:39.332781Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 96,
+        "bn": 64,
+        "gx": 4,
+        "sched": "seg",
+        "wm": 2,
+        "wn": 2
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:48:27.609007Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:54:04.199358Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 5120,
+        "k": 17408,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:51:07.090790Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 5120,
+        "k": 17408,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:09:08.823174Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:48:58.059428Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:58:01.255727Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "33-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:55:05.558854Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 64,
+        "bn": 64,
+        "interleaved_weights": true,
+        "row_pad": 0,
+        "sched": "prefetch",
+        "split_k": 2,
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 10240,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:49:33.728925Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 10240,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:00:14.136258Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:50:15.261760Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:07:01.237324Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "49-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:56:06.072939Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 64,
+        "bn": 64,
+        "gx": 4,
+        "interleaved_weights": true,
+        "row_pad": 0,
+        "sched": "prefetch",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 17408,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:52:05.095924Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 16,
+        "n": 17408,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:14:49.154751Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:47:28.229182Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:52:25.807679Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:15:14.343093Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "9-16"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:40:56.631986Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "17-48"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:46:52.080771Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "49-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:52:02.814433Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "65-2048"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:08:29.440334Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:08:29.440334Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:47:46.652238Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:52:45.540154Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:25:44.576922Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "9-15"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:34:44.940498Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "16-16"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:41:33.244571Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 32,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "17-32"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:45:20.872701Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "33-48"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:47:40.873196Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "513-2048"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:10:01.372211Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 96,
+        "bn": 64,
+        "gx": 4,
+        "sched": "seg",
+        "wm": 2,
+        "wn": 2
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:10:01.372211Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 96,
+        "bn": 64,
+        "gx": 4,
+        "sched": "seg",
+        "wm": 2,
+        "wn": 2
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:48:09.335556Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:53:45.857594Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:16:00.070866Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 32,
+        "sched": "register_fp32",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "16-16"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:42:59.200401Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 32,
+        "sched": "register",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 5120,
+        "k": 17408,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:50:31.954322Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 5120,
+        "k": 17408,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:08:33.234054Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 5120,
+        "k": 17408,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:18:50.676201Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:48:40.405214Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "16-16"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:43:13.477880Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 32,
+        "sched": "register",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "33-48"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:49:32.705176Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 64,
+        "bn": 64,
+        "interleaved_weights": true,
+        "row_pad": 0,
+        "sched": "prefetch",
+        "split_k": 2,
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "49-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:54:32.276365Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 64,
+        "bn": 32,
+        "interleaved_weights": true,
+        "row_pad": 0,
+        "sched": "prefetch",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 10240,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:49:10.649970Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:49:48.772342Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:13:06.543414Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:31:18.838899Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "33-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:55:43.155291Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 64,
+        "bn": 64,
+        "interleaved_weights": true,
+        "row_pad": 0,
+        "sched": "prefetch",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 17408,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:51:31.275922Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 16,
+        "n": 17408,
+        "k": 5120,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:34:14.188747Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "2-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:25:34.213694Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "9-48"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:47:18.032450Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "49-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:52:22.395673Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "65-512"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:56:46.204009Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "513-2048"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:09:08.378481Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:09:08.378481Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:47:59.857767Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "4-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:25:57.838566Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "9-15"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:35:09.696506Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "16-16"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:11:09.958748Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 32,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "17-48"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:48:08.886083Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "513-2048"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:10:39.332781Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 96,
+        "bn": 64,
+        "gx": 4,
+        "sched": "seg",
+        "wm": 2,
+        "wn": 2
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:10:39.332781Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 96,
+        "bn": 64,
+        "gx": 4,
+        "sched": "seg",
+        "wm": 2,
+        "wn": 2
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:48:27.609007Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:54:04.199358Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 5120,
+        "k": 17408,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:51:07.090790Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 5120,
+        "k": 17408,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:09:08.823174Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:48:58.059428Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:58:01.255727Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "33-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:55:05.558854Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 64,
+        "bn": 64,
+        "interleaved_weights": true,
+        "row_pad": 0,
+        "sched": "prefetch",
+        "split_k": 2,
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 10240,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:49:33.728925Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 10240,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:00:14.136258Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:50:15.261760Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:07:01.237324Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "49-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:56:06.072939Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 64,
+        "bn": 64,
+        "gx": 4,
+        "interleaved_weights": true,
+        "row_pad": 0,
+        "sched": "prefetch",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 17408,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:52:05.095924Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 3,
+        "group": 64,
+        "n": 17408,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:14:49.154751Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:47:28.229182Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:52:25.807679Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:15:14.343093Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "9-16"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:40:56.631986Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "17-48"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:46:52.080771Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "49-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:52:02.814433Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "65-2048"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:08:29.440334Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 48,
+        "k": 5120,
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:08:29.440334Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:47:46.652238Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:52:45.540154Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:25:44.576922Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "9-15"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:34:44.940498Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "16-16"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:41:33.244571Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 32,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "17-32"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:45:20.872701Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "33-48"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:47:40.873196Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "513-2048"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:10:01.372211Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 96,
+        "bn": 64,
+        "gx": 4,
+        "sched": "seg",
+        "wm": 2,
+        "wn": 2
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 1024,
+        "k": 5120,
+        "rows_bucket": "2049+"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:10:01.372211Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 96,
+        "bn": 64,
+        "gx": 4,
+        "sched": "seg",
+        "wm": 2,
+        "wn": 2
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:48:09.335556Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:53:45.857594Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:16:00.070866Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 32,
+        "sched": "register_fp32",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 5120,
+        "k": 6144,
+        "rows_bucket": "16-16"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:42:59.200401Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 32,
+        "sched": "register",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 5120,
+        "k": 17408,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:50:31.954322Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 5120,
+        "k": 17408,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:08:33.234054Z",
+      "params": {
+        "backend": "nax",
+        "bk": 128,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 5120,
+        "k": 17408,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:18:50.676201Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:48:40.405214Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "16-16"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:43:13.477880Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 32,
+        "sched": "register",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "33-48"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:49:32.705176Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 64,
+        "bn": 64,
+        "interleaved_weights": true,
+        "row_pad": 0,
+        "sched": "prefetch",
+        "split_k": 2,
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 6144,
+        "k": 5120,
+        "rows_bucket": "49-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:54:32.276365Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 64,
+        "bn": 32,
+        "interleaved_weights": true,
+        "row_pad": 0,
+        "sched": "prefetch",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 10240,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:49:10.649970Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:49:48.772342Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "4-4"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T21:13:06.543414Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 16,
+        "bn": 16,
+        "sched": "register",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:31:18.838899Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 12288,
+        "k": 5120,
+        "rows_bucket": "33-64"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:55:43.155291Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 64,
+        "bn": 64,
+        "interleaved_weights": true,
+        "row_pad": 0,
+        "sched": "prefetch",
+        "wm": 4,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 17408,
+        "k": 5120,
+        "rows_bucket": "2-3"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T19:51:31.275922Z",
+      "params": {
+        "backend": "dot"
+      },
+      "exactness": "rule17_fp32"
+    },
+    {
+      "key": {
+        "route": "dense_tile",
+        "face_id": "*:lut_small",
+        "dtype": "bf16",
+        "bits": 4,
+        "group": 64,
+        "n": 17408,
+        "k": 5120,
+        "rows_bucket": "5-8"
+      },
+      "face_sha256": "",
+      "skeleton_sha256": "4eb2fc2e2c69",
+      "measured_at": "2026-12-02T20:34:14.188747Z",
+      "params": {
+        "backend": "nax",
+        "bk": 64,
+        "bm": 8,
+        "bn": 16,
+        "sched": "register_fp32",
+        "wm": 8,
+        "wn": 1
+      },
+      "exactness": "rule17_fp32"
     }
   ]
 }

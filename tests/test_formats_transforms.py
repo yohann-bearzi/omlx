@@ -1401,3 +1401,53 @@ def test_recall_survives_cross_thread_weakref_drop():
         sys.setswitchinterval(old_interval)
         transforms.clear()
     assert not errors, f"dropper thread failed: {errors!r}"
+
+
+def test_memo_drop_leaves_no_dead_entries_under_concurrent_drops():
+    transforms.clear()
+    rot = mx.zeros((1, 16))
+    queues: tuple[list[mx.array], list[mx.array]] = ([], [])
+    errors: list[BaseException] = []
+    batch_ready = threading.Barrier(3)
+    batch_done = threading.Barrier(3)
+    batches = 5000
+
+    def _dropper(idx: int) -> None:
+        q = queues[idx]
+        pop_index = 0 if idx == 0 else -1
+        try:
+            for _ in range(batches):
+                batch_ready.wait()
+                while q:
+                    arr = q.pop(pop_index)
+                    del arr
+                batch_done.wait()
+        except BaseException as exc:
+            errors.append(exc)
+
+    old_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    threads = [threading.Thread(target=_dropper, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    try:
+        for _ in range(batches):
+            for i in range(14):
+                a = mx.zeros((1, 16))
+                transforms.remember(a, rot, ("k", i))
+                queues[i & 1].append(a)
+                del a
+            batch_ready.wait()
+            batch_done.wait()
+        for t in threads:
+            t.join()
+        assert not errors, f"dropper thread failed: {errors!r}"
+        assert all(e[0]() is not None for e in transforms._MEMO.entries)
+        assert len(transforms._MEMO.entries) == 0
+    finally:
+        batch_ready.abort()
+        batch_done.abort()
+        for t in threads:
+            t.join()
+        sys.setswitchinterval(old_interval)
+        transforms.clear()

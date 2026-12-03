@@ -319,10 +319,13 @@ class _Memo(threading.local):
         self.handed: tuple[tuple, mx.array, tuple] | None = None
 
         def drop(ref):
-            for i, entry in enumerate(entries):
-                if entry[0] is ref:
-                    del entries[i]
-                    return
+            for i in range(len(entries) - 1, -1, -1):
+                try:
+                    if entries[i][0] is ref:
+                        del entries[i]
+                        return
+                except IndexError:
+                    continue
 
         self.drop = drop
 
