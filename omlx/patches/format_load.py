@@ -1062,6 +1062,7 @@ PORTED: frozenset[str] = frozenset({"qwen4_exp", "qwen3_5", "deepseek_v41"})
 PLUGIN_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
     {
         ("qwen4_exp", "oqel"),
+        ("qwen3_5", "oqel"),
     }
 )
 

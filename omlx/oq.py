@@ -7344,6 +7344,8 @@ def _row_chunks(t, max_elems):
 _QUANT_FORMAT_VERIFIED = frozenset(
     {
         ("qwen4_exp", "qwen4_exp_text"),
+        ("qwen3_5", "qwen3_5_text"),
+        ("qwen3_5",),
     }
 )
 

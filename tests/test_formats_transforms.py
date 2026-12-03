@@ -1408,8 +1408,8 @@ def test_memo_drop_leaves_no_dead_entries_under_concurrent_drops():
     rot = mx.zeros((1, 16))
     queues: tuple[list[mx.array], list[mx.array]] = ([], [])
     errors: list[BaseException] = []
-    batch_ready = threading.Barrier(3)
-    batch_done = threading.Barrier(3)
+    batch_ready = threading.Barrier(3, timeout=30.0)
+    batch_done = threading.Barrier(3, timeout=30.0)
     batches = 5000
 
     def _dropper(idx: int) -> None:
@@ -1423,6 +1423,8 @@ def test_memo_drop_leaves_no_dead_entries_under_concurrent_drops():
                     del arr
                 batch_done.wait()
         except BaseException as exc:
+            batch_ready.abort()
+            batch_done.abort()
             errors.append(exc)
 
     old_interval = sys.getswitchinterval()
@@ -1451,3 +1453,68 @@ def test_memo_drop_leaves_no_dead_entries_under_concurrent_drops():
             t.join()
         sys.setswitchinterval(old_interval)
         transforms.clear()
+
+
+def test_memo_drop_preserves_live_entries_under_traced_concurrent_drops():
+    transforms.clear()
+    rot = mx.zeros((1, 16))
+    live = [mx.zeros((1, 16)), mx.zeros((1, 16))]
+    for i, arr in enumerate(live):
+        transforms.remember(arr, rot, ("live", i))
+    queues: tuple[list[mx.array], list[mx.array]] = ([], [])
+    errors: list[BaseException] = []
+    batch_ready = threading.Barrier(3, timeout=30.0)
+    batch_done = threading.Barrier(3, timeout=30.0)
+    batches = 3000
+
+    def _trace(frame, event, arg):
+        return _trace
+
+    def _dropper(idx: int) -> None:
+        q = queues[idx]
+        pop_index = 0 if idx == 0 else -1
+        try:
+            sys.settrace(_trace)
+            for _ in range(batches):
+                batch_ready.wait()
+                while q:
+                    arr = q.pop(pop_index)
+                    del arr
+                batch_done.wait()
+        except BaseException as exc:
+            batch_ready.abort()
+            batch_done.abort()
+            errors.append(exc)
+        finally:
+            sys.settrace(None)
+
+    old_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    threads = [threading.Thread(target=_dropper, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    finished = False
+    try:
+        for batch in range(batches):
+            for i in range(12):
+                a = mx.zeros((1, 16))
+                transforms.remember(a, rot, ("dead", batch, i))
+                queues[i & 1].append(a)
+                del a
+            batch_ready.wait()
+            batch_done.wait()
+        finished = True
+    finally:
+        if not finished:
+            batch_ready.abort()
+            batch_done.abort()
+        for t in threads:
+            t.join()
+        sys.setswitchinterval(old_interval)
+    assert not errors, f"dropper thread failed: {errors!r}"
+    entries = transforms._MEMO.entries
+    assert len(entries) == 2, f"expected the 2 live entries, got {len(entries)}"
+    assert all(e[0]() is not None for e in entries)
+    assert transforms.recall(live[0], ("live", 0)) is not None
+    assert transforms.recall(live[1], ("live", 1)) is not None
+    transforms.clear()

@@ -768,9 +768,10 @@ def test_the_modes_a_config_names():
     assert format_load._format_mode(config) == "other"
 
 
-def test_a_config_alone_names_the_family(toy, tmp_path):
+def test_a_config_alone_names_the_family(toy, tmp_path, monkeypatch):
     # A directory named as a decision model's, and a link to it: the config's
-    # model type decides, in any view.
+    # model type decides, in any view. qwen3_5 is verified now, so the toy
+    # mode is refused by the plugin allowlist rather than the family gate.
     openjev = tmp_path / "OpenJev-9B"
     openjev.mkdir()
     (openjev / "config.json").write_text(
@@ -779,12 +780,17 @@ def test_a_config_alone_names_the_family(toy, tmp_path):
     prod = tmp_path / "prod"
     prod.symlink_to(openjev, target_is_directory=True)
     for path in (openjev, prod, openjev / ".", prod / ".." / "OpenJev-9B"):
-        with pytest.raises(formats.FormatRefusedError, match="loads no qwen3_5"):
+        with pytest.raises(formats.FormatRefusedError, match="plugin format allowlist"):
             format_load._refuse_family(format_load._Checkpoint(path))
-        with testing.verified("qwen3_5"):
-            checkpoint = format_load._Checkpoint(path)
-            format_load._refuse_family(checkpoint)
-            assert checkpoint.verified
+    monkeypatch.setattr(
+        format_load,
+        "PLUGIN_ALLOWLIST",
+        format_load.PLUGIN_ALLOWLIST | {("qwen3_5", "toy")},
+    )
+    for path in (openjev, prod, openjev / ".", prod / ".." / "OpenJev-9B"):
+        checkpoint = format_load._Checkpoint(path)
+        format_load._refuse_family(checkpoint)
+        assert checkpoint.verified
 
 
 @pytest.mark.parametrize("family", ["clef", "openjev", "d3", "d1"])

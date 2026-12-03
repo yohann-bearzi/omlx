@@ -1398,8 +1398,8 @@ def test_dual_norms_skip_empty_and_clear_stale_handoff_on_fallback():
 def test_stock_oqh_qwen35_dense_loads_format_layers_and_installs_transforms(tmp_path):
     """P2.3: stock oQh4 (oqh_affine) and oQh3 (oqh row-scale) dense qwen3_5
     checkpoints load oQh targets as FormatLinear + transforms.install_producers
-    and affine siblings as FormatLinear/FormatEmbedding, independent of
-    oq._QUANT_FORMAT_VERIFIED and format_load.PLUGIN_ALLOWLIST."""
+    and affine siblings as FormatLinear/FormatEmbedding (P2.3 evidence; the
+    family is verified in P3.2)."""
     from mlx_vlm.models.qwen3_5 import language as q35
 
     from omlx.formats.linear import FormatEmbedding
@@ -1455,7 +1455,7 @@ def test_stock_oqh_qwen35_dense_loads_format_layers_and_installs_transforms(tmp_
         (ckpt_dir / "config.json").write_text(json.dumps(cfg))
         assert format_load.ported_family(cfg) is True
         assert _verified_format_family(cfg) is True
-        assert oq._unverified_family(cfg) is not None
+        assert oq._unverified_family(cfg) is None
 
         in_signs = _make_tensors(256, 256, bits, gs, seed=101)["oqh_signs"]
         post_signs = _make_tensors(256, 256, bits, gs, seed=102)["oqh_signs"]
@@ -1740,11 +1740,10 @@ def test_verified_format_family_single_node_v41_and_tp_isolation():
     assert "deepseek_v41" not in {fam for fam, _ in format_load.PLUGIN_ALLOWLIST}
 
 
-def test_qwen35_plugin_refused_and_decision_models_stay_off_oqh_bridge(tmp_path):
-    """P2.3: Phase 3 stays closed (qwen3_5 plugin checkpoints refused;
-    oq._QUANT_FORMAT_VERIFIED and format_load.PLUGIN_ALLOWLIST unchanged), and
-    clef/d3/openjev decision models stay off both the stock switch and the oQh
-    format bridge."""
+def test_qwen35_plugin_admitted_and_decision_models_stay_off_oqh_bridge(tmp_path):
+    """P3.2: qwen3_5+oqel is admitted at load (PLUGIN_ALLOWLIST and
+    _QUANT_FORMAT_VERIFIED), while clef/d3/openjev decision models stay off
+    both the stock switch and the oQh format bridge."""
     from omlx.model_discovery import (
         CLEF_HEAD_CONFIG,
         CLEF_HEAD_WEIGHTS,
@@ -1754,22 +1753,29 @@ def test_qwen35_plugin_refused_and_decision_models_stay_off_oqh_bridge(tmp_path)
     )
 
     assert set(format_load.PORTED) == {"qwen4_exp", "qwen3_5"}
-    assert set(format_load.PLUGIN_ALLOWLIST) == {("qwen4_exp", "oqel")}
-    assert set(oq._QUANT_FORMAT_VERIFIED) == {("qwen4_exp", "qwen4_exp_text")}
+    assert set(format_load.PLUGIN_ALLOWLIST) == {
+        ("qwen4_exp", "oqel"),
+        ("qwen3_5", "oqel"),
+    }
+    assert set(oq._QUANT_FORMAT_VERIFIED) == {
+        ("qwen4_exp", "qwen4_exp_text"),
+        ("qwen3_5", "qwen3_5_text"),
+        ("qwen3_5",),
+    }
 
     plugin_cfg = {
         "model_type": "qwen3_5",
         "text_config": {"model_type": "qwen3_5_text"},
         "omlx_quant_formats": {"oqel": {}},
     }
-    assert oq._unverified_family(plugin_cfg) is not None
+    assert oq._unverified_family(plugin_cfg) is None
     plugin_dir = tmp_path / "qwen35_plugin"
     plugin_dir.mkdir()
     (plugin_dir / "config.json").write_text(json.dumps(plugin_cfg))
-    with pytest.raises(formats.FormatRefusedError):
-        format_load.check_engine_loader(plugin_dir, "vlm")
-    with pytest.raises(formats.FormatRefusedError), format_load.loading(plugin_dir):
-        pass
+    for loader in ("vlm", "batched"):
+        format_load.check_engine_loader(plugin_dir, loader)
+        with format_load.loading(plugin_dir) as checkpoint:
+            assert checkpoint.verified is True
 
     tensors, _ = _group_case(256, 64, 4, 128, seed=29)
     weights = [(f"proj.{k}", v) for k, v in tensors.items()]

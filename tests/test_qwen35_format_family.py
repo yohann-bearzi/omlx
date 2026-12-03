@@ -300,9 +300,52 @@ def test_stock_qwen35_dense_loads_through_format_layers(tmp_path, config):
     assert type(embedding) is FormatEmbedding
 
 
-def test_qwen35_dense_plugin_refused_while_oqh_uses_format_bridge(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"model_type": "qwen3_5", "omlx_quant_formats": {"oqel": {}}},
+        {
+            "model_type": "qwen3_5",
+            "text_config": {"model_type": "qwen3_5_text"},
+            "omlx_quant_formats": {"oqel": {}},
+        },
+    ],
+)
+def test_qwen35_dense_plugin_writer_and_loader_admit_oqel(tmp_path, config):
+    assert ("qwen3_5", "oqel") in format_load.PLUGIN_ALLOWLIST
+    # The writer's family gate (oq._open_oq_run) admits the pair before a
+    # weight is read.
+    assert oq._unverified_family(config) is None
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    formats.load()
+    for loader in ("vlm", "batched"):
+        format_load.check_engine_loader(tmp_path, loader)
+        with format_load.loading(tmp_path) as checkpoint:
+            assert checkpoint.verified is True
+            assert checkpoint.verified_modes == frozenset({"affine", "oqel"})
+            formats._may_build("oqel")
+            with pytest.raises(formats.FormatRefusedError):
+                formats._may_build("example")
+            checkpoint.verified = False
+            with pytest.raises(formats.FormatRefusedError):
+                formats._may_build("oqel")
+            checkpoint.verified = True
+
+
+def test_qwen35_unlisted_plugin_mode_still_refused(tmp_path, monkeypatch):
+    config = {"model_type": "qwen3_5", "omlx_quant_formats": {"oqel": {}}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(format_load, "PLUGIN_ALLOWLIST", frozenset())
+    with pytest.raises(formats.FormatRefusedError, match="plugin format allowlist"):
+        format_load.check_engine_loader(tmp_path, "vlm")
+    with (
+        pytest.raises(formats.FormatRefusedError),
+        format_load.loading(tmp_path),
+    ):
+        pass
+
+
+def test_qwen35_dense_oqh_uses_format_bridge_in_phase2(tmp_path):
     import mlx.nn as nn
 
     from omlx.formats.linear import FormatLinear
@@ -310,48 +353,10 @@ def test_qwen35_dense_plugin_refused_while_oqh_uses_format_bridge(
     from omlx.oqh.modules import OqhAffineLinear
     from tests.test_formats_oqh import _group_case
 
-    plugin_cfgs = (
-        {"model_type": "qwen3_5", "omlx_quant_formats": {"oqel": {}}},
-        {
-            "model_type": "qwen3_5",
-            "text_config": {"model_type": "qwen3_5_text"},
-            "omlx_quant_formats": {"oqel": {}},
-        },
-    )
-    assert ("qwen3_5", "oqel") not in format_load.PLUGIN_ALLOWLIST
-    for idx, cfg in enumerate(plugin_cfgs):
-        plugin_dir = tmp_path / f"plugin_{idx}"
-        plugin_dir.mkdir()
-        (plugin_dir / "config.json").write_text(json.dumps(cfg))
-        assert oq._unverified_family(cfg) is not None
-        with pytest.raises(formats.FormatRefusedError):
-            format_load.check_engine_loader(plugin_dir, "vlm")
-        with (
-            pytest.raises(formats.FormatRefusedError),
-            format_load.loading(plugin_dir),
-        ):
-            pass
-
-    # Even if oq._QUANT_FORMAT_VERIFIED admitted qwen3_5, PLUGIN_ALLOWLIST still
-    # refuses oqel in Phase 2.
-    formats.load()
-    monkeypatch.setitem(formats._FORMATS, "oqel", formats.get("affine"))
-    monkeypatch.setattr(
-        oq,
-        "_QUANT_FORMAT_VERIFIED",
-        oq._QUANT_FORMAT_VERIFIED | {("qwen3_5", "qwen3_5_text"), ("qwen3_5",)},
-    )
-    with pytest.raises(formats.FormatRefusedError, match="plugin format allowlist"):
-        format_load.check_engine_loader(tmp_path / "plugin_1", "vlm")
-    monkeypatch.undo()
-
-    # In Phase 2, dense qwen3_5 oQh uses the format bridge even while
-    # oq._QUANT_FORMAT_VERIFIED stays closed for Phase 3 plugins.
     oqh_dir = tmp_path / "oqh_qwen35"
     oqh_dir.mkdir()
     oqh_cfg = {"model_type": "qwen3_5", "omlx_oqh": {"version": 1}}
     (oqh_dir / "config.json").write_text(json.dumps(oqh_cfg))
-    assert oq._unverified_family(oqh_cfg) is not None
 
     tensors, _ = _group_case(256, 64, 4, 128, seed=17)
     weights = [(f"proj.{k}", v) for k, v in tensors.items()]
@@ -367,6 +372,64 @@ def test_qwen35_dense_plugin_refused_while_oqh_uses_format_bridge(
         model.load_weights(weights, strict=True)
     assert isinstance(model.proj, FormatLinear)
     assert not isinstance(model.proj, OqhAffineLinear)
+
+
+def test_qwen35_decision_models_refused_at_write(tmp_path, monkeypatch):
+    import mlx.core as mx
+
+    from omlx.model_discovery import (
+        CLEF_HEAD_CONFIG,
+        CLEF_HEAD_WEIGHTS,
+        D3_DECISION_CONFIG,
+        D3_FORMAT_ID,
+        D3_READOUT_WEIGHTS,
+    )
+
+    class _WriteToy(formats.QuantFormat):
+        mode = "toy_p32_write"
+        codes_name = "codes"
+        tensors = ()
+        bits = (4,)
+        group_sizes = (64,)
+        contract = 1
+
+        def layout(self, k_dim, n_dim, bits, group_size):
+            return {"codes": ((n_dim, k_dim * bits // 32), mx.uint32)}
+
+        def decode(self, tensors, bits, group_size):
+            return mx.zeros((tensors["codes"].shape[0], 0), dtype=mx.bfloat16)
+
+    formats.load()
+    monkeypatch.setattr(formats, "_FORMATS", dict(formats._FORMATS))
+    formats.register(_WriteToy())
+
+    q35_cfg = {
+        "model_type": "qwen3_5",
+        "quantization": {"bits": 4, "group_size": 64},
+    }
+    clef = tmp_path / "clef_q35"
+    clef.mkdir()
+    (clef / "config.json").write_text(json.dumps(q35_cfg))
+    (clef / CLEF_HEAD_WEIGHTS).write_bytes(b"")
+    (clef / CLEF_HEAD_CONFIG).write_text("{}")
+    d3 = tmp_path / "d3_q35"
+    d3.mkdir()
+    (d3 / "config.json").write_text(json.dumps(q35_cfg))
+    (d3 / D3_READOUT_WEIGHTS).write_bytes(b"")
+    (d3 / D3_DECISION_CONFIG).write_text(json.dumps({"format_id": D3_FORMAT_ID}))
+
+    # The family gate admits qwen3_5 now; the decision heads are refused by
+    # the writer's native-reader check instead.
+    assert oq._unverified_family(q35_cfg) is None
+    for idx, source in enumerate((clef, d3)):
+        with pytest.raises(formats.FormatRefusedError, match="native reader"):
+            oq._open_oq_run(
+                str(source),
+                str(tmp_path / f"out{idx}"),
+                4,
+                enhanced=True,
+                quant_format=_WriteToy.mode,
+            )
 
 
 @pytest.mark.parametrize(
