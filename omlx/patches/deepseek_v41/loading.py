@@ -17,7 +17,9 @@ from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
 from ... import formats
 from ...formats import FormatRefusedError
+from ...formats.linear import FormatSwitchLinear
 from ...oqh import format as oqh_format
+from ...oqh import loading as oqh_loading
 from ...oqh.modules import from_tensors as oqh_module
 from .. import format_load
 from ..format_load import _format_mode, refuse_format_checkpoint
@@ -279,6 +281,39 @@ def load(
             for spec in format_spec.get("quantized_modules", {}).values():
                 if isinstance(spec, dict) and spec.get("mode") in verified_modes:
                     format_reader(spec["mode"])
+
+        if oqh_format.is_oqh_config(raw):
+            oqh_loading.require_native(raw)
+            raw_oqh_tensors = raw[oqh_format.CONFIG_KEY].get("tensors")
+            if not isinstance(raw_oqh_tensors, dict) or not raw_oqh_tensors:
+                raise ValueError("Empty or invalid omlx_oqh tensors map")
+            oqh = oqh_format.oqh_paths(raw)
+            if not oqh:
+                raise ValueError("Empty or invalid omlx_oqh tensors map")
+        else:
+            oqh = {}
+        overlap = set(oqh) & set(format_spec.get("quantized_modules", {}))
+        if overlap:
+            raise ValueError(
+                f"oQh modules overlap quantized_modules: {sorted(overlap)[:8]}"
+            )
+        if oqh and moe_expert_offload_resident_fraction is not None:
+            raise FormatRefusedError(
+                "MoE expert offload does not support oQh experts",
+                mode="oqh",
+                path=path,
+            )
+        use_oqh_format = (
+            bool(oqh)
+            and stage is None
+            and tensor is None
+            and checkpoint is not None
+            and checkpoint.verified
+            and oqh_loading._verified_format_family(raw, single_node=True)
+        )
+        if use_oqh_format:
+            formats.load()
+            checkpoint.verified_modes = checkpoint.verified_modes | frozenset({"oqh"})
 
         config = ModelConfig.from_dict(raw)
         whole_config = None
@@ -544,8 +579,9 @@ def load(
                             if f"{name}.{codes_name_for(spec)}" in values
                         }
 
-            oqh = oqh_format.oqh_paths(raw)
             seen, replaced, all_quantized = set(), set(), {}
+            oqh_replaced = set()
+            oqh_readers: dict[tuple[str, int], object] = {}
             built_modes = set()
             loaded_bytes = 0
             with closing(batches()) as stream:
@@ -616,9 +652,138 @@ def load(
                                 ),
                             )
                             replaced.add(name)
-                    for name in oqh:
-                        if name + ".oqh_signs" in values:
-                            set_module(model, name, oqh_module(name, values))
+                    shard_oqh = {k.rsplit(".", 1)[0] for k in values} & oqh.keys()
+                    for name in sorted(shard_oqh):
+                        if name in oqh_replaced:
+                            raise ValueError(
+                                f"Duplicate oQh module across shards: {name}"
+                            )
+                        spec = oqh[name]
+                        if (
+                            not isinstance(spec, dict)
+                            or "group_size" in spec
+                            or type(spec.get("bits")) is not int
+                            or spec["bits"] not in oqh_format.SUPPORTED_BITS
+                            or type(spec.get("block")) is not int
+                            or spec["block"] not in (128, 256)
+                        ):
+                            raise ValueError(
+                                f"Invalid oQh config entry for {name}: {spec!r}"
+                            )
+                        weight_key = f"{name}.weight"
+                        required = {
+                            weight_key,
+                            f"{name}.rscale",
+                            f"{name}.oqh_signs",
+                        }
+                        missing = sorted(k for k in required if k not in values)
+                        if missing:
+                            raise ValueError(
+                                f"oQh projection must be stored in one shard: {name} "
+                                f"(missing {', '.join(missing)})"
+                            )
+                        extras = sorted(
+                            k
+                            for k in values
+                            if k.rsplit(".", 1)[0] == name and k not in required
+                        )
+                        if extras:
+                            raise ValueError(
+                                f"Unexpected oQh projection tensors for {name}: {extras}"
+                            )
+                        if weight_key not in expected_shapes:
+                            raise ValueError(f"Unexpected oQh target module: {name}")
+                        logical = expected_shapes[weight_key]
+                        if len(logical) != 3:
+                            raise ValueError(
+                                f"Unsupported oQh projection rank for {name}: {logical}"
+                            )
+                        if use_oqh_format:
+                            mod = oqh_loading.format_module(name, values, oqh_readers)
+                            if (
+                                not isinstance(mod, FormatSwitchLinear)
+                                or mod.mode != "oqh"
+                            ):
+                                raise ValueError(
+                                    f"Unexpected oQh format layer for {name}: "
+                                    f"{type(mod).__name__}"
+                                )
+                            if (
+                                (mod.num_experts, mod.output_dims, mod.input_dims)
+                                != logical
+                                or mod.bits != spec["bits"]
+                                or mod.fmt.block != spec["block"]
+                            ):
+                                raise ValueError(
+                                    f"oQh tensor metadata mismatch for {name}: "
+                                    f"got shape={(mod.num_experts, mod.output_dims, mod.input_dims)}, "
+                                    f"bits={mod.bits}, block={mod.fmt.block}; "
+                                    f"expected shape={logical}, bits={spec['bits']}, "
+                                    f"block={spec['block']}"
+                                )
+                            mod.refuse_placeholders()
+                            topk = config.get_moe_config(
+                                config.n_layers if ".mtp." in name else 0
+                            )[1]
+                            per_rows = (
+                                (1, topk)
+                                if name.endswith((".w1", ".w3")) and topk > 1
+                                else (1,)
+                            )
+                            layout = mod.fmt.layout(
+                                mod.input_dims,
+                                mod.output_dims,
+                                mod.bits,
+                                mod.group_size,
+                            )
+                            format_load._warm_layer(
+                                mod,
+                                mod.fmt,
+                                layout,
+                                mod.input_dims,
+                                {t: mod[t] for t in formats.all_tensor_names(mod.fmt)},
+                                checkpoint,
+                                per_rows=per_rows,
+                            )
+                            built_modes.add("oqh")
+                        else:
+                            w_arr = values[weight_key]
+                            rs_arr = values[f"{name}.rscale"]
+                            sg_arr = values[f"{name}.oqh_signs"]
+                            n_exp, out_dim, in_dim = logical
+                            bits = spec["bits"]
+                            block = spec["block"]
+                            if (
+                                sg_arr.ndim != 2
+                                or sg_arr.size == 0
+                                or in_dim % block != 0
+                                or sg_arr.shape != (in_dim // block, block)
+                                or not mx.issubdtype(sg_arr.dtype, mx.floating)
+                            ):
+                                raise ValueError(
+                                    f"Invalid oQh signs tensor for {name}: "
+                                    f"shape={sg_arr.shape}, dtype={sg_arr.dtype}"
+                                )
+                            if (
+                                w_arr.ndim != 3
+                                or w_arr.dtype != mx.uint32
+                                or w_arr.shape != (n_exp, out_dim, in_dim * bits // 32)
+                            ):
+                                raise ValueError(
+                                    f"Invalid oQh weight tensor for {name}: "
+                                    f"shape={w_arr.shape}, dtype={w_arr.dtype}"
+                                )
+                            if rs_arr.shape != (
+                                n_exp,
+                                out_dim,
+                            ) or not mx.issubdtype(rs_arr.dtype, mx.floating):
+                                raise ValueError(
+                                    f"Invalid oQh rscale tensor for {name}: "
+                                    f"shape={rs_arr.shape}, dtype={rs_arr.dtype}"
+                                )
+                            mod = oqh_module(name, values)
+                        set_module(model, name, mod)
+                        oqh_replaced.add(name)
                     for key, value in values.items():
                         module_name = key.rsplit(".", 1)[0]
                         if module_name in oqh:
@@ -645,9 +810,15 @@ def load(
                         )
             expected = {name for name, _ in tree_flatten(model.parameters())}
             scope_keys = {key for key in mapping if in_scope(key)}
+            oqh_expected = {
+                name
+                for name in oqh
+                if name + ".weight" not in offload_keys and in_scope(name + ".weight")
+            }
             if (
                 seen != expected
                 or replaced != set(all_quantized)
+                or oqh_replaced != oqh_expected
                 or (
                     not source_checkpoint
                     and (

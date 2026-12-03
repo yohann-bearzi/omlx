@@ -954,8 +954,9 @@ def test_hy_v4_experts_round_trip(tmp_path, monkeypatch, kind):
 
 
 def test_deepseek_v41_oqh_experts_export_and_load(tmp_path, monkeypatch):
-    from omlx import oq
-    from omlx.oqh.modules import OqhSwitchLinear
+    from omlx import formats, oq
+    from omlx.formats import transforms
+    from omlx.formats.linear import FormatSwitchLinear
     from omlx.patches.deepseek_v41.loading import load
     from omlx.patches.deepseek_v41.oq import quantize as quantize_v41
     from tests.test_deepseek_v41 import write_checkpoint
@@ -1015,8 +1016,23 @@ def test_deepseek_v41_oqh_experts_export_and_load(tmp_path, monkeypatch):
     model, _ = load(out)
     reference, _ = load(twin)
     try:
+        for layer in model.language_model.layers:
+            for attr, expected_block in (("w1", 256), ("w3", 256), ("w2", 128)):
+                proj = getattr(layer.ffn.experts, attr)
+                assert isinstance(proj, FormatSwitchLinear)
+                assert proj.mode == "oqh"
+                assert proj.group_size == 0
+                assert proj.fmt.block == expected_block
+                bound = formats.input_transform(proj)
+                assert bound is not None
+                tx, tx_tensors = bound
+                assert isinstance(tx, transforms.InputTransform)
+                assert tx.kind == "signed_wht"
+                assert tx.version == transforms.TRANSFORM_VERSION
+                assert tx.block == expected_block
+                assert tx.tensors == ("oqh_signs",)
+                assert len(tx_tensors) == 1 and tx_tensors[0] is proj["oqh_signs"]
         experts = model.language_model.layers[0].ffn.experts
-        assert isinstance(experts.w1, OqhSwitchLinear)
         # Same routes on both sides: routing flips in a tiny random model
         # would hide the expert arithmetic.
         x = mx.random.normal((1, 4, 1, 1, 256))

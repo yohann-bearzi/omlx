@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 import threading
 import types
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -22,6 +24,9 @@ from . import format as fmt
 from . import runtime
 from .modules import from_tensors
 
+if TYPE_CHECKING:
+    from ..formats.linear import FormatLinear, FormatSwitchLinear
+
 logger = logging.getLogger(__name__)
 
 _SIGNS = ".oqh_signs"
@@ -29,31 +34,53 @@ _installed = False
 _INSTALL_LOCK = threading.Lock()
 
 
-def _format_module(
+OQH_PORTED: frozenset[str] = frozenset({"qwen4_exp", "deepseek_v41"})
+
+
+def format_module(
     prefix: str,
-    weights: dict[str, mx.array],
+    weights: Mapping[str, mx.array],
     readers: dict[tuple[str, int], object] | None = None,
-) -> nn.Module:
-    """The checkpoint's oQh tensors as a built-in format layer."""
+) -> FormatLinear | FormatSwitchLinear:
+    """Build a built-in format layer from a checkpoint's oQh tensors."""
+    from .. import formats
     from ..formats import oqh as oqh_format
     from ..formats.linear import FormatLinear, FormatSwitchLinear
 
-    signs = weights[f"{prefix}.oqh_signs"]
-    if signs.ndim < 1 or signs.size == 0:
+    signs = weights.get(f"{prefix}.oqh_signs")
+    if signs is None:
+        raise ValueError(f"oQh tensor {prefix}: missing oqh_signs")
+    if signs.ndim != 2 or signs.size == 0:
         raise ValueError(f"oQh tensor {prefix}: invalid oqh_signs shape {signs.shape}")
     block = int(signs.shape[-1])
+    if block not in (128, 256):
+        raise ValueError(f"oQh tensor {prefix}: unsupported oqh_signs block {block}")
+    if not mx.issubdtype(signs.dtype, mx.floating):
+        raise ValueError(f"oQh tensor {prefix}: invalid oqh_signs dtype {signs.dtype}")
     in_dims = int(signs.size)
     weight = weights.get(f"{prefix}.weight")
     if weight is None:
         raise ValueError(f"oQh tensor {prefix}: missing weight")
+    if weight.ndim not in (2, 3):
+        raise ValueError(f"oQh tensor {prefix}: invalid weight shape {weight.shape}")
+    if weight.dtype != mx.uint32:
+        raise ValueError(f"oQh tensor {prefix}: invalid weight dtype {weight.dtype}")
     if (int(weight.shape[-1]) * 32) % in_dims != 0:
         raise ValueError(
             f"oQh tensor {prefix}: weight shape {weight.shape} does not match "
             f"oqh_signs {signs.shape}"
         )
     bits = int(weight.shape[-1]) * 32 // in_dims
+    if bits not in fmt.SUPPORTED_BITS:
+        raise ValueError(f"oQh tensor {prefix}: unsupported bits {bits}")
     bias = weights.get(f"{prefix}.bias")
     scales = weights.get(f"{prefix}.oqh_scales")
+    biases = weights.get(f"{prefix}.oqh_biases")
+    rscale = weights.get(f"{prefix}.rscale")
+    if scales is not None and rscale is not None:
+        raise ValueError(f"oQh tensor {prefix}: mixed oqh_scales and rscale")
+    if scales is None and biases is not None:
+        raise ValueError(f"oQh tensor {prefix}: oqh_biases without oqh_scales")
     mode = "oqh_affine" if scales is not None else "oqh"
     reader = None if readers is None else readers.get((mode, block))
     if reader is None:
@@ -66,10 +93,13 @@ def _format_module(
         if readers is not None:
             readers[(mode, block)] = reader
     if scales is not None:
-        biases = weights.get(f"{prefix}.oqh_biases")
         if biases is None:
             raise ValueError(f"oQh tensor {prefix}: missing oqh_biases")
-        if scales.shape[-1] == 0 or in_dims % int(scales.shape[-1]) != 0:
+        if (
+            scales.ndim != weight.ndim
+            or scales.shape[-1] == 0
+            or in_dims % int(scales.shape[-1]) != 0
+        ):
             raise ValueError(
                 f"oQh tensor {prefix}: invalid oqh_scales shape {scales.shape} "
                 f"for input_dims {in_dims}"
@@ -82,7 +112,6 @@ def _format_module(
             "oqh_signs": signs,
         }
     else:
-        rscale = weights.get(f"{prefix}.rscale")
         if rscale is None:
             raise ValueError(f"oQh tensor {prefix}: missing rscale")
         gs = 0
@@ -91,12 +120,50 @@ def _format_module(
             "rscale": rscale,
             "oqh_signs": signs,
         }
+    n = int(weight.shape[-2])
+    stack = weight.shape[:-2]
+    layout = reader.layout(in_dims, n, bits, gs)
+    if layout is None:
+        raise ValueError(
+            f"oQh tensor {prefix}: format {mode!r} does not lay out ({n}, {in_dims}) "
+            f"at {bits} bits, group_size={gs}"
+        )
+    formats.check_layout(reader, n, in_dims, layout)
+    shared = set(reader.shared_tensors)
+    for t_name, (exp_shape, exp_dtype) in layout.items():
+        arr = tensors[t_name]
+        expected_shape = exp_shape if t_name in shared else (*stack, *exp_shape)
+        if arr.shape != expected_shape:
+            raise ValueError(
+                f"oQh tensor {prefix}: invalid {t_name} shape {arr.shape}, "
+                f"expected {expected_shape}"
+            )
+        if exp_dtype is None:
+            if not mx.issubdtype(arr.dtype, mx.floating):
+                raise ValueError(
+                    f"oQh tensor {prefix}: invalid {t_name} dtype {arr.dtype}, "
+                    "expected floating"
+                )
+        elif arr.dtype != exp_dtype:
+            raise ValueError(
+                f"oQh tensor {prefix}: invalid {t_name} dtype {arr.dtype}, "
+                f"expected {exp_dtype}"
+            )
     layer_cls = FormatSwitchLinear if weight.ndim == 3 else FormatLinear
-    return layer_cls(reader, bits, gs, in_dims, tensors, bias)
+    return layer_cls(
+        reader,
+        bits,
+        gs,
+        in_dims,
+        tensors,
+        bias,
+        placeholders=False,
+        _load_layout=layout,
+    )
 
 
-def _verified_format_family(config: dict) -> bool:
-    """Whether this checkpoint's family is D10-verified and excludes in-place TP."""
+def _verified_format_family(config: dict, *, single_node: bool = False) -> bool:
+    """Whether this checkpoint's family is D10-verified for oQh format loading."""
     if not isinstance(config, dict):
         return False
     text = config.get("text_config")
@@ -109,11 +176,9 @@ def _verified_format_family(config: dict) -> bool:
     family = name or nested
     if family.endswith("_text"):
         family = family[: -len("_text")]
-    return family not in fmt.TENSOR_PARALLEL_TYPES and family in (
-        "qwen4_exp",
-        "qwen3_5",
-        "qwen3_5_moe",
-    )
+    if not single_node and family in fmt.TENSOR_PARALLEL_TYPES:
+        return False
+    return family in OQH_PORTED or family in ("qwen3_5", "qwen3_5_moe")
 
 
 def _swap_modules(
@@ -170,7 +235,7 @@ def _swap_modules(
     built = []
     for prefix in pending:
         mod = (
-            _format_module(prefix, weights, readers)
+            format_module(prefix, weights, readers)
             if use_format
             else from_tensors(prefix, weights)
         )

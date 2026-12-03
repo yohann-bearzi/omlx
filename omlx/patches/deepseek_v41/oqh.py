@@ -13,7 +13,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.switch_layers import SwitchLinear
 
-from ... import oq
+from ... import formats, oq
 from ...formats.linear import FormatSwitchLinear, _FormatLayer
 from ...oqh import format as fmt
 from ...oqh import quantize, targets
@@ -49,17 +49,21 @@ def planned_bytes(inventory, allocation, names) -> int:
 
 def float_experts(module, first: int, stop: int) -> mx.array:
     if isinstance(module, FormatSwitchLinear):
+        shared = set(module.fmt.shared_tensors)
         sliced = {
-            name: (
-                module[name]
-                if name in module.fmt.shared_tensors
-                else module[name][first:stop]
-            )
-            for name in (module.fmt.codes_name, *module.fmt.tensors)
+            name: module[name] if name in shared else module[name][first:stop]
+            for name in formats.all_tensor_names(module.fmt)
         }
-        return module.fmt.decode(sliced, module.bits, module.group_size).astype(
-            mx.float32
-        )
+        weight = module.fmt.decode(sliced, module.bits, module.group_size)
+        bound = formats.input_transform(module)
+        if bound is not None:
+            tx, tx_tensors = bound
+            if tx.inverse_weight is None:
+                raise ValueError(
+                    f"Input transform {tx.kind!r} does not define inverse_weight"
+                )
+            weight = tx.inverse_weight(weight, *tx_tensors)
+        return weight.astype(mx.float32)
     if isinstance(module, QuantizedProjection) and not isinstance(module, _FormatLayer):
         return mx.dequantize(
             module.weight[first:stop],

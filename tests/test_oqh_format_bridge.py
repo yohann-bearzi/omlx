@@ -1417,3 +1417,113 @@ def test_stock_oqh_unverified_qwen35_keeps_upstream_modules(tmp_path):
             model.load_weights(weights, strict=True)
         assert isinstance(model.proj, OqhAffineLinear)
         assert not isinstance(model.proj, FormatLinear)
+
+
+def test_format_module_public_validation_refuses_corrupt_tensors():
+    assert not hasattr(oqh_loading, "_format_module")
+    row_tensors, _ = _row_case(256, 64, 3, seed=21, block=256)
+    grp_tensors, _ = _group_case(256, 64, 4, 128, seed=22)
+
+    with testing.verified("qwen4_exp"):
+        valid_row = oqh_loading.format_module(
+            "proj", {f"proj.{k}": v for k, v in row_tensors.items()}
+        )
+        assert isinstance(valid_row, FormatLinear)
+        assert valid_row.mode == "oqh"
+        assert valid_row.fmt.block == 256
+        assert valid_row._placeholders == {}
+
+        valid_grp = oqh_loading.format_module(
+            "proj", {f"proj.{k}": v for k, v in grp_tensors.items()}
+        )
+        assert isinstance(valid_grp, FormatLinear)
+        assert valid_grp.mode == "oqh_affine"
+        assert valid_grp.fmt.block == 128
+        assert valid_grp._placeholders == {}
+
+        base_row = {f"proj.{k}": v for k, v in row_tensors.items()}
+        base_grp = {f"proj.{k}": v for k, v in grp_tensors.items()}
+
+        bad_cases = [
+            (
+                "missing_signs",
+                {k: v for k, v in base_row.items() if k != "proj.oqh_signs"},
+            ),
+            ("signs_1d", {**base_row, "proj.oqh_signs": mx.ones((256,), mx.bfloat16)}),
+            (
+                "signs_3d",
+                {**base_row, "proj.oqh_signs": mx.ones((1, 1, 256), mx.bfloat16)},
+            ),
+            (
+                "signs_block_7",
+                {**base_row, "proj.oqh_signs": mx.ones((3, 7), mx.bfloat16)},
+            ),
+            (
+                "signs_block_64",
+                {**base_row, "proj.oqh_signs": mx.ones((4, 64), mx.bfloat16)},
+            ),
+            ("signs_int8", {**base_row, "proj.oqh_signs": mx.ones((1, 256), mx.int8)}),
+            (
+                "weight_non_uint32",
+                {
+                    **base_row,
+                    "proj.weight": mx.zeros(base_row["proj.weight"].shape, mx.int32),
+                },
+            ),
+            (
+                "weight_4d",
+                {**base_row, "proj.weight": base_row["proj.weight"][None, None]},
+            ),
+            (
+                "unsupported_bits_7",
+                {**base_row, "proj.weight": mx.zeros((64, 256 * 7 // 32), mx.uint32)},
+            ),
+            (
+                "rscale_wrong_shape",
+                {**base_row, "proj.rscale": mx.ones((63,), mx.bfloat16)},
+            ),
+            ("rscale_int32", {**base_row, "proj.rscale": mx.ones((64,), mx.int32)}),
+            (
+                "missing_rscale",
+                {k: v for k, v in base_row.items() if k != "proj.rscale"},
+            ),
+            (
+                "mixed_rscale_and_scales",
+                {**base_grp, "proj.rscale": base_row["proj.rscale"]},
+            ),
+            (
+                "missing_oqh_biases",
+                {k: v for k, v in base_grp.items() if k != "proj.oqh_biases"},
+            ),
+            (
+                "biases_without_scales",
+                {**base_row, "proj.oqh_biases": base_grp["proj.oqh_biases"]},
+            ),
+        ]
+        for _label, tensors in bad_cases:
+            with pytest.raises(ValueError), testing.no_dot_defects():
+                oqh_loading.format_module("proj", tensors)
+
+
+def test_verified_format_family_single_node_v41_and_tp_isolation():
+    assert _verified_format_family({"model_type": "deepseek_v41"}) is False
+    assert (
+        _verified_format_family({"model_type": "deepseek_v41"}, single_node=True)
+        is True
+    )
+    assert (
+        _verified_format_family(
+            {"text_config": {"model_type": "deepseek_v41_text"}}, single_node=True
+        )
+        is True
+    )
+    assert _verified_format_family({"model_type": "glm5_next"}) is False
+    assert (
+        _verified_format_family({"model_type": "glm5_next"}, single_node=True) is False
+    )
+    assert _verified_format_family({"model_type": "qwen4_exp"}) is True
+    assert _verified_format_family({"model_type": "qwen3_5"}) is True
+    assert _verified_format_family({"model_type": "qwen3_5_moe"}) is True
+    assert "deepseek_v41" not in oq._QUANT_FORMAT_VERIFIED
+    assert "deepseek_v41_text" not in oq._QUANT_FORMAT_VERIFIED
+    assert "deepseek_v41" not in {fam for fam, _ in format_load.PLUGIN_ALLOWLIST}
