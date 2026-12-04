@@ -55,6 +55,8 @@ def apply_checkpoint_patch() -> None:
     def load_model(model_path, *args, **kwargs):
         path = Path(model_path)
         config = utils.load_config(path)
+        if not isinstance(config, dict):
+            return original(model_path, *args, **kwargs)
         bound = signature.bind_partial(model_path, *args, **kwargs)
         config.update(bound.arguments.get("model_config") or {})
         if config.get("model_type") != "k2_horizon" or config.get("model_file"):

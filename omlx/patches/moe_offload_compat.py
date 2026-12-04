@@ -58,6 +58,10 @@ def moe_offload_compatibility(model_path):
         path = Path(model_path).expanduser().resolve()
         config = path / "config.json"
         raw = json.loads(config.read_text())
+        if not isinstance(raw, dict):
+            if in_quant_format(raw):
+                return False, IN_QUANT_FORMAT
+            return False, "Could not verify the expert checkpoint layout."
         if is_oqh_config(raw):
             return False, "MoE expert offload does not read oQh experts."
         if in_quant_format(raw) or (

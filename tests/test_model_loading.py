@@ -1533,3 +1533,22 @@ def test_dflash_draft_for_expands_a_home_relative_path(tmp_path, monkeypatch):
     assert dflash_draft_for(settings, None) == str(tmp_path / "d")
     settings.dflash_draft_model = "z-lab/d"
     assert dflash_draft_for(settings, None) == "z-lab/d"
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        ("[]", "Could not verify"),
+        ('["omlx_oqh"]', "Could not verify"),
+        ('"bad"', "Could not verify"),
+        ('[{"omlx_quant_formats": {"toy": {}}}]', None),
+    ],
+)
+def test_maybe_apply_pre_load_patches_offload_non_dict_config(tmp_path, raw, match):
+    path = _write_config(tmp_path, raw)
+    settings = types.SimpleNamespace(moe_expert_offload_enabled=True)
+    if match is None:
+        assert maybe_apply_pre_load_patches(path, model_settings=settings) is None
+    else:
+        with pytest.raises(ValueError, match=match):
+            maybe_apply_pre_load_patches(path, model_settings=settings)

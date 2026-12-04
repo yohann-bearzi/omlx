@@ -447,14 +447,30 @@ def test_non_dict_config_reaches_lm_refusal_path(
     assert record["verified"] is False
 
 
-def test_non_dict_config_passes_lm_preflight_to_loader(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '[{"omlx_quant_formats": {"toy": {}}}]',
+        "[]",
+        "null",
+        "42",
+        "3.14",
+        "true",
+        '"bad"',
+    ],
+)
+def test_non_dict_config_passes_lm_preflight_to_loader(tmp_path, monkeypatch, raw):
+    import mlx_lm.utils as lm_utils
+
     from omlx import oq, oq_verify
 
     output = tmp_path / "lm"
     output.mkdir()
-    (output / "config.json").write_text('[{"omlx_quant_formats": {"toy": {}}}]')
+    (output / "config.json").write_text(raw)
 
     def refuse(*args, **kwargs):
+        assert (output / "config.json").read_text() == raw
+        assert lm_utils.load_config(output) == json.loads(raw)
         raise ValueError("the loaded model is not admissible")
 
     monkeypatch.setattr(oq, "_on_mlx_thread", lambda run: run())
@@ -462,6 +478,54 @@ def test_non_dict_config_passes_lm_preflight_to_loader(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="not admissible"):
         oq_verify.verify_written_format_checkpoint(output)
     assert "not admissible" in (output / "VERIFY-FAILED.txt").read_text()
+    record = json.loads((output / "config.json").read_text())["omlx_verification"]
+    assert record["verified"] is False
+
+
+@pytest.mark.parametrize("wrapper", [None, "deepseek_v4", "k2_horizon"])
+def test_non_dict_config_reaches_format_refusal_under_lm_wrappers(
+    tmp_path, monkeypatch, wrapper
+):
+    import mlx_lm.utils as lm_utils
+
+    from omlx import oq, oq_verify
+    from omlx.formats import FormatRefusedError
+    from omlx.patches import format_load
+    from omlx.patches.deepseek_v4 import utils_patch
+    from omlx.patches.k2_horizon import checkpoint as k2
+
+    format_load.apply_format_load_patch()
+    monkeypatch.setattr(lm_utils, "load_model", lm_utils.load_model)
+    monkeypatch.setattr(lm_utils, "load_tokenizer", lm_utils.load_tokenizer)
+    if wrapper == "deepseek_v4":
+        lm_utils.load_model = utils_patch._build_patched_load_model()
+    elif wrapper == "k2_horizon":
+        k2.apply_checkpoint_patch()
+
+    output = tmp_path / "lm"
+    output.mkdir()
+    (output / "config.json").write_text('[{"omlx_quant_formats": {"toy": {}}}]')
+
+    monkeypatch.setattr(oq, "_on_mlx_thread", lambda run: run())
+    with pytest.raises(
+        FormatRefusedError, match="unknown format layout at 0.omlx_quant_formats"
+    ):
+        oq_verify.verify_written_format_checkpoint(output)
+    assert "0.omlx_quant_formats" in (output / "VERIFY-FAILED.txt").read_text()
+    record = json.loads((output / "config.json").read_text())["omlx_verification"]
+    assert record["verified"] is False
+
+
+@pytest.mark.parametrize("raw", ["[]", "null", "42", "true", '"bad"'])
+def test_non_dict_config_helpers_return_safe_defaults(tmp_path, raw):
+    from omlx.model_discovery import decision_kind, detect_model_type
+    from omlx.utils.model_loading import _nextn_weight_prefixes
+
+    (tmp_path / "config.json").write_text(raw)
+    assert decision_kind(tmp_path) is None
+    assert decision_kind(tmp_path, config=json.loads(raw)) is None
+    assert detect_model_type(tmp_path) == "llm"
+    assert _nextn_weight_prefixes(tmp_path) == ()
 
 
 def test_vlm_verification_uses_serving_load_contexts(tmp_path, monkeypatch):
