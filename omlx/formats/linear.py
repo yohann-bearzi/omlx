@@ -811,7 +811,13 @@ def _plan_switch_warm(
                 continue
             seen_policies: set = set()
             for _, _, policy in _sorted_gather_schedule(
-                tile.face, dtype, stand_in.bits, stand_in.group_size, n, k, chip
+                tile.face,
+                dtype,
+                stand_in.bits,
+                tile_dense.table_group(stand_in.fmt, stand_in.group_size),
+                n,
+                k,
+                chip,
             ):
                 if policy in seen_policies:
                     continue
@@ -2975,7 +2981,7 @@ class FormatSwitchLinear(_FormatLayer):
                         face,
                         dtype,
                         self.bits,
-                        self.group_size,
+                        tile_dense.table_group(self.fmt, self.group_size),
                         self.output_dims,
                         self.input_dims,
                         chip,
@@ -2991,7 +2997,7 @@ class FormatSwitchLinear(_FormatLayer):
             None,
         )
 
-    def _sorted_blocks(self, x, indices, kept, other=None):
+    def _sorted_blocks(self, x, indices, kept, other=None, *, prepared: bool = False):
         rows = indices.size
         if (
             indices.dtype != mx.uint32
@@ -3026,12 +3032,16 @@ class FormatSwitchLinear(_FormatLayer):
                 for a, b in zip(operands, second[2], strict=True)
             ):
                 return None
-            key = kept.tx[2] if kept.tx is not None else None
-            peer_key = peer.tx[2] if peer.tx is not None else None
-            if key != peer_key:
-                return None
-            if kept.tx is not None:
-                x = transforms.prepare_bound(kept.tx, x)
+            if prepared:
+                if (kept.tx is None) != (peer.tx is None):
+                    return None
+            else:
+                key = kept.tx[2] if kept.tx is not None else None
+                peer_key = peer.tx[2] if peer.tx is not None else None
+                if key != peer_key:
+                    return None
+                if kept.tx is not None:
+                    x = transforms.prepare_bound(kept.tx, x)
             matrices.append(second[2])
         paired = other is not None
         slot_idx = int(paired)

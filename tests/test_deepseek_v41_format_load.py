@@ -7,16 +7,26 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from test_deepseek_v41 import write_affine_checkpoint, write_checkpoint
 
 from omlx import formats
-from omlx.formats import FormatRefusedError, QuantFormat, kernels, testing
+from omlx.custom_kernels.oqh import fast as oqh_fast
+from omlx.formats import (
+    FormatRefusedError,
+    QuantFormat,
+    kernels,
+    testing,
+    transforms,
+    tuning,
+)
 from omlx.formats.affine import AffineFormat
 from omlx.formats.linear import FormatSwitchLinear
 from omlx.formats.mxfp import Mxfp4Format, Mxfp8Format
 from omlx.formats.oqh import OqhAffineFormat, OqhFormat
+from omlx.formats.tuning.schema import SortedGatherPolicy
 from omlx.oqh.modules import OqhSwitchLinear
 from omlx.patches import format_load, module_cache
 from omlx.patches.deepseek_v41 import (
@@ -1759,3 +1769,176 @@ def test_projection_faces_declines_non_oqh_fp16_format_switch():
     assert decode_moe.projection_faces(fp16_sw, 256, 64) == (None, None)
     dot, _ = decode_moe.projection_faces(bf16_sw, 256, 64)
     assert dot is not None
+
+
+def test_v41_oq3h_sorted_prefill_rotates_once_and_matches_reference(
+    tiny_v41_oq3h_checkpoint, monkeypatch
+):
+    if not mx.metal.is_available() or not oqh_fast.has_native():
+        pytest.skip("requires Metal and oQh native kernels")
+
+    _, out = tiny_v41_oq3h_checkpoint
+    policy = SortedGatherPolicy("steel", 8, 32, 64, 1, 2, sched="seg")
+    seen_groups = []
+    real_lookup = tuning.lookup
+    real_bounds = tuning.row_bounds
+
+    def fake_bounds(route, **kw):
+        if route == "sorted_gather":
+            return (1024,)
+        return real_bounds(route, **kw)
+
+    def fake_lookup(route, face, **kw):
+        if route == "sorted_gather" and face.key.startswith("oqh_tile_"):
+            seen_groups.append(kw["group"])
+            return policy if kw["group"] == 128 else None
+        return real_lookup(route, face, **kw)
+
+    format_prefixes = (
+        "omlx_format_",
+        "omlx_steel_",
+        "omlx_nax_",
+        "omlx_gather_",
+        "omlx_dense_",
+        "omlx_gqmm_",
+        "omlx_verify_",
+        "v41_faces_",
+    )
+
+    def _unfused_moe_ref(ffn, x_in):
+        idx, weights = ffn.gate(x_in, None)
+        shape = idx.shape
+        flat = idx.reshape(-1)
+        order = mx.argsort(flat)
+        inverse = mx.argsort(order)
+        selected = x_in.reshape(-1, x_in.shape[-1])[order // shape[-1]][:, None, :]
+        s_idx = flat[order]
+        s_w = weights.reshape(-1)[order]
+        g = ffn.experts.w1(selected, s_idx, sorted_indices=True).astype(mx.float32)
+        u = ffn.experts.w3(selected, s_idx, sorted_indices=True).astype(mx.float32)
+        lim = ffn.experts._limit
+        if lim:
+            g = mx.minimum(g, lim)
+            u = mx.clip(u, -lim, lim)
+        y = (nn.silu(g) * u * s_w[..., None, None]).astype(x_in.dtype)
+        routed = ffn.experts.w2(y, s_idx, sorted_indices=True)
+        routed = routed[inverse].reshape(*shape, x_in.shape[-1])
+        shared = ffn.shared_experts(x_in)
+        return (routed.astype(mx.float32).sum(-2) + shared.astype(mx.float32)).astype(
+            x_in.dtype
+        )
+
+    with testing.fresh_proofs(), monkeypatch.context() as mp:
+        mp.setattr(kernels, "_RAW_KERNELS", {})
+        mp.setattr(tuning, "row_bounds", fake_bounds)
+        mp.setattr(tuning, "lookup", fake_lookup)
+        model, _ = load(out, engram_ssd_offload=True)
+        try:
+            assert seen_groups and set(seen_groups) == {128}
+            ffn = model.language_model.layers[0].ffn
+            ffn.experts._limit = 7.0
+            mx.random.seed(2201)
+            x = (mx.random.normal((1, 64, 256)) * 0.5).astype(mx.bfloat16)
+            mx.eval(x)
+
+            ref = _unfused_moe_ref(ffn, x)
+            mx.eval(ref)
+
+            for cls in (OqhFormat, AffineFormat, Mxfp8Format, Mxfp4Format):
+                mp.setattr(
+                    cls,
+                    "decode",
+                    lambda *a, **kw: pytest.fail("format.decode() called after load"),
+                )
+            lazy_compiles = []
+            real_mk = mx.fast.metal_kernel
+
+            def spy_mk(*args, **kwargs):
+                name = (
+                    kwargs.get("name")
+                    if "name" in kwargs
+                    else (args[0] if args else "")
+                )
+                if str(name).startswith(format_prefixes):
+                    lazy_compiles.append(str(name))
+                return real_mk(*args, **kwargs)
+
+            mp.setattr(mx.fast, "metal_kernel", spy_mk)
+            proofs_after_load = kernels.proof_count()
+
+            rot_calls = []
+            split_calls = []
+            real_rot = oqh_fast.rotate
+            real_split = oqh_fast.act_split_had
+
+            def spy_rot(inp, signs, block, *args, **kwargs):
+                rot_calls.append((tuple(inp.shape), block))
+                return real_rot(inp, signs, block, *args, **kwargs)
+
+            def spy_split(inp, signs, block, limit=None, *args, **kwargs):
+                split_calls.append((tuple(inp.shape), block, limit))
+                return real_split(inp, signs, block, limit, *args, **kwargs)
+
+            mp.setattr(oqh_fast, "rotate", spy_rot)
+            mp.setattr(oqh_fast, "act_split_had", spy_split)
+
+            got1 = ffn(x, None)
+            mx.eval(got1)
+            assert mx.all(mx.isfinite(got1)).item()
+            rel = float(
+                mx.linalg.norm((got1 - ref).astype(mx.float32))
+                / mx.maximum(mx.linalg.norm(ref.astype(mx.float32)), 1e-6)
+            )
+            assert rel < 2e-2
+            assert rot_calls == [((1, 64, 256), 256)]
+            assert split_calls == [((128, 1, 512), 128, 7.0)]
+
+            # Second call reuses the cached transform plan (zero input_transform lookups).
+            transforms.clear()
+            rot_calls.clear()
+            split_calls.clear()
+            it_calls = 0
+            real_it = formats.input_transform
+
+            def spy_it(*args, **kwargs):
+                nonlocal it_calls
+                it_calls += 1
+                return real_it(*args, **kwargs)
+
+            mp.setattr(formats, "input_transform", spy_it)
+            got2 = ffn(x, None)
+            mx.eval(got2)
+            assert it_calls == 0
+            assert rot_calls == [((1, 64, 256), 256)]
+            assert split_calls == [((128, 1, 512), 128, 7.0)]
+            assert kernels.proof_count() == proofs_after_load
+            assert lazy_compiles == []
+
+            # Mutating w3 oqh_signs invalidates the cached plan and falls back safely.
+            mp.setattr(formats, "input_transform", real_it)
+            ffn.experts.w3["oqh_signs"] = -ffn.experts.w3["oqh_signs"]
+            rot_calls.clear()
+            split_calls.clear()
+            ref_mis = _unfused_moe_ref(ffn, x)
+            mx.eval(ref_mis)
+            rot_calls.clear()
+            split_calls.clear()
+            got_mis = ffn(x, None)
+            mx.eval(got_mis)
+            rel_mis = float(
+                mx.linalg.norm((got_mis - ref_mis).astype(mx.float32))
+                / mx.maximum(mx.linalg.norm(ref_mis.astype(mx.float32)), 1e-6)
+            )
+            assert rel_mis < 2e-2
+            assert split_calls == []
+            assert len(rot_calls) == 3
+            with pytest.raises(ValueError, match="Pre-rotated"):
+                ffn.experts(
+                    x.reshape(-1, 1, 256),
+                    mx.zeros((64,), mx.uint32),
+                    mx.ones((64,), mx.float32),
+                    sorted_indices=True,
+                    input_prepared=True,
+                )
+        finally:
+            model.close()

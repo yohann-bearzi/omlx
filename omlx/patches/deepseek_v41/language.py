@@ -21,8 +21,11 @@ from omlx.custom_kernels.attention import fast as attention_fast
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.utils.hardware import get_max_working_set_bytes
 
-from ...formats.linear import _FormatLayer
+from ... import formats
+from ...formats import transforms
+from ...formats.linear import _FormatLayer, _TransformedFormatSwitchLinear
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
+from ..module_cache import cached_per_module
 from . import decode_fused, growth
 from .a8 import dense_a8_pair, routed_experts_a8, shared_expert_a8
 from .activation import (
@@ -501,6 +504,29 @@ class Attention(nn.Module):
         return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
 
 
+def _bind_switch_transform(layer):
+    if not isinstance(layer, _TransformedFormatSwitchLinear) or isinstance(
+        layer, _QUANTIZED_PROJECTIONS
+    ):
+        return None
+    bound = formats.input_transform(layer, refuse=False)
+    if bound is None:
+        return None
+    return (*bound, transforms.key(*bound))
+
+
+def _build_expert_transforms(expert):
+    w1, w3, w2 = expert.w1, expert.w3, expert.w2
+    gu = _bind_switch_transform(w1)
+    if gu is not None and not (
+        isinstance(w3, _TransformedFormatSwitchLinear)
+        and not isinstance(w3, _QUANTIZED_PROJECTIONS)
+        and transforms.same_transform(w1, w3)
+    ):
+        gu = None
+    return gu, _bind_switch_transform(w2)
+
+
 class Expert(nn.Module):
     def __init__(self, c, switched=False):
         super().__init__()
@@ -526,6 +552,14 @@ class Expert(nn.Module):
             for p in (self.w1, self.w3)
         )
 
+    def _transform_plan(self):
+        return cached_per_module(
+            self,
+            "_omlx_v41_expert_transforms",
+            _build_expert_transforms,
+            depth=1,
+        )
+
     def __call__(
         self,
         x,
@@ -534,10 +568,16 @@ class Expert(nn.Module):
         sorted_indices=False,
         *,
         input_quantized=False,
+        input_prepared=False,
     ):
         if input_quantized and not self.quantizes_input:
             raise ValueError(
                 "Prequantized input requires matching quantized projections"
+            )
+        gu, dn = self._transform_plan()
+        if input_prepared and gu is None:
+            raise ValueError(
+                "Pre-rotated input requires matching transformed projections"
             )
         projections = (self.w1, self.w3, self.w2)
         if (
@@ -715,6 +755,51 @@ class Expert(nn.Module):
                 up = project_quantized(self.w3, inp)
             else:
                 gate, up = mx.split(pair, 2, axis=-1)
+        elif gu is not None:
+            if sorted_indices and indices is not None:
+                if not input_prepared and x.size:
+                    x = transforms.prepare_bound(gu, x)
+                    input_prepared = True
+                pair = self.w1._sorted_blocks(
+                    x, indices, self.w1._keep(), self.w3, prepared=input_prepared
+                )
+            if pair is None:
+                if input_prepared:
+                    gate = (
+                        self.w1._call_prepared(x)
+                        if indices is None
+                        else self.w1._call_prepared(
+                            x, indices, sorted_indices=sorted_indices
+                        )
+                    )
+                    up = (
+                        self.w3._call_prepared(x)
+                        if indices is None
+                        else self.w3._call_prepared(
+                            x, indices, sorted_indices=sorted_indices
+                        )
+                    )
+                else:
+                    gate = project(self.w1, x)
+                    up = project(self.w3, x)
+            else:
+                limit = self._limit if self._limit else None
+                if (
+                    dn is not None
+                    and dn[0].apply_split_swiglu is not None
+                    and pair.size
+                    and (limit is None or (math.isfinite(limit) and limit > 0))
+                ):
+                    y = dn[0].apply_split_swiglu(pair, *dn[1], limit=limit)
+                    if y is not None:
+                        if weights is not None:
+                            y = (y * weights[..., None, None]).astype(dtype)
+                        elif y.dtype != dtype:
+                            y = y.astype(dtype)
+                        return self.w2._call_prepared(
+                            y, indices, sorted_indices=sorted_indices
+                        )
+                gate, up = mx.split(pair, 2, axis=-1)
         else:
             gate = project(self.w1, x)
             up = project(self.w3, x)
@@ -808,16 +893,35 @@ class MoE(nn.Module):
                 else None
             )
             if routed is None:
-                selected = routed_input.reshape(-1, x.shape[-1])[order // shape[-1]][
-                    :, None, :
-                ]
-                routed = self.experts(
-                    selected,
-                    flat[order],
-                    weights.reshape(-1)[order],
-                    sorted_indices=True,
-                    input_quantized=routed_quantized,
+                gu = (
+                    self.experts._transform_plan()[0]
+                    if isinstance(self.experts, Expert)
+                    else None
                 )
+                prepared = gu is not None and routed_input.size > 0
+                src = (
+                    transforms.prepare_bound(gu, routed_input)
+                    if prepared
+                    else routed_input
+                )
+                selected = src.reshape(-1, x.shape[-1])[order // shape[-1]][:, None, :]
+                if prepared:
+                    routed = self.experts(
+                        selected,
+                        flat[order],
+                        weights.reshape(-1)[order],
+                        sorted_indices=True,
+                        input_quantized=routed_quantized,
+                        input_prepared=True,
+                    )
+                else:
+                    routed = self.experts(
+                        selected,
+                        flat[order],
+                        weights.reshape(-1)[order],
+                        sorted_indices=True,
+                        input_quantized=routed_quantized,
+                    )
             shared = shared_expert_a8(self.shared_experts, x) if a8 else None
             if shared is None:
                 shared = self.shared_experts(

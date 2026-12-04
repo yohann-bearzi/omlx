@@ -1604,3 +1604,64 @@ def test_sorted_blocks_routes_and_warms_open_upper_tail(monkeypatch):
             mx.eval(out)
             assert out.shape == (72, 1, n)
             assert kernels.proof_count() == before
+
+
+def test_oqh_sorted_gather_passes_table_group_128_in_warm_and_route(monkeypatch):
+    from omlx.formats import oqh, tuning
+
+    fmt = oqh.OQH
+    k, n, experts = 256, 64, 4
+    layout = fmt.layout(k, n, 3, 0)
+    tensors = {
+        "weight": mx.zeros((experts, *layout["weight"][0]), mx.uint32),
+        "rscale": mx.ones((experts, *layout["rscale"][0]), mx.bfloat16),
+        "oqh_signs": mx.ones(layout["oqh_signs"][0], mx.bfloat16),
+    }
+    policy = tuning.DenseTilePolicy("steel", 8, 32, 64, 1, 2, sched="seg")
+    warm_groups = []
+    route_groups = []
+
+    monkeypatch.setattr(
+        tuning,
+        "row_bounds",
+        lambda route, **kw: (1024,) if route == "sorted_gather" else (),
+    )
+    monkeypatch.setattr(
+        "omlx.formats.linear.kernels.warm", lambda instances: (_Future(),)
+    )
+    monkeypatch.setattr(
+        "omlx.formats.linear.kernels.warm_proofs", lambda tasks: (_Future(),)
+    )
+
+    def spy_warm(route, face, **kw):
+        if route == "sorted_gather":
+            warm_groups.append(kw["group"])
+            return policy if kw["group"] == 128 else None
+        return None
+
+    monkeypatch.setattr(tuning, "lookup", spy_warm)
+    with testing.verified("deepseek_v41"):
+        warm_layer(
+            FormatSwitchLinear,
+            fmt,
+            3,
+            0,
+            k,
+            tensors,
+            layout,
+            dtypes=(mx.bfloat16,),
+        )
+    assert warm_groups and set(warm_groups) == {128}
+
+    def spy_route(route, face, **kw):
+        if route == "sorted_gather":
+            route_groups.append(kw["group"])
+            return policy if kw["group"] == 128 else None
+        return None
+
+    monkeypatch.setattr(tuning, "lookup", spy_route)
+    with testing.verified("deepseek_v41"):
+        layer = FormatSwitchLinear(fmt, 3, 0, k, dict(tensors))
+        route = layer._block_route(layer._keep(), mx.bfloat16, 16)
+    assert route_groups and set(route_groups) == {128}
+    assert route is not None and route[1] == policy
