@@ -9,7 +9,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import pytest
-from test_deepseek_v41 import write_checkpoint
+from test_deepseek_v41 import write_affine_checkpoint, write_checkpoint
 
 from omlx import formats
 from omlx.formats import FormatRefusedError, QuantFormat, testing
@@ -521,6 +521,77 @@ def test_mtp_warm_uses_topk_fallback(tmp_path, monkeypatch):
     assert draft_w1_ex and backbone_w1_ex
     assert all(explicit[k] == (1,) for k in draft_w1_ex)
     assert all(explicit[k] == (1, 2) for k in backbone_w1_ex)
+
+
+def test_v41_quant_format_ignores_moe_offload_and_loads_resident(tmp_path):
+    builtin_ckpt = _write_converted_mixed_checkpoint(
+        tmp_path / "builtin", include_toy=False
+    )
+    cfg = json.loads((builtin_ckpt / "config.json").read_text())
+    cfg["omlx_quant_formats"] = {"mxfp4": {"contract": 1, "record": {}}}
+    (builtin_ckpt / "config.json").write_text(json.dumps(cfg))
+    model, _ = load(
+        builtin_ckpt,
+        engram_ssd_offload=True,
+        moe_expert_offload_resident_fraction=0.5,
+    )
+    try:
+        assert getattr(model, "_moe_offload_plan", None) is None
+        assert isinstance(
+            model.language_model.layers[0].ffn.experts.w1, V41FormatSwitchLinear
+        )
+    finally:
+        model.close()
+
+    plugin_ckpt = _write_converted_mixed_checkpoint(
+        tmp_path / "plugin", include_toy=True
+    )
+    with _registered(_ToyV41Format()), testing.verified("deepseek_v41"):
+        model, _ = load(
+            plugin_ckpt,
+            engram_ssd_offload=True,
+            moe_expert_offload_resident_fraction=0.5,
+        )
+        try:
+            assert getattr(model, "_moe_offload_plan", None) is None
+            assert isinstance(
+                model.language_model.layers[0].ffn.experts.w1, V41FormatSwitchLinear
+            )
+        finally:
+            model.close()
+
+    mtp_root = tmp_path / "mtp"
+    mtp_root.mkdir()
+    mtp_ckpt, _ = write_affine_checkpoint(
+        mtp_root,
+        vision=False,
+        preserve_mtp=True,
+        n_mtp_layers=1,
+        dspark_block_size=3,
+        dspark_noise_token_id=2,
+        dspark_target_layer_ids=(0, 1, 2),
+        n_activated_experts=2,
+        dspark_n_routed_experts=4,
+        dspark_n_activated_experts=2,
+        dspark_markov_rank=32,
+    )
+    mtp_cfg = json.loads((mtp_ckpt / "config.json").read_text())
+    mtp_cfg["omlx_quant_formats"] = {"affine": {"contract": 1, "record": {}}}
+    (mtp_ckpt / "config.json").write_text(json.dumps(mtp_cfg))
+    model, _ = load(
+        mtp_ckpt,
+        engram_ssd_offload=True,
+        preserve_mtp=True,
+        moe_expert_offload_resident_fraction=0.5,
+    )
+    try:
+        assert getattr(model, "_moe_offload_plan", None) is None
+        assert model.config.preserve_mtp is True
+        assert isinstance(
+            model.language_model.layers[0].ffn.experts.w1, V41FormatSwitchLinear
+        )
+    finally:
+        model.close()
 
 
 def test_deepseek_v41_load_refuses_non_dict_config(tmp_path):

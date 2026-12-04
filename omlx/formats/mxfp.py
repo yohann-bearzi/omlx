@@ -256,7 +256,7 @@ __attribute__((noinline))
 float tile_slow(float w, uchar slow) {
   if (slow == 2) return w * float(1u << SHIFT);
   uint raw = as_type<uint>(w), mag = raw & 0x7fffffffu;
-  if (mag > 0x7f800000u) return w;
+  if (mag >= 0x7f800000u) return w;
   // At 2^-110 one ULP is 2^16 times the smallest FP32 subnormal.
   constexpr float floor = 0x1p-110f;
   uint normal = mag - (16u << 23);

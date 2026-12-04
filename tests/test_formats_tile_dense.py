@@ -646,6 +646,20 @@ def test_packed_wide_matches_exact_mxfp8_and_affine_faces(rows, bm, wm, wn):
     assert mx.allclose(aff_got, ref, rtol=1e-2, atol=1e-2)
 
 
+def test_packed_wide_preserves_inf_with_tiny_mxfp8_scale():
+    policy = DenseTilePolicy("steel", 2, 4, 32, 2, 1, sched="packed_wide")
+    w = mx.full((32, 128), 0x38383838, mx.uint32)
+    sc = mx.zeros((32, 16), mx.uint8)
+    x = mx.zeros((2, 512), mx.bfloat16)
+    x[0, 0] = float("inf")
+    x[1, 0] = float("-inf")
+    y = tile_dense._launch(
+        tile_dense._kernel(mxfp._tile(8), policy), policy, x, (w, sc)
+    )
+    assert mx.all(mx.isposinf(y[0])).item()
+    assert mx.all(mx.isneginf(y[1])).item()
+
+
 @pytest.mark.parametrize("rows,bm,bn,wm", [(8, 8, 16, 4), (16, 16, 8, 16)])
 def test_packed_register_fp32_matches_mxfp8_and_affine(rows, bm, bn, wm):
     k, n = 512, 32

@@ -308,6 +308,11 @@ def load(
             if not source_checkpoint and preserve_mtp != config.preserve_mtp:
                 raise ValueError("Converted checkpoint MTP layout cannot be overridden")
             config.preserve_mtp = bool(preserve_mtp)
+        if (
+            moe_expert_offload_resident_fraction is not None
+            and _format_mode(raw) is not None
+        ):
+            moe_expert_offload_resident_fraction = None
         if moe_expert_offload_resident_fraction is not None:
             from ..mlx_lm_mtp import is_mtp_active
 
