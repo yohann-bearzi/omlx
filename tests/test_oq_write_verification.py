@@ -2,6 +2,7 @@
 """A format write must verify the bytes it will publish."""
 
 import contextvars
+import functools
 import json
 from pathlib import Path
 
@@ -452,6 +453,7 @@ def test_non_dict_config_reaches_lm_refusal_path(
     [
         '[{"omlx_quant_formats": {"toy": {}}}]',
         "[]",
+        "[1]",
         "null",
         "42",
         "3.14",
@@ -500,7 +502,15 @@ def test_non_dict_config_reaches_format_refusal_under_lm_wrappers(
     if wrapper == "deepseek_v4":
         lm_utils.load_model = utils_patch._build_patched_load_model()
     elif wrapper == "k2_horizon":
+        inner = lm_utils.load_model
+
+        def target(*args, **kwargs):
+            return inner(*args, **kwargs)
+
+        functools.update_wrapper(target, inner, updated=())
+        lm_utils.load_model = target
         k2.apply_checkpoint_patch()
+        assert lm_utils.load_model is not target
 
     output = tmp_path / "lm"
     output.mkdir()
@@ -514,6 +524,158 @@ def test_non_dict_config_reaches_format_refusal_under_lm_wrappers(
     assert "0.omlx_quant_formats" in (output / "VERIFY-FAILED.txt").read_text()
     record = json.loads((output / "config.json").read_text())["omlx_verification"]
     assert record["verified"] is False
+
+
+def test_lm_wrappers_delegate_non_dict_config_with_all_args(tmp_path, monkeypatch):
+    import mlx_lm.utils as lm_utils
+
+    from omlx.patches.deepseek_v4 import utils_patch
+    from omlx.patches.k2_horizon import checkpoint as k2
+
+    calls = []
+    sentinel = object()
+
+    def stub_load_model(*args, **kwargs):
+        calls.append((args, kwargs))
+        return sentinel
+
+    def custom_classes(cfg):
+        return None
+
+    monkeypatch.setattr(lm_utils, "load_config", lambda path, *a, **kw: ["bad"])
+    monkeypatch.setattr(lm_utils, "load_model", stub_load_model)
+    monkeypatch.setattr(lm_utils, "load_tokenizer", lm_utils.load_tokenizer)
+
+    v4_load = utils_patch._build_patched_load_model()
+    assert (
+        v4_load(
+            tmp_path,
+            lazy=True,
+            strict=True,
+            model_config={"k": 1},
+            get_model_classes=custom_classes,
+            trust_remote_code=True,
+        )
+        is sentinel
+    )
+    assert (
+        v4_load(
+            tmp_path,
+            lazy=False,
+            strict=False,
+            model_config={"k": 2},
+            get_model_classes=custom_classes,
+            trust_remote_code=False,
+        )
+        is sentinel
+    )
+    assert calls == [
+        (
+            (tmp_path,),
+            {
+                "lazy": True,
+                "strict": True,
+                "model_config": {"k": 1},
+                "get_model_classes": custom_classes,
+                "trust_remote_code": True,
+            },
+        ),
+        (
+            (tmp_path,),
+            {
+                "lazy": False,
+                "strict": False,
+                "model_config": {"k": 2},
+                "get_model_classes": custom_classes,
+                "trust_remote_code": False,
+            },
+        ),
+    ]
+
+    calls.clear()
+    k2.apply_checkpoint_patch()
+    assert lm_utils.load_model is not stub_load_model
+    model_path_str = str(tmp_path)
+    assert (
+        lm_utils.load_model(
+            model_path_str,
+            True,
+            strict=False,
+            model_config={"k": 3},
+        )
+        is sentinel
+    )
+    assert len(calls) == 1
+    assert calls[0][0] == (model_path_str, True)
+    assert calls[0][0][0] is model_path_str
+    assert calls[0][1] == {"strict": False, "model_config": {"k": 3}}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '[{"omlx_quant_formats": {"toy": {}}}]',
+        "[]",
+        "[1]",
+        "null",
+        "42",
+        "3.14",
+        "true",
+        '"bad"',
+    ],
+)
+def test_non_dict_config_passes_vlm_contexts_to_refusal(tmp_path, monkeypatch, raw):
+    from contextlib import contextmanager, nullcontext
+
+    import mlx_vlm.utils as vlm_utils
+
+    from omlx import oq, oq_verify
+
+    output = tmp_path / "vlm"
+    output.mkdir()
+    (output / "config.json").write_text(raw)
+
+    @contextmanager
+    def force_vlm(path, config, **kwargs):
+        yield True
+
+    def refuse(path, *args, **kwargs):
+        assert vlm_utils.load_config(path) == json.loads(raw)
+        raise ValueError("vlm loader refused non-dict config")
+
+    monkeypatch.setattr(oq, "_calibration_patches", force_vlm)
+    monkeypatch.setattr(oq, "_load_globals_kept", lambda config: nullcontext())
+    monkeypatch.setattr(oq, "_on_mlx_thread", lambda run: run())
+    monkeypatch.setattr(vlm_utils, "load_config", lambda p, **kw: json.loads(raw))
+    monkeypatch.setattr(vlm_utils, "load_model", refuse)
+    with pytest.raises(ValueError, match="vlm loader refused non-dict config"):
+        oq_verify.verify_written_format_checkpoint(output)
+    assert (
+        "vlm loader refused non-dict config"
+        in (output / "VERIFY-FAILED.txt").read_text()
+    )
+    record = json.loads((output / "config.json").read_text())["omlx_verification"]
+    assert record["verified"] is False
+
+
+@pytest.mark.parametrize("raw", ["[]", "[1]", "null", "42", "3.14", "true", '"bad"'])
+def test_oq_calibration_helpers_handle_non_dict_config(tmp_path, raw):
+    from omlx import oq
+
+    (tmp_path / "config.json").write_text(raw)
+    (tmp_path / "mtp").mkdir()
+    (tmp_path / "mtp" / "model_mtp.safetensors").write_bytes(b"")
+    parsed = json.loads(raw)
+    assert oq._sensitivity_lm_config_override(parsed, tmp_path) is None
+    assert oq._is_inkling2_dir(tmp_path) is False
+    assert oq._source_weight_files(tmp_path) == []
+    with (
+        oq._load_globals_kept(parsed),
+        oq._calibration_patches(str(tmp_path), parsed, serving_routing=True) as is_vlm,
+    ):
+        assert is_vlm is False
+    with pytest.raises(ValueError, match="config.json must be a JSON object"):
+        oq._open_oq_run(str(tmp_path), tmp_path / "out", 4)
 
 
 @pytest.mark.parametrize("raw", ["[]", "null", "42", "true", '"bad"'])

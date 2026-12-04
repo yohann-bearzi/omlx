@@ -386,6 +386,18 @@ class _Checkpoint:
         """Check mlx-lm's shallow config update before it opens a weight file."""
 
         disk = self._read_config()
+        if not isinstance(disk, dict):
+            self._marked_mode()
+            supplied = _Checkpoint(self.path, config=override)
+            supplied.refuse_unverified()
+            supplied_mode = supplied._marked_mode()
+            if supplied_mode is not None:
+                _refuse_family(supplied)
+                raise _refused("config.json is not an object", supplied_mode, self)
+            self._allow_stock_switch = False
+            self.verified = False
+            self.verified_modes = frozenset()
+            return
         effective = disk | override
         recorded = self._marked_mode()
         supplied = _Checkpoint(self.path, config=effective)

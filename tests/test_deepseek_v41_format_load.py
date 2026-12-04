@@ -521,3 +521,13 @@ def test_mtp_warm_uses_topk_fallback(tmp_path, monkeypatch):
     assert draft_w1_ex and backbone_w1_ex
     assert all(explicit[k] == (1,) for k in draft_w1_ex)
     assert all(explicit[k] == (1, 2) for k in backbone_w1_ex)
+
+
+def test_deepseek_v41_load_refuses_non_dict_config(tmp_path):
+    (tmp_path / "config.json").write_text('[{"omlx_quant_formats": {"toy": {}}}]')
+    with pytest.raises(FormatRefusedError):
+        load(tmp_path)
+
+    (tmp_path / "config.json").write_text("[]")
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        load(tmp_path)

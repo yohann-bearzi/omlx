@@ -225,6 +225,8 @@ def _read_config_model_type(model_path: str | Path) -> str | None:
         data = json.loads(config_path.read_text())
     except Exception:
         return None
+    if not isinstance(data, dict):
+        return None
     model_type = data.get("model_type")
     return model_type if isinstance(model_type, str) else None
 
@@ -508,6 +510,8 @@ def _resolve_optiq_vision_sidecar(model_dir: Path) -> Path | None:
         config = json.loads(config_path.read_text())
     except Exception:
         return None
+    if not isinstance(config, dict):
+        return None
 
     optiq_vision = config.get("optiq_vision")
     if not isinstance(optiq_vision, dict):
@@ -612,7 +616,7 @@ def _vision_config_is_orphaned(model_dir: Path) -> bool:
         raw = json.loads((model_dir / "config.json").read_text())
     except Exception:
         return False
-    if raw.get("vision_config"):
+    if not isinstance(raw, dict) or raw.get("vision_config"):
         return False
     try:
         return not _has_vision_tower_weights(model_dir)
@@ -642,6 +646,8 @@ def _strip_audio_config_if_orphaned(model_dir: Path):
 
     def _patched(path, **kwargs):
         cfg = original(path, **kwargs)
+        if not isinstance(cfg, dict):
+            return cfg
 
         from ..utils.model_loading import expand_per_layer_quant_keys
 
@@ -698,6 +704,8 @@ def _strip_vision_config_if_orphaned(model_dir: Path):
 
     def _text_capable_load_config(path, **kwargs):
         cfg = original_load_config(path, **kwargs)
+        if not isinstance(cfg, dict):
+            return cfg
         # mlx-vlm's gemma4 builds a vision tower unconditionally; gemma4_unified
         # shares its language_model layout and runs without one.
         if cfg.get("model_type") == "gemma4":
@@ -884,6 +892,9 @@ def _drop_gemma4_mlx_shared_kv_extras_on_load(model_dir: Path):
     try:
         config = json.loads(config_path.read_text())
     except Exception:
+        yield
+        return
+    if not isinstance(config, dict):
         yield
         return
 

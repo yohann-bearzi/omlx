@@ -476,7 +476,9 @@ def _is_unsupported_model(model_path: Path) -> bool:
     try:
         with open(config_path) as f:
             config = json.load(f)
-    except (json.JSONDecodeError, IOError):
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict):
         return False
 
     architectures = config.get("architectures", [])
@@ -977,7 +979,9 @@ def detect_thinking_default(
     try:
         with (model_path / "config.json").open(encoding="utf-8") as config_file:
             model_config = json.load(config_file)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        model_config = {}
+    if not isinstance(model_config, dict):
         model_config = {}
     if model_config.get("model_type") == "laguna":
         return True
@@ -1050,8 +1054,10 @@ def _read_model_context_length(model_path: Path) -> int | None:
         try:
             with open(config_path, encoding="utf-8") as f:
                 model_config = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, ValueError) as e:
             logger.debug(f"Failed to read config.json for {model_path}: {e}")
+            model_config = {}
+        if not isinstance(model_config, dict):
             model_config = {}
 
         for key in _CONTEXT_LENGTH_KEYS:
@@ -1072,8 +1078,10 @@ def _read_model_context_length(model_path: Path) -> int | None:
         try:
             with open(tc_path, encoding="utf-8") as f:
                 tc = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, ValueError) as e:
             logger.debug(f"Failed to read tokenizer_config.json for {model_path}: {e}")
+            tc = {}
+        if not isinstance(tc, dict):
             tc = {}
 
         value = tc.get("model_max_length")

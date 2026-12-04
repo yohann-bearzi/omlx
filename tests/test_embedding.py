@@ -2655,3 +2655,14 @@ class TestSiglipEmbedding:
 
         with pytest.raises(ValueError, match="separately"):
             model.embed([{"text": "a red square", "image": self._uri("red")}])
+
+
+@pytest.mark.parametrize("raw", ["[]", "null", '"bad"'])
+def test_embedding_config_readers_handle_non_dict_config(tmp_path, raw):
+    from omlx.models.embedding import MLXEmbeddingModel
+
+    (tmp_path / "config.json").write_text(raw)
+    model = MLXEmbeddingModel(str(tmp_path))
+    assert model._resolve_pooling_mode() == (None, "not declared")
+    assert model._load_native() is False
+    assert model._load_mlx_vlm() is False

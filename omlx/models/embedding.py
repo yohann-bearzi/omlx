@@ -345,7 +345,11 @@ class MLXEmbeddingModel:
             try:
                 with open(cfg_path) as fh:
                     cfg = json.load(fh)
-                mode = self._pooling_mode_from_config(cfg)
+                mode = (
+                    self._pooling_mode_from_config(cfg)
+                    if isinstance(cfg, dict)
+                    else None
+                )
                 if mode:
                     return mode, str(cfg_path.relative_to(model_path))
             except (OSError, ValueError) as e:
@@ -356,7 +360,9 @@ class MLXEmbeddingModel:
         if config_path.is_file():
             try:
                 with open(config_path) as fh:
-                    haystack += " " + str(json.load(fh).get("_name_or_path", "")).lower()
+                    cfg = json.load(fh)
+                if isinstance(cfg, dict):
+                    haystack += " " + str(cfg.get("_name_or_path", "")).lower()
             except (OSError, ValueError):
                 pass
         for needle, mode in self._FAMILY_POOLING:
@@ -381,8 +387,10 @@ class MLXEmbeddingModel:
         try:
             with open(config_path) as f:
                 config_dict = json.load(f)
-        except (json.JSONDecodeError, IOError):
+        except (OSError, ValueError):
             logger.debug("Failed to read config.json, native loading skipped")
+            return False
+        if not isinstance(config_dict, dict):
             return False
 
         architectures = config_dict.get("architectures", [])
@@ -471,9 +479,12 @@ class MLXEmbeddingModel:
         model_path = Path(self.model_name)
         try:
             with open(model_path / "config.json") as fh:
-                model_type = json.load(fh).get("model_type")
+                cfg = json.load(fh)
         except (OSError, ValueError):
             return False
+        if not isinstance(cfg, dict):
+            return False
+        model_type = cfg.get("model_type")
         context_length = _MLX_VLM_EMBEDDING_CONTEXT.get(model_type)
         if context_length is None:
             return False

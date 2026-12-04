@@ -177,3 +177,17 @@ def test_router_bias_only_changes_selection():
         expected = mx.broadcast_to(mx.arange(3 - top_k, 3), indices.shape)
         assert mx.array_equal(mx.sort(indices), expected).item()
         assert mx.all(weights == scale / top_k).item()
+
+
+@pytest.mark.parametrize("raw", ["[]", "null", '"bad"'])
+def test_k2_load_tokenizer_ignores_non_dict_config(tmp_path, monkeypatch, raw):
+    from mlx_lm import utils
+
+    from omlx.patches.k2_horizon import checkpoint as k2
+
+    sentinel = object()
+    monkeypatch.setattr(utils, "load_model", utils.load_model)
+    monkeypatch.setattr(utils, "load_tokenizer", lambda *a, **kw: sentinel)
+    k2.apply_checkpoint_patch()
+    (tmp_path / "config.json").write_text(raw)
+    assert utils.load_tokenizer(tmp_path) is sentinel

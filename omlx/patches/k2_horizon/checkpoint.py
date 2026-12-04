@@ -99,10 +99,13 @@ def _patch_tokenizer(utils) -> None:
     def load_tokenizer(model_path, *args, **kwargs):
         tokenizer = original(model_path, *args, **kwargs)
         config_path = Path(model_path) / "config.json"
-        if (
-            config_path.is_file()
-            and json.loads(config_path.read_text()).get("model_type") == "k2_horizon"
-        ):
+        config = None
+        if config_path.is_file():
+            try:
+                config = json.loads(config_path.read_text())
+            except (OSError, ValueError):
+                config = None
+        if isinstance(config, dict) and config.get("model_type") == "k2_horizon":
             encode_method = tokenizer.encode
             encode = encode_method.__func__
 

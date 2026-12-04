@@ -4156,3 +4156,38 @@ def test_qwen4_pre_load_failure_raises_for_hyphenated_or_mixed_case_model_type(
         vlm_module.PreLoadPatchError, match="qwen4_exp's pre-load patches failed"
     ):
         engine._apply_pre_load_patches()
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '[{"omlx_quant_formats": {"toy": {}}}]',
+        "[]",
+        "[1]",
+        "null",
+        "42",
+        "3.14",
+        "true",
+        '"bad"',
+    ],
+)
+def test_vlm_load_helpers_ignore_non_dict_config(tmp_path, monkeypatch, raw):
+    import mlx_vlm.utils as vlm_utils
+
+    (tmp_path / "config.json").write_text(raw)
+    parsed = json.loads(raw)
+
+    assert vlm_module._read_config_model_type(tmp_path) is None
+    assert vlm_module._resolve_optiq_vision_sidecar(tmp_path) is None
+    assert vlm_module._vision_config_is_orphaned(tmp_path) is False
+    with vlm_module._drop_gemma4_mlx_shared_kv_extras_on_load(tmp_path):
+        pass
+
+    monkeypatch.setattr(vlm_utils, "load_config", lambda p, **kw: parsed)
+    with vlm_module._strip_audio_config_if_orphaned(tmp_path):
+        assert vlm_utils.load_config(tmp_path) == parsed
+
+    monkeypatch.setattr(vlm_module, "_vision_config_is_orphaned", lambda p: True)
+    with vlm_module._strip_vision_config_if_orphaned(tmp_path):
+        assert vlm_utils.load_config(tmp_path) == parsed

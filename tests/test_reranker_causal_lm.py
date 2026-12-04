@@ -1564,3 +1564,13 @@ class TestCausalLMScorePrecision:
         assert result.scores == pytest.approx(
             [0.11920292, 0.5, 0.95257413, 0.99752738], abs=1e-7
         )
+
+
+@pytest.mark.parametrize("raw", ["[]", "null", '"bad"'])
+def test_reranker_config_readers_handle_non_dict_config(tmp_path, raw):
+    (tmp_path / "config.json").write_text(raw)
+    reranker = MLXRerankerModel(str(tmp_path))
+    assert reranker._get_architecture() is None
+    assert reranker._validate_architecture() is None
+    with pytest.raises(ValueError, match="Could not read Jina reranker config"):
+        reranker._detect_jina_v35()

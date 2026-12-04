@@ -5043,3 +5043,25 @@ def test_recorded_format_non_ported_model_type_override_clears_stock_switch(
         assert ckpt.verified_modes == frozenset({"toy"})
         with pytest.raises(formats.FormatRefusedError):
             formats._may_build("affine")
+
+
+def test_apply_model_config_non_dict_disk_config(tmp_path, toy):
+    from omlx import formats
+
+    (tmp_path / "config.json").write_text("[]")
+    with mx.stream(mx.cpu), format_load.loading(tmp_path) as ckpt:
+        ckpt.apply_model_config({"omlx_mtp_sidecar": "/tmp/sidecar.safetensors"})
+        assert not ckpt._allow_stock_switch
+        assert not ckpt.verified
+        assert ckpt.verified_modes == frozenset()
+        with pytest.raises(formats.FormatRefusedError):
+            ckpt.apply_model_config({"omlx_quant_formats": {"toy": {}}})
+    with (
+        testing.verified("qwen4_exp"),
+        mx.stream(mx.cpu),
+        format_load.loading(tmp_path) as ckpt,
+        pytest.raises(formats.FormatRefusedError, match="config.json is not an object"),
+    ):
+        ckpt.apply_model_config(
+            {"model_type": "qwen4_exp", "omlx_quant_formats": {"toy": {}}}
+        )

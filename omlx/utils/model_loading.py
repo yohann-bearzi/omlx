@@ -264,6 +264,8 @@ def expand_per_layer_quant_keys(cfg: dict) -> dict:
 
     Mutates *cfg* in place and returns it for convenience.
     """
+    if not isinstance(cfg, dict):
+        return cfg
     for config_key in ("quantization", "quantization_config"):
         quant = cfg.get(config_key)
         if not isinstance(quant, dict):
@@ -634,12 +636,16 @@ def _checkpoint_has_t5_weights(model_path: str | Path) -> bool:
     return False
 
 
-def _offload_config(model_path: str | Path) -> dict:
-    """The checkpoint metadata used to validate expert-offload settings."""
+def _raw_offload_config(model_path: str | Path) -> Any:
     try:
-        config = json.loads((Path(model_path) / "config.json").read_text())
+        return json.loads((Path(model_path) / "config.json").read_text())
     except (OSError, ValueError):
         return {}
+
+
+def _offload_config(model_path: str | Path) -> dict:
+    """The checkpoint metadata used to validate expert-offload settings."""
+    config = _raw_offload_config(model_path)
     return config if isinstance(config, dict) else {}
 
 
@@ -702,7 +708,8 @@ def maybe_apply_pre_load_patches(
     # worker's pre-load both pre-load without ``for_vlm``, and a later compat
     # patch cannot replace a module sys.modules already holds. Installed
     # here for every path, before a caller can import the family module.
-    config = _offload_config(model_name)
+    raw_config = _raw_offload_config(model_name)
+    config = raw_config if isinstance(raw_config, dict) else {}
     model_type = config.get("model_type")
     if model_type == "qwen4_exp":
         from ..patches.mlx_vlm_qwen4_exp_compat import (
@@ -716,7 +723,7 @@ def maybe_apply_pre_load_patches(
         if offload:
             from ..patches.moe_offload_compat import in_quant_format
 
-            offload = not in_quant_format(config)
+            offload = not in_quant_format(raw_config)
         validate_moe_expert_offload(
             {
                 "moe_expert_offload_enabled": offload,
@@ -1640,8 +1647,11 @@ def lightning_mtp_supported(model_path: str | Path) -> bool:
         return False
     if not isinstance(config, dict):
         return False
-    quantization = config.get("quantization_config") or {}
-    if str(quantization.get("quant_method") or "").lower() == "paroquant":
+    quantization = config.get("quantization_config")
+    if (
+        isinstance(quantization, dict)
+        and str(quantization.get("quant_method") or "").lower() == "paroquant"
+    ):
         return False
     model_type = config.get("model_type")
     if model_type in INKLING2_MODEL_TYPES:
@@ -1958,8 +1968,13 @@ def maybe_load_custom_quantization(
         )
         return None
 
+    if not isinstance(config, dict):
+        return None
+
     quant_config = config.get("quantization_config")
-    quant_method = quant_config.get("quant_method") if quant_config else None
+    quant_method = (
+        quant_config.get("quant_method") if isinstance(quant_config, dict) else None
+    )
 
     if not quant_method:
         return None

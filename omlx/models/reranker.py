@@ -142,9 +142,11 @@ class MLXRerankerModel:
         try:
             with open(config_path) as f:
                 config = json.load(f)
+            if not isinstance(config, dict):
+                return None
             architectures = config.get("architectures", [])
             return architectures[0] if architectures else None
-        except (json.JSONDecodeError, IOError):
+        except (OSError, ValueError):
             return None
 
     def _detect_jina_v35(self) -> bool:
@@ -152,10 +154,12 @@ class MLXRerankerModel:
         config_path = Path(self.model_name) / "config.json"
         try:
             config = json.loads(config_path.read_text())
-        except (json.JSONDecodeError, OSError) as error:
+        except (OSError, ValueError) as error:
             raise ValueError(
                 f"Could not read Jina reranker config: {config_path}"
             ) from error
+        if not isinstance(config, dict):
+            raise ValueError(f"Could not read Jina reranker config: {config_path}")
 
         layer_types = config.get("layer_types")
         if layer_types is None:
@@ -1499,8 +1503,10 @@ class MLXRerankerModel:
         try:
             with open(config_path) as f:
                 config = json.load(f)
-        except (json.JSONDecodeError, IOError) as e:
+        except (OSError, ValueError) as e:
             logger.warning(f"Failed to read config.json: {e}")
+            return
+        if not isinstance(config, dict):
             return
 
         architectures = config.get("architectures", [])

@@ -4092,6 +4092,8 @@ def _sensitivity_lm_config_override(
     config: dict, model_path: str | Path | None = None
 ) -> dict | None:
     """Include MiMo sidecars and bypass unsupported QAT metadata during calibration."""
+    if not isinstance(config, dict):
+        return None
     if model_path is not None and config.get("model_type") in {
         "mimo_v2",
         "mimo_v2_flash",
@@ -4099,9 +4101,14 @@ def _sensitivity_lm_config_override(
         sidecar = Path(model_path) / "mtp" / "model_mtp.safetensors"
         if sidecar.is_file():
             return {"omlx_mtp_sidecar": str(sidecar)}
+    text_config = config.get("text_config")
     for qc in (
         config.get("quantization_config"),
-        config.get("text_config", {}).get("quantization_config"),
+        (
+            text_config.get("quantization_config")
+            if isinstance(text_config, dict)
+            else None
+        ),
     ):
         if _is_qat_unquantized_config(qc):
             return {"quantization_config": None}
@@ -4520,7 +4527,7 @@ def _is_inkling2_dir(path: str | Path) -> bool:
         config = json.loads((Path(path) / "config.json").read_text())
     except (OSError, ValueError):
         return False
-    return inkling2_layout.is_inkling2(config)
+    return isinstance(config, dict) and inkling2_layout.is_inkling2(config)
 
 
 def _source_weight_files(model_path: str | Path) -> list[Path]:
@@ -4534,8 +4541,14 @@ def _source_weight_files(model_path: str | Path) -> list[Path]:
         files = [f for f in files if not inkling2_layout.is_draft_file(f)]
     sidecar = source / "mtp" / "model_mtp.safetensors"
     if sidecar.is_file():
-        config = json.loads((source / "config.json").read_text())
-        if config.get("model_type") in {"mimo_v2", "mimo_v2_flash"}:
+        try:
+            config = json.loads((source / "config.json").read_text())
+        except (OSError, ValueError):
+            config = None
+        if isinstance(config, dict) and config.get("model_type") in {
+            "mimo_v2",
+            "mimo_v2_flash",
+        }:
             files.append(sidecar)
     return files
 
@@ -8248,6 +8261,8 @@ def _open_oq_run(
     config_path = source / "config.json"
     with open(config_path) as f:
         config = json.load(f)
+    if not isinstance(config, dict):
+        raise ValueError(f"config.json must be a JSON object: {config_path}")
     normalized_model_type = str(config.get("model_type", "")).lower().replace("-", "_")
     mimo_multimodal = (
         normalized_model_type in {"mimo_v2", "mimo_v2_flash"}
@@ -14176,6 +14191,8 @@ def _load_globals_kept(config: dict):
     for module_name, _ in _LOAD_GLOBALS:
         if module_name.startswith("omlx."):
             importlib.import_module(module_name)
+    if not isinstance(config, dict):
+        config = {}
     if _is_qwen4_exp_config(config):
         from omlx.patches.mlx_vlm_qwen4_exp_compat import (
             apply_mlx_vlm_qwen4_exp_compat_patch,
@@ -14392,6 +14409,8 @@ def _calibration_patches(
         maybe_apply_pre_load_patches,
     )
 
+    if not isinstance(config, dict):
+        config = {}
     if walk is None and not serving_routing:
         is_vlm = _is_vlm_load(config)
     else:

@@ -203,6 +203,21 @@ class TestNoDispatch:
         )
         assert maybe_load_custom_quantization(path, is_vlm=False) is None
 
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            '[{"omlx_quant_formats": {"toy": {}}}]',
+            "[]",
+            "null",
+            "42",
+            '"bad"',
+            '{"quantization_config": ["bad"]}',
+        ],
+    )
+    def test_non_dict_config_returns_none(self, tmp_path, raw):
+        path = _write_config(tmp_path, raw)
+        assert maybe_load_custom_quantization(path, is_vlm=False) is None
+
 
 def _install_paroquant_stub(monkeypatch, load_impl):
     """Register a minimal paroquant.inference.backends.mlx.load stub."""
@@ -1552,3 +1567,28 @@ def test_maybe_apply_pre_load_patches_offload_non_dict_config(tmp_path, raw, mat
     else:
         with pytest.raises(ValueError, match=match):
             maybe_apply_pre_load_patches(path, model_settings=settings)
+
+
+def test_maybe_apply_pre_load_patches_offload_non_dict_format_with_dflash(tmp_path):
+    from omlx.patches.moe_offload_compat import (
+        IN_QUANT_FORMAT,
+        moe_offload_compatibility,
+    )
+
+    path = _write_config(tmp_path, '[{"omlx_quant_formats": {"toy": {}}}]')
+    settings = types.SimpleNamespace(
+        moe_expert_offload_enabled=True, dflash_enabled=True
+    )
+    assert maybe_apply_pre_load_patches(path, model_settings=settings) is None
+    assert moe_offload_compatibility(path) == (False, IN_QUANT_FORMAT)
+
+
+@pytest.mark.parametrize("raw", ["[]", "null", "42", '"bad"'])
+def test_expand_per_layer_quant_keys_ignores_non_dict_config(raw):
+    value = json.loads(raw)
+    assert model_loading.expand_per_layer_quant_keys(value) is value
+
+
+def test_lightning_mtp_supported_handles_non_dict_quantization_config(tmp_path):
+    path = _write_config(tmp_path, '{"quantization_config": ["bad"]}')
+    assert model_loading.lightning_mtp_supported(path) is False

@@ -2975,3 +2975,19 @@ def test_splash_package_is_skipped_with_its_replacement(tmp_path, caplog):
 
     assert discover_models(tmp_path, tmp_path / "gguf") == {}
     assert "mlx-community/Qwen3.8-27B-4bit holds the same weights" in caplog.text
+
+
+@pytest.mark.parametrize("raw", ["[]", "[1]", "null", "42", "3.14", "true", '"bad"'])
+def test_non_dict_config_discovery_helpers_return_safe_defaults(tmp_path, raw):
+    from omlx.model_discovery import detect_thinking_default
+
+    (tmp_path / "config.json").write_text(raw)
+    (tmp_path / "tokenizer_config.json").write_text(raw)
+    assert _is_unsupported_model(tmp_path) is False
+    assert (
+        detect_thinking_default(
+            tmp_path, template_text="{% if enable_thinking %}T{% else %}F{% endif %}"
+        )
+        is False
+    )
+    assert _read_model_context_length(tmp_path) is None

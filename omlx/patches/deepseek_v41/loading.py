@@ -228,9 +228,12 @@ def load(
     if (
         stage is not None
         or tensor is not None
+        or not isinstance(raw, dict)
         or (raw.get("model_type") != "deepseek_v41" and "omlx_deepseek_v41" not in raw)
     ):
         refuse_format_checkpoint(path, "DeepSeek V4.1", config=raw)
+    if not isinstance(raw, dict):
+        raise ValueError(f"DeepSeek V4.1 config.json must be a JSON object: {path}")
     format_spec = raw.get("omlx_deepseek_v41")
     if format_spec is not None and format_spec.get("version") != 1:
         raise ValueError("Unsupported DeepSeek V4.1 converted checkpoint version")
