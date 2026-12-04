@@ -3575,3 +3575,46 @@ def test_sorted_gather_nax_register_requires_eight_simdgroups():
         )
         assert valid.is_legal(face, 5120, 2304, 1536, m5, mx.bfloat16)
         assert not invalid.is_legal(face, 5120, 2304, 1536, m5, mx.bfloat16)
+
+
+def test_sorted_gather_nax_register_rejects_bm_above_16():
+    face = affine.tile_face(3, 64, mx.bfloat16)
+    m5 = "applegpu_g17s_c40"
+    for sched in ("register", "register_fp32"):
+        for bm, bk in ((32, 64), (48, 64), (32, 128)):
+            policy = schema.SortedGatherPolicy(
+                "nax", bm, 32, bk, 8, 1, sched=sched, x_nreads=4, row_pad=8
+            )
+            assert not policy.is_legal(face, 5120, 2304, 1536, m5, mx.bfloat16), (
+                sched,
+                bm,
+                bk,
+            )
+
+
+def test_sorted_gather_steel_register_requires_mma_bm():
+    face = affine.tile_face(3, 64, mx.bfloat16)
+    m3u = "applegpu_g15d_c80"
+    for comp in (False, True):
+        valid = schema.SortedGatherPolicy(
+            "steel",
+            8,
+            16,
+            128,
+            2,
+            1,
+            sched="register_fp32",
+            compensated_bf16=comp,
+        )
+        invalid = schema.SortedGatherPolicy(
+            "steel",
+            4,
+            2,
+            64,
+            2,
+            1,
+            sched="register_fp32",
+            compensated_bf16=comp,
+        )
+        assert valid.is_legal(face, 5120, 2304, 1536, m3u, mx.bfloat16)
+        assert not invalid.is_legal(face, 5120, 2304, 1536, m3u, mx.bfloat16)

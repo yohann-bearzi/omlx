@@ -486,7 +486,14 @@ class SortedGatherPolicy(DenseTilePolicy):
             ("nax", "prefetch"),
         ):
             return False
-        if (self.backend, self.sched) == ("nax", "register") and self.wm != 8:
+        if (self.backend, self.sched) == ("nax", "register") and (
+            self.wm != 8 or self.bm not in (8, 16)
+        ):
+            return False
+        if (self.backend, self.sched) == (
+            "steel",
+            "register_fp32",
+        ) and self.bm not in (8, 16):
             return False
         return super().is_legal(face, k, n, m, chip, dtype)
 
