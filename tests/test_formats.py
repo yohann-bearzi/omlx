@@ -1960,3 +1960,4 @@ def test_quant_format_docs_cover_shared_tensors_transforms_and_oqh():
     ):
         assert token in overview, f"missing {token!r} in docs/quant-format-plugins.md"
     assert "def encode(self" not in overview
+    assert "qwen3_5" in overview and "one family" not in overview

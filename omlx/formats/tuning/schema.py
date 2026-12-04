@@ -486,6 +486,8 @@ class SortedGatherPolicy(DenseTilePolicy):
             ("nax", "prefetch"),
         ):
             return False
+        if (self.backend, self.sched) == ("nax", "register") and self.wm != 8:
+            return False
         return super().is_legal(face, k, n, m, chip, dtype)
 
 

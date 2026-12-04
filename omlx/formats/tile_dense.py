@@ -355,8 +355,8 @@ template <typename T>
 METAL_FUNC metal::vec<T, 8> load_activation8(const device T* p) {
   const metal::packed_ushort4 lo = *(const device metal::packed_ushort4*)p;
   const metal::packed_ushort4 hi = *(const device metal::packed_ushort4*)(p + 4);
-  const metal::vec<T, 4> vlo = metal::as_type<metal::vec<T, 4>>(metal::ushort4(lo));
-  const metal::vec<T, 4> vhi = metal::as_type<metal::vec<T, 4>>(metal::ushort4(hi));
+  const metal::vec<T, 4> vlo = as_type<metal::vec<T, 4>>(metal::ushort4(lo));
+  const metal::vec<T, 4> vhi = as_type<metal::vec<T, 4>>(metal::ushort4(hi));
   metal::vec<T, 8> out;
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < 4; ++i) {
@@ -1549,8 +1549,8 @@ METAL_FUNC vec<T, N> load_activation(const device T* p) {
 
 // An eight-code run fills one lane of a 16 x BN x 32 cooperative operation.
 // The K permutation is shared by both operands and all row fragments.
-template <typename T, int K, int BM, int BN, int BK, bool COMPENSATE,
-          int WK = 8, typename W = T, typename F>
+template <typename T, int K, int BM, int BN, int BK, int WK, bool COMPENSATE,
+          typename W = T, typename F>
 METAL_FUNC void register_tile(
     const F w, const device T* x, device T* y, int rows, int n,
     threadgroup float4* partials, uint3 group, uint sg, uint lane) {
@@ -2070,8 +2070,9 @@ METAL_FUNC void register_tile(
         for (short i = 0; i < groups; ++i)
           params[h][i] = reader.params(int(k / uint(R::GROUP)) + i);
       }
-      vec<T, 8> xs[runs_per_lane];
-      if constexpr (BM == 8) {
+      constexpr bool hoist_x = BM == 8 && BN == 16;
+      vec<T, 8> xs[hoist_x ? runs_per_lane : 1];
+      if constexpr (hoist_x) {
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < runs_per_lane; ++i) {
           xs[i] = load_activation<T, 8>(x_base[0] + kb + i * 8);
@@ -2082,8 +2083,10 @@ METAL_FUNC void register_tile(
         STEEL_PRAGMA_UNROLL
         for (short h = 0; h < 2; ++h) {
           vec<T, 8> xv;
-          if constexpr (BM == 8) {
+          if constexpr (hoist_x) {
             xv = (h == 0) ? xs[run] : vec<T, 8>(0);
+          } else if constexpr (BM == 8) {
+            xv = (h == 0) ? load_activation<T, 8>(x_base[0] + kb + run * 8) : vec<T, 8>(0);
           } else {
             xv = load_activation<T, 8>(x_base[h] + kb + run * 8);
           }
@@ -2467,22 +2470,22 @@ _NAX_SOURCE = """
         // Upstream's unaligned few-row matvec decodes weights in FP32.
         // Retain the rounding residual for that input layout.
         if constexpr (SCHED == 4) {
-          omlx_nax_dense::register_tile<T, K, BM, BN, BK, false, WM, float>(
+          omlx_nax_dense::register_tile<T, K, BM, BN, BK, WM, false, float>(
               w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
               simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         } else if constexpr (BM == 8) {
           if (rows < 8 &&
               (!__builtin_is_aligned(x, 16) || !__builtin_is_aligned(w_weight, 16))) {
-            omlx_nax_dense::register_tile<T, K, BM, BN, BK, true, WM>(
+            omlx_nax_dense::register_tile<T, K, BM, BN, BK, WM, true>(
                 w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
                 simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
           } else {
-            omlx_nax_dense::register_tile<T, K, BM, BN, BK, false, WM>(
+            omlx_nax_dense::register_tile<T, K, BM, BN, BK, WM, false>(
                 w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
                 simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
           }
         } else {
-          omlx_nax_dense::register_tile<T, K, BM, BN, BK, false, WM>(
+          omlx_nax_dense::register_tile<T, K, BM, BN, BK, WM, false>(
               w, x, y, rows, int(w_weight_shape[0]), partials, threadgroup_position_in_grid,
               simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         }

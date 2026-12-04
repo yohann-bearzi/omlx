@@ -312,7 +312,7 @@ _BLOCK_PREFETCH = """
 
 _BLOCK_REGISTER_TEMPLATE = """
     threadgroup float4 partials[8 * BM * (BN / 4)];
-    omlx_nax_dense::register_tile<T, K, BM, BN, BK, RESIDUAL>(
+    omlx_nax_dense::register_tile<T, K, BM, BN, BK, 8, RESIDUAL>(
         matrix, xp, yp, desc.z, N * MATRICES, partials, gid, sg, lane);
 """
 

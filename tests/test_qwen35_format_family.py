@@ -645,3 +645,19 @@ def test_ported_skips_decision_probe_for_unported_family(tmp_path, monkeypatch):
 
     monkeypatch.setattr(format_load, "decision_kind", fail_probe)
     assert format_load._ported(format_load._Checkpoint(tmp_path)) is False
+
+
+def test_decision_kind_handles_unhashable_model_type(tmp_path):
+    cfg = {
+        "model_type": ["bad"],
+        "text_config": {"model_type": "llama"},
+        "omlx_quant_formats": {"toy": {}},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(formats.FormatRefusedError, match="untyped"):
+        format_load.check_engine_loader(tmp_path, "batched")
+    with (
+        pytest.raises(formats.FormatRefusedError, match="untyped"),
+        format_load.loading(tmp_path),
+    ):
+        pass

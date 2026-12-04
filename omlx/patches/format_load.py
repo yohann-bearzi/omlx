@@ -1120,7 +1120,7 @@ def _decision_kind(path: Path, config: dict):
     model_type = _family_name(config.get("model_type"))
     normalized = (
         {**config, "model_type": model_type}
-        if model_type is not None and model_type != config.get("model_type")
+        if model_type != config.get("model_type")
         else config
     )
     return decision_kind(path, normalized, use_name_hint=False)

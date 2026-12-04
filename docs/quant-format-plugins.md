@@ -121,7 +121,7 @@ myformat = "my_package:FORMAT"
 
 On the interface now:
 
-- oQ writes, and oMLX loads, format checkpoints for one family: `qwen4_exp` (Qwen3.8 Flash-Next). Tests can mark tiny checkpoints of other families as verified with `testing.verified`.
+- oQ writes, and oMLX loads, format checkpoints for two verified families: `qwen4_exp` (Qwen3.8 Flash-Next) and dense `qwen3_5` (Qwen3.8-27B). Tests can mark tiny checkpoints of other families as verified with `testing.verified`.
 - The first real checkpoint is Qwen3.8 Flash-Next with its routed experts in oQeL and the rest oQ4e: written by oQ, loaded, and measured for quality and speed (figures in the omlx-oqel README).
 - The routes in the table above. The fused routed decode takes a format's experts only when the gate+up face is exact for exactly one activation dtype; otherwise the block keeps its composed path.
 

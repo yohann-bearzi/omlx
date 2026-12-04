@@ -1474,12 +1474,7 @@ EXPECTED = {
         "getattr bits",
         "isinstance QuantizedLinear",
     ),
-    ("omlx/patches/qwen35_oq_a8.py", "_prepared_weights"): (
-        "QuantizedLinear",
-        "isinstance QuantizedLinear",
-        "read bits",
-        "read scales",
-    ),
+    ("omlx/patches/qwen35_oq_a8.py", "_prepared_weights"): ("read bits", "read scales"),
     ("omlx/patches/qwen35_oq_a8.py", "_refuse_unclassified"): (
         "QuantizedLinear",
         "getattr bits",

@@ -3049,5 +3049,9 @@ def test_dump_metal_matches_explain_small_m_steel_register_g128():
         tpl = dict(dump.launch.template)
         assert dump.route == "steel", n
         assert dump.policy_repr == exp.row_traces[0].effective_policy_repr, n
-        assert tpl["SCHED"] == 4, (n, tpl)
+        assert dump.kernel_name.startswith("omlx_steel_register_"), (
+            n,
+            dump.kernel_name,
+        )
+        assert "sched='register_fp32'" in dump.policy_repr, (n, dump.policy_repr)
         assert tpl["BM"] == 8, (n, tpl)

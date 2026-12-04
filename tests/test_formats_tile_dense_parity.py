@@ -81,7 +81,7 @@ def _dot(array: mx.array) -> str:
     return buf.getvalue()
 
 
-_DENSE_DIGEST = "109 18aca706c3aa193701afee5d761f0b16fd130eda02424c8e32c25468842a9427"
+_DENSE_DIGEST = "109 cbbafc65d9f2632249703c0d6efdbd447f70c76ee0a2a2aae852b6e66e72d5d7"
 
 
 def test_dense_skeleton_source_digest_is_pinned():
@@ -1456,7 +1456,12 @@ def _rows_17_24_shapes():
             entries = json.load(table)["entries"]
         for entry in entries:
             key = entry["key"]
-            if key.get("route") == "dense_tile" and "n" in key and "k" in key:
+            if (
+                key.get("route") == "dense_tile"
+                and key.get("face_id", "").startswith("affine_tile_")
+                and "n" in key
+                and "k" in key
+            ):
                 shapes.add((key["n"], key["k"], key["bits"], key["group"]))
     for n, k in (
         (12288, 2560),

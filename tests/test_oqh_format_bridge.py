@@ -1752,7 +1752,7 @@ def test_qwen35_plugin_admitted_and_decision_models_stay_off_oqh_bridge(tmp_path
         D3_READOUT_WEIGHTS,
     )
 
-    assert set(format_load.PORTED) == {"qwen4_exp", "qwen3_5"}
+    assert set(format_load.PORTED) == {"qwen4_exp", "qwen3_5", "deepseek_v41"}
     assert set(format_load.PLUGIN_ALLOWLIST) == {
         ("qwen4_exp", "oqel"),
         ("qwen3_5", "oqel"),
@@ -1807,8 +1807,15 @@ def test_qwen35_plugin_admitted_and_decision_models_stay_off_oqh_bridge(tmp_path
     (openjev / "config.json").write_text(json.dumps(oqh_cfg))
     (openjev / "helper" / "shim.py").write_text("")
 
+    openjev_hyphen = tmp_path / "openjev_oqh_hyphen"
+    (openjev_hyphen / "helper").mkdir(parents=True)
+    (openjev_hyphen / "config.json").write_text(
+        json.dumps({**oqh_cfg, "model_type": "Qwen3-5"})
+    )
+    (openjev_hyphen / "helper" / "shim.py").write_text("")
+
     install_load_hook()
-    for decision_dir in (clef, d3, openjev):
+    for decision_dir in (clef, d3, openjev, openjev_hyphen):
         assert format_load._ported(format_load._Checkpoint(decision_dir)) is False
         model = _StockSingle()
         with format_load.loading(decision_dir) as cp:

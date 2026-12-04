@@ -20,7 +20,6 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from ..custom_kernels.oqh import fast
-from ..model_discovery import decision_kind
 from . import format as fmt
 from . import runtime
 from .modules import from_tensors
@@ -231,7 +230,7 @@ def _swap_modules(
             and checkpoint._marked_mode() is None
             and format_load.ported_family(config)
             and _verified_format_family(config)
-            and decision_kind(checkpoint.shown, config, use_name_hint=False) is None
+            and format_load._decision_kind(checkpoint.shown, config) is None
         ):
             from .. import formats
 

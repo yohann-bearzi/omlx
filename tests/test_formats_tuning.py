@@ -670,9 +670,6 @@ def test_27b_shapes_hit_tuned_entries_on_m3u_and_m5(monkeypatch):
     tuning.register_skeleton(
         "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
     )
-    tuning.register_skeleton(
-        "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
-    )
     tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
     tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
     shapes = {
@@ -717,6 +714,12 @@ def test_27b_oqh_affine_and_row_scale_hit_tuning_tables_both_chips(monkeypatch):
     monkeypatch.setattr(tuning, "_TABLE_DIRS", [tuning._V1])
     monkeypatch.setattr(tuning, "_EXTRA_DIRS", [])
     tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_REGISTER_TEXT, variant="register_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
+    )
     tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
     tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
     tuning.reset_cache()
@@ -803,6 +806,12 @@ def test_27b_lut_profile_wildcards_match_tabled_tile_face_on_both_chips(monkeypa
     monkeypatch.setattr(tuning, "_TABLE_DIRS", [tuning._V1])
     monkeypatch.setattr(tuning, "_EXTRA_DIRS", [])
     tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_REGISTER_TEXT, variant="register_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
+    )
     tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
     tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
     tuning.reset_cache()
@@ -3544,7 +3553,7 @@ def test_compensated_splitk_is_in_the_digest(monkeypatch):
     ) == tuning.skeleton_digest("sorted_gather")
 
     monkeypatch.setattr(tuning, "_SKELETON_DIGEST", dict(_IMPORTED_SKELETONS))
-    assert tuning.skeleton_digest("dense_tile", steel_comp) == "55330bab78f9"
+    assert tuning.skeleton_digest("dense_tile", steel_comp) == "59f59091c33c"
     assert tuning.skeleton_digest("dense_tile", packed_comp) == "d4969024732e"
     assert tuning.skeleton_digest("dense_tile", steel_comp) != tuning.skeleton_digest(
         "dense_tile"
@@ -3552,3 +3561,17 @@ def test_compensated_splitk_is_in_the_digest(monkeypatch):
     assert tuning.skeleton_digest("dense_tile", packed_comp) != tuning.skeleton_digest(
         "dense_tile", packed_plain
     )
+
+
+def test_sorted_gather_nax_register_requires_eight_simdgroups():
+    face = affine.tile_face(3, 64, mx.bfloat16)
+    m5 = "applegpu_g17s_c40"
+    for sched in ("register", "register_fp32"):
+        valid = schema.SortedGatherPolicy(
+            "nax", 16, 32, 64, 8, 1, sched=sched, x_nreads=4, row_pad=8
+        )
+        invalid = schema.SortedGatherPolicy(
+            "nax", 16, 32, 64, 4, 1, sched=sched, x_nreads=4, row_pad=8
+        )
+        assert valid.is_legal(face, 5120, 2304, 1536, m5, mx.bfloat16)
+        assert not invalid.is_legal(face, 5120, 2304, 1536, m5, mx.bfloat16)

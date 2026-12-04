@@ -17,7 +17,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..formats.affine import AffineFormat
-from ..formats.linear import FormatLinear, FormatSwitchLinear
+from ..formats.linear import FormatLinear, FormatSwitchLinear, _FormatLayer
 from .m5_gather_qmm_a8 import (
     _eligible as _routed_a8_eligible,
 )
@@ -413,12 +413,10 @@ def _prepared_weights(linear: Any):
         mx.eval(*prepared)
         object.__setattr__(linear, _PREPARED_ATTR, prepared)
         return prepared
-    if not isinstance(linear, nn.QuantizedLinear) and not _is_stock_affine_layer(
-        linear
-    ):
+    if isinstance(linear, _FormatLayer) and not _is_stock_affine_layer(linear):
         raise TypeError(
-            "_prepared_weights requires nn.QuantizedLinear, PackedLinear, or "
-            f"stock affine FormatLinear, got {type(linear).__name__}"
+            "_prepared_weights requires a stock affine layer, got "
+            f"{type(linear).__name__}"
         )
     if getattr(linear, "mode", None) != "affine":
         raise TypeError(
