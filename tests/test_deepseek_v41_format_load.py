@@ -1575,7 +1575,13 @@ def test_v41_oq3h_fused_decode_and_batched_verify_supported(tmp_path, monkeypatc
                 )
                 f4, _, _ = decode_moe.fused_decode_moe_nb(ffn, x4, c, mma=True)
                 mx.eval(f1, u1, f2, per_row, u2, f4, u4)
-                assert mx.array_equal(f2, per_row).item()
+                assert (
+                    f2.shape == per_row.shape
+                    and f2.dtype == per_row.dtype
+                    and mx.array_equal(
+                        mx.view(f2, mx.uint8), mx.view(per_row, mx.uint8)
+                    ).item()
+                )
                 for got, ref in ((f1, u1), (f2, u2), (f4, u4)):
                     got_f, ref_f = got.astype(mx.float32), ref.astype(mx.float32)
                     assert mx.all(mx.isfinite(got_f)).item()

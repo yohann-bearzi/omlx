@@ -988,15 +988,16 @@ def warm_model(language_model) -> None:
                     DL._build_kernel("woa_mma", w_tiles, False, True, 1)
                     DL._build_kernel("woa_mma", w_tiles, False, False, 1)
             moe_plan = DM._plan(blk.ffn, c)
-            moe_key = (
-                moe_plan.dot_faces,
-                moe_plan.tile_faces,
-                moe_plan.rotate_x,
-                moe_plan.rotate_h,
-            )
-            if moe_key not in seen_moe:
-                seen_moe.add(moe_key)
-                DM.warm_plan(moe_plan)
+            if moe_plan is not None:
+                moe_key = (
+                    moe_plan.dot_faces,
+                    moe_plan.tile_faces,
+                    moe_plan.rotate_x,
+                    moe_plan.rotate_h,
+                )
+                if moe_key not in seen_moe:
+                    seen_moe.add(moe_key)
+                    DM.warm_plan(moe_plan)
         if "engram" in blk:
             wkv = blk.engram.wkv
             if isinstance(wkv, (QuantizedProjection, V41FormatLinear)):

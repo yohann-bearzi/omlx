@@ -1612,3 +1612,82 @@ def test_warm_model_warms_decode_moe_and_binds_rotations(monkeypatch):
         and leg_plan.rot_x is not None
         and leg_plan.rot_h is not None
     )
+
+
+def test_warm_model_handles_none_moe_plan(monkeypatch):
+    model = build(fmt="mxfp")
+    assert decode_fused.supported(model.layers[0], model._config) is not None
+    monkeypatch.setattr(decode_moe, "_plan", lambda *a: None)
+    decode_fused.warm_model(model)
+
+
+@_NEEDS_OQH
+def test_warm_model_heterogeneous_moe_key_asymmetric_rot_and_plan_invalidation(
+    monkeypatch,
+):
+    model = build(fmt="oqh")
+    c = model._config
+    ex0 = model.layers[0].ffn.experts
+    with testing.verified("deepseek_v41"):
+        for attr in ("w1", "w3", "w2"):
+            leg = getattr(ex0, attr)
+            mod = oqh_loading.format_module(
+                attr,
+                {
+                    f"{attr}.weight": leg["weight"],
+                    f"{attr}.rscale": leg["rscale"],
+                    f"{attr}.oqh_signs": leg["oqh_signs"],
+                },
+            )
+            assert isinstance(mod, FormatSwitchLinear)
+            setattr(ex0, attr, mod)
+        ex0.w3["oqh_signs"] = ex0.w1["oqh_signs"]
+    model.layers[1].ffn.experts.w2 = build(fmt="mxfp").layers[1].ffn.experts.w2
+
+    assert all(decode_fused.supported(layer, c) is not None for layer in model.layers)
+    decode_moe._kernel.cache_clear()
+    decode_fused.warm_model(model)
+    assert decode_moe._kernel.cache_info().currsize == 20
+
+    module_cache.clear_cached(model.layers[0].ffn)
+    module_cache.clear_cached(model.layers[1].ffn)
+    lazy = []
+    real_mk = mx.fast.metal_kernel
+
+    def spy_mk(*args, **kwargs):
+        name = kwargs.get("name") if "name" in kwargs else (args[0] if args else "")
+        if str(name).startswith("v41_faces_"):
+            lazy.append(str(name))
+        return real_mk(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mx.fast, "metal_kernel", spy_mk)
+        plan0 = decode_moe._plan(model.layers[0].ffn, c)
+        plan1 = decode_moe._plan(model.layers[1].ffn, c)
+        assert plan0 is not None and plan1 is not None
+        assert plan0.rot_x is not None and plan0.rot_h is not None
+        assert plan1.rot_x is not None and plan1.rot_h is None
+        rng = np.random.default_rng(79)
+        x = mx.array(
+            rng.normal(0, 0.3, (1, 1, c.dim)).astype(np.float32), mx.bfloat16
+        )
+        got, _, _ = decode_moe.fused_decode_moe(model.layers[1].ffn, x, c)
+        ref = model.layers[1].ffn(x, None)
+        mx.eval(got, ref)
+        got_f, ref_f = got.astype(mx.float32), ref.astype(mx.float32)
+        assert mx.all(mx.isfinite(got_f)).item()
+        rel = float(
+            mx.linalg.norm(got_f - ref_f) / mx.maximum(mx.linalg.norm(ref_f), 1e-6)
+        )
+        assert rel < 2e-2
+    assert lazy == []
+
+    # Re-aliasing oqh_signs on cached layer 0 ffn must invalidate _plan (depth=2).
+    new_s = -ex0.w1["oqh_signs"]
+    ex0.w1["oqh_signs"] = new_s
+    ex0.w3["oqh_signs"] = new_s
+    rebuilt = decode_moe._plan(model.layers[0].ffn, c)
+    assert rebuilt is not None and rebuilt.rot_x is not None
+    assert rebuilt.rot_x[1][0] is new_s
+    ex0.w3["oqh_signs"] = -new_s
+    assert decode_moe._plan(model.layers[0].ffn, c) is None
