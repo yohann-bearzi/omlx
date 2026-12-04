@@ -25,10 +25,13 @@ from mlx.utils import tree_flatten
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import testing
+from omlx.formats.linear import FormatSwitchLinear
 from omlx.oqh import format as oqh_format
+from omlx.oqh import loading as oqh_loading
 from omlx.oqh import quantize as oqh_quantize
 from omlx.oqh.modules import OqhSwitchLinear
-from omlx.patches.deepseek_v41 import decode_fused, gemv
+from omlx.patches import module_cache
+from omlx.patches.deepseek_v41 import decode_fused, decode_moe, gemv
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Block, Indexer, LanguageModel
@@ -1473,3 +1476,139 @@ def test_no_together():
     import inspect
 
     assert "together" not in inspect.signature(decode_fused.decode_block_nb).parameters
+
+
+@_NEEDS_OQH
+def test_warm_model_warms_decode_moe_and_binds_rotations(monkeypatch):
+    model = build(fmt="oqh")
+    c = model._config
+    # Convert layer 0 routed experts to FormatSwitchLinear(OqhFormat) while
+    # leaving layer 1 on legacy OqhSwitchLinear to cover both routes.
+    ex0 = model.layers[0].ffn.experts
+    with testing.verified("deepseek_v41"):
+        for attr in ("w1", "w3", "w2"):
+            leg = getattr(ex0, attr)
+            mod = oqh_loading.format_module(
+                attr,
+                {
+                    f"{attr}.weight": leg["weight"],
+                    f"{attr}.rscale": leg["rscale"],
+                    f"{attr}.oqh_signs": leg["oqh_signs"],
+                },
+            )
+            assert isinstance(mod, FormatSwitchLinear)
+            setattr(ex0, attr, mod)
+        ex0.w3["oqh_signs"] = ex0.w1["oqh_signs"]
+
+    assert all(decode_fused.supported(layer, c) is not None for layer in model.layers)
+
+    # warm_plan(None) is a no-op; warm_plan(plan) warms all 10 face kernels (8 without tiles).
+    decode_moe._kernel.cache_clear()
+    decode_moe.warm_plan(None)
+    assert decode_moe._kernel.cache_info().currsize == 0
+    moe_plan0 = decode_moe._plan(model.layers[0].ffn, c)
+    assert moe_plan0 is not None
+    assert moe_plan0.rot_x is not None and moe_plan0.rot_h is not None
+    assert len(moe_plan0.dot_faces) == 6
+    assert len(moe_plan0.tile_faces) == 3
+    decode_moe.warm_plan(moe_plan0)
+    assert decode_moe._kernel.cache_info().currsize == 10
+    decode_moe._kernel.cache_clear()
+    decode_moe.warm_plan(replace(moe_plan0, tile_faces=()))
+    assert decode_moe._kernel.cache_info().currsize == 8
+
+    # Clearing kernel caches on an already-planned model and calling warm_model
+    # must re-warm both decode_layer and decode_moe with zero lazy compiles.
+    decode_fused.DL.kernel.cache_clear()
+    decode_moe._kernel.cache_clear()
+    decode_fused.warm_model(model)
+    assert decode_moe._kernel.cache_info().currsize == 10
+
+    # Rebuilding layer 0's MoE plan plus running B=1 decode, B=2 decode, and
+    # B=2 R=3 verify must trigger zero lazy face kernel builds and zero per-call
+    # formats.input_transform lookups.
+    module_cache.clear_cached(model.layers[0].ffn)
+    lazy = []
+    real_mk = mx.fast.metal_kernel
+    prefixes = (
+        "v41_faces_",
+        "v41_decode_gemv_fp8",
+        "v41_decode_wqb_rope",
+        "v41_decode_woa",
+    )
+
+    def spy_mk(*args, **kwargs):
+        name = kwargs.get("name") if "name" in kwargs else (args[0] if args else "")
+        if str(name).startswith(prefixes):
+            lazy.append(str(name))
+        return real_mk(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mx.fast, "metal_kernel", spy_mk)
+        assert decode_moe._plan(model.layers[0].ffn, c) is not None
+
+        it_calls = 0
+        real_it = decode_moe.formats.input_transform
+
+        def spy_it(*args, **kwargs):
+            nonlocal it_calls
+            it_calls += 1
+            return real_it(*args, **kwargs)
+
+        mp.setattr(decode_moe.formats, "input_transform", spy_it)
+        rng = np.random.default_rng(77)
+        h1 = mx.array(
+            rng.normal(0, 0.3, (1, 1, c.hc_mult, c.dim)).astype(np.float32), mx.bfloat16
+        )
+        p1 = mx.full((1, 1, c.hc_mult), 0.25, mx.float32)
+        h2 = mx.array(
+            rng.normal(0, 0.3, (2, 1, c.hc_mult, c.dim)).astype(np.float32), mx.bfloat16
+        )
+        p2 = mx.full((2, 1, c.hc_mult), 0.25, mx.float32)
+        hv = mx.array(
+            rng.normal(0, 0.3, (2, 3, c.hc_mult, c.dim)).astype(np.float32), mx.bfloat16
+        )
+        pv = mx.full((2, 3, c.hc_mult), 0.25, mx.float32)
+        for blk in (model.layers[0], model.layers[1]):
+            o1 = decode_fused.decode_block(blk, h1, p1, DeepseekV41Cache(0), {}, 0, c)
+            o2 = decode_fused.decode_block_nb(
+                blk,
+                h2,
+                p2,
+                [DeepseekV41Cache(0), DeepseekV41Cache(0)],
+                [{}, {}],
+                [0, 0],
+                c,
+            )
+            ov = decode_fused.decode_block_verify_nb(
+                blk,
+                hv,
+                pv,
+                [DeepseekV41Cache(0), DeepseekV41Cache(0)],
+                [{}, {}],
+                [0, 0],
+                c,
+            )
+            mx.eval(*o1, *o2, *ov)
+        assert it_calls == 0
+    assert lazy == []
+
+    # Legacy OqhSwitchLinear w1/w3 mismatches (signs, block, dtype) decline _make_plan.
+    ffn1 = model.layers[1].ffn
+    orig_s3 = ffn1.experts.w3["oqh_signs"]
+    try:
+        for bad in (
+            -orig_s3,
+            orig_s3.reshape(-1, 128),
+            orig_s3.astype(mx.float16),
+        ):
+            ffn1.experts.w3.oqh_signs = bad
+            assert decode_moe._make_plan(ffn1, c.dim, c.moe_inter_dim) is None
+    finally:
+        ffn1.experts.w3.oqh_signs = orig_s3
+    leg_plan = decode_moe._make_plan(ffn1, c.dim, c.moe_inter_dim)
+    assert (
+        leg_plan is not None
+        and leg_plan.rot_x is not None
+        and leg_plan.rot_h is not None
+    )

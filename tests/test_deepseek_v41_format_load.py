@@ -12,9 +12,21 @@ import pytest
 from test_deepseek_v41 import write_affine_checkpoint, write_checkpoint
 
 from omlx import formats
-from omlx.formats import FormatRefusedError, QuantFormat, testing
-from omlx.patches import format_load
+from omlx.formats import FormatRefusedError, QuantFormat, kernels, testing
+from omlx.formats.affine import AffineFormat
+from omlx.formats.linear import FormatSwitchLinear
+from omlx.formats.mxfp import Mxfp4Format, Mxfp8Format
+from omlx.formats.oqh import OqhAffineFormat, OqhFormat
+from omlx.oqh.modules import OqhSwitchLinear
+from omlx.patches import format_load, module_cache
+from omlx.patches.deepseek_v41 import (
+    decode_fused,
+    decode_layer,
+    decode_moe,
+    gemv,
+)
 from omlx.patches.deepseek_v41 import quantization as v41_quant
+from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.loading import load
 from omlx.patches.deepseek_v41.oq import quantize
 from omlx.patches.deepseek_v41.quantization import (
@@ -1321,6 +1333,25 @@ def test_v41_oq3h_w1_w3_share_rotation_memo(
     finally:
         diff_model.close()
 
+    # Equal-value w1/w3 oqh_signs with mismatched floating dtypes must not alias.
+    dtype_ckpt = tmp_path / "oq3h_mixed_dtype_signs"
+    shutil.copytree(src_out, dtype_ckpt)
+    dtype_index = json.loads((dtype_ckpt / "model.safetensors.index.json").read_text())
+    dtype_fname = dtype_index["weight_map"][w3_key]
+    dtype_tensors = dict(mx.load(str(dtype_ckpt / dtype_fname)))
+    dtype_tensors[w3_key] = dtype_tensors[w3_key].astype(mx.float16)
+    mx.eval(list(dtype_tensors.values()))
+    mx.save_safetensors(str(dtype_ckpt / dtype_fname), dtype_tensors)
+    dtype_model, _ = load(dtype_ckpt, engram_ssd_offload=True)
+    try:
+        ex0 = dtype_model.language_model.layers[0].ffn.experts
+        assert ex0.w1["oqh_signs"] is not ex0.w3["oqh_signs"]
+        assert ex0.w1["oqh_signs"].dtype == mx.bfloat16
+        assert ex0.w3["oqh_signs"].dtype == mx.float16
+        assert mx.array_equal(ex0.w1["oqh_signs"], ex0.w3["oqh_signs"]).item()
+    finally:
+        dtype_model.close()
+
 
 def test_float_experts_refuses_placeholder_before_decode():
     from omlx.formats.linear import FormatSwitchLinear
@@ -1348,10 +1379,6 @@ def test_v41_oq3h_fused_decode_and_batched_verify_supported(tmp_path, monkeypatc
         pytest.skip("fused decode kernels are Metal-only")
 
     from omlx import oq
-    from omlx.formats.linear import FormatSwitchLinear
-    from omlx.oqh.modules import OqhSwitchLinear
-    from omlx.patches.deepseek_v41 import decode_fused, decode_moe
-    from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 
     source, _ = write_checkpoint(
         tmp_path,
@@ -1441,97 +1468,235 @@ def test_v41_oq3h_fused_decode_and_batched_verify_supported(tmp_path, monkeypatc
     cfg_path.write_text(json.dumps(cfg))
     idx_path.write_text(json.dumps(index))
 
+    format_prefixes = (
+        "omlx_format_",
+        "omlx_steel_",
+        "omlx_nax_",
+        "omlx_gather_",
+        "omlx_dense_",
+        "omlx_gqmm_",
+        "omlx_verify_",
+        "v41_faces_",
+        "v41_decode_gemv_fp8",
+        "v41_decode_wqb_rope",
+        "v41_decode_woa",
+        "v41_gemv_each_",
+    )
+
     def _verify_model(ckpt_dir, *, expect_rscale_dtype):
-        model, _ = load(ckpt_dir, engram_ssd_offload=True)
-        try:
-            lm = model.language_model
-            ex0 = lm.layers[0].ffn.experts
-            assert isinstance(ex0.w1, FormatSwitchLinear)
-            assert not isinstance(ex0.w1, OqhSwitchLinear)
-            assert ex0.w1["rscale"].dtype == expect_rscale_dtype
-            assert decode_fused.supported(lm.layers[0], lm._config) is not None
-            assert all(
-                decode_fused.supported(layer, lm._config) is not None
-                for layer in lm.layers
-            )
-
-            # Single-token and batched fused MoE match unfused MoE (exercises all
-            # four _rotate sites without compounding across 5 random layers).
-            c = lm._config
-            ffn = lm.layers[0].ffn
-            x1 = mx.random.normal((1, 1, c.dim)).astype(mx.bfloat16) * 0.5
-            f1, _, _ = decode_moe.fused_decode_moe(ffn, x1, c)
-            u1 = ffn(x1, None)
-            x2 = mx.random.normal((2, c.dim)).astype(mx.bfloat16) * 0.5
-            f2, _, _ = decode_moe.fused_decode_moe_nb(ffn, x2, c, mma=False)
-            u2 = ffn(x2[:, None, :], None).reshape(2, c.dim)
-            mx.eval(f1, u1, f2, u2)
-            for got, ref in ((f1, u1), (f2, u2)):
-                got_f, ref_f = got.astype(mx.float32), ref.astype(mx.float32)
-                assert mx.all(mx.isfinite(got_f)).item()
-                rel_l2 = float(
-                    mx.linalg.norm(got_f - ref_f)
-                    / mx.maximum(mx.linalg.norm(ref_f), 1e-6)
+        decode_layer.kernel.cache_clear()
+        decode_moe._kernel.cache_clear()
+        gemv._kernel.cache_clear()
+        with testing.fresh_proofs(), monkeypatch.context() as mp:
+            mp.setattr(kernels, "_RAW_KERNELS", {})
+            model, _ = load(ckpt_dir, engram_ssd_offload=True)
+            try:
+                lm = model.language_model
+                ex0 = lm.layers[0].ffn.experts
+                assert isinstance(ex0.w1, FormatSwitchLinear)
+                assert not isinstance(ex0.w1, OqhSwitchLinear)
+                assert ex0.w1["rscale"].dtype == expect_rscale_dtype
+                assert decode_fused.supported(lm.layers[0], lm._config) is not None
+                assert all(
+                    decode_fused.supported(layer, lm._config) is not None
+                    for layer in lm.layers
                 )
-                assert rel_l2 < 1e-2
+                assert decode_moe._kernel.cache_info().currsize > 0
 
-            # Single-token full fused decode succeeds with finite logits.
-            c_fused = lm.make_cache()
-            mx.eval(lm(mx.array([[3, 4, 5, 6]]), cache=c_fused))
-            logits_fused = lm(mx.array([[11]]), cache=c_fused)
-            mx.eval(logits_fused)
-            assert logits_fused.shape == (1, 1, c.vocab_size)
-            assert mx.all(mx.isfinite(logits_fused)).item()
+                # Re-running warm_model on already-planned layers must re-warm
+                # decode_moe (v41_faces_moe_*) as well as decode_layer.
+                if expect_rscale_dtype == mx.bfloat16:
+                    decode_layer.kernel.cache_clear()
+                    decode_moe._kernel.cache_clear()
+                    decode_fused.warm_model(lm)
+                    assert decode_moe._kernel.cache_info().currsize > 0
 
-            # Batched B=2 mtp_verify_states succeeds (previously raised ValueError).
-            c0 = lm.make_cache()
-            c1 = lm.make_cache()
-            mx.eval(lm(mx.array([[3, 4, 5, 6]]), cache=c0))
-            mx.eval(lm(mx.array([[7, 8, 9, 10]]), cache=c1))
-            assert lm.mtp_verify_rows_ok([c0, c1], 3)
-            merged = [DeepseekV41Cache.merge([a, b]) for a, b in zip(c0, c1)]
-            logits_v = lm(
-                mx.array([[11, 12, 13], [14, 15, 16]]),
-                cache=merged,
-                target_verify=True,
-            )
-            mx.eval(logits_v)
-            assert logits_v.shape == (2, 3, lm._config.vocab_size)
-            assert mx.all(mx.isfinite(logits_v)).item()
+                c = lm._config
+                ffn = lm.layers[0].ffn
+                x1 = mx.random.normal((1, 1, c.dim)).astype(mx.bfloat16) * 0.5
+                x2 = mx.random.normal((2, c.dim)).astype(mx.bfloat16) * 0.5
+                x4 = mx.random.normal((4, c.dim)).astype(mx.bfloat16) * 0.5
 
-            if expect_rscale_dtype == mx.bfloat16:
-                # Mismatched w1/w3 oqh_signs must decline the shared fused MoE plan.
-                orig_s3 = ex0.w3["oqh_signs"]
-                ex0.w3["oqh_signs"] = -orig_s3
-                try:
-                    assert decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is None
-                finally:
-                    ex0.w3["oqh_signs"] = orig_s3
-                assert decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is not None
+                # For fp16 rscale with bf16 activations, unfused FormatSwitchLinear
+                # intentionally uses _through_decode (exact_for(bf16) is False);
+                # run unfused references and prefill first, then verify zero decode()
+                # and zero lazy compiles on all fused decode/verify routes.
+                if expect_rscale_dtype != mx.bfloat16:
+                    u1 = ffn(x1, None)
+                    u2 = ffn(x2[:, None, :], None).reshape(2, c.dim)
+                    u4 = ffn(x4[:, None, :], None).reshape(4, c.dim)
+                    c_fused = lm.make_cache()
+                    mx.eval(u1, u2, u4, lm(mx.array([[3, 4, 5, 6]]), cache=c_fused))
+                    c0, c1 = lm.make_cache(), lm.make_cache()
+                    mx.eval(
+                        lm(mx.array([[3, 4, 5, 6]]), cache=c0),
+                        lm(mx.array([[7, 8, 9, 10]]), cache=c1),
+                    )
 
-                # Mixing OqhSwitchLinear w1 with FormatSwitchLinear w3 declines.
-                orig_w1 = ex0.w1
-                leg = OqhSwitchLinear(c.dim, c.moe_inter_dim, 8, orig_w1.bits, 256)
-                leg.weight = orig_w1["weight"]
-                leg.rscale = orig_w1["rscale"]
-                leg.oqh_signs = orig_w1["oqh_signs"]
-                ex0.w1 = leg
-                try:
-                    assert decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is None
-                finally:
-                    ex0.w1 = orig_w1
+                for cls in (OqhFormat, AffineFormat, Mxfp8Format, Mxfp4Format):
+                    mp.setattr(
+                        cls,
+                        "decode",
+                        lambda *a, **kw: pytest.fail(
+                            "format.decode() called after load"
+                        ),
+                    )
+                lazy_format_compiles = []
+                real_metal_kernel = mx.fast.metal_kernel
 
-                # Bias on a FormatSwitchLinear declines projection_faces and _make_plan.
-                ex0.w1["bias"] = mx.zeros((8, c.moe_inter_dim), mx.bfloat16)
-                try:
-                    assert decode_moe.projection_faces(
-                        ex0.w1, c.dim, c.moe_inter_dim
-                    ) == (None, None)
-                    assert decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is None
-                finally:
-                    ex0.w1.pop("bias")
-        finally:
-            model.close()
+                def spy_metal_kernel(*args, **kwargs):
+                    name = (
+                        kwargs.get("name")
+                        if "name" in kwargs
+                        else (args[0] if args else "")
+                    )
+                    if str(name).startswith(format_prefixes):
+                        lazy_format_compiles.append(str(name))
+                    return real_metal_kernel(*args, **kwargs)
+
+                mp.setattr(mx.fast, "metal_kernel", spy_metal_kernel)
+                proofs_after_load = kernels.proof_count()
+
+                if expect_rscale_dtype == mx.bfloat16:
+                    module_cache.clear_cached(ffn)
+                    u1 = ffn(x1, None)
+                    u2 = ffn(x2[:, None, :], None).reshape(2, c.dim)
+                    u4 = ffn(x4[:, None, :], None).reshape(4, c.dim)
+
+                # Single-token, batched non-MMA (bitwise vs per-row), and batched MMA
+                # fused MoE match unfused MoE.
+                f1, _, _ = decode_moe.fused_decode_moe(ffn, x1, c)
+                f2, _, _ = decode_moe.fused_decode_moe_nb(ffn, x2, c, mma=False)
+                per_row = mx.concatenate(
+                    [
+                        decode_moe.fused_decode_moe(ffn, row[None, None], c)[0][0]
+                        for row in x2
+                    ]
+                )
+                f4, _, _ = decode_moe.fused_decode_moe_nb(ffn, x4, c, mma=True)
+                mx.eval(f1, u1, f2, per_row, u2, f4, u4)
+                assert mx.array_equal(f2, per_row).item()
+                for got, ref in ((f1, u1), (f2, u2), (f4, u4)):
+                    got_f, ref_f = got.astype(mx.float32), ref.astype(mx.float32)
+                    assert mx.all(mx.isfinite(got_f)).item()
+                    rel_l2 = float(
+                        mx.linalg.norm(got_f - ref_f)
+                        / mx.maximum(mx.linalg.norm(ref_f), 1e-6)
+                    )
+                    assert rel_l2 < 1e-2
+
+                # Rotation callable/tensors are bound once per _Plan (zero per-call
+                # formats.input_transform lookups during decode/verify).
+                with monkeypatch.context() as rot_mp:
+                    it_calls = 0
+                    real_it = decode_moe.formats.input_transform
+
+                    def spy_it(*args, **kwargs):
+                        nonlocal it_calls
+                        it_calls += 1
+                        return real_it(*args, **kwargs)
+
+                    rot_mp.setattr(decode_moe.formats, "input_transform", spy_it)
+                    r1 = decode_moe.fused_decode_moe(ffn, x1, c)[0]
+                    r2 = decode_moe.fused_decode_moe_nb(ffn, x2, c, mma=False)[0]
+                    r4 = decode_moe.fused_decode_moe_nb(ffn, x4, c, mma=True)[0]
+                    mx.eval(r1, r2, r4)
+                    assert it_calls == 0
+
+                # Single-token full fused decode (B=1) succeeds with 0 lazy compiles.
+                if expect_rscale_dtype == mx.bfloat16:
+                    c_fused = lm.make_cache()
+                    mx.eval(lm(mx.array([[3, 4, 5, 6]]), cache=c_fused))
+                logits_fused = lm(mx.array([[11]]), cache=c_fused)
+                mx.eval(logits_fused)
+                assert logits_fused.shape == (1, 1, c.vocab_size)
+                assert mx.all(mx.isfinite(logits_fused)).item()
+
+                # Batched B=2 mtp_verify_states succeeds with 0 lazy compiles/proofs.
+                if expect_rscale_dtype == mx.bfloat16:
+                    c0 = lm.make_cache()
+                    c1 = lm.make_cache()
+                    mx.eval(lm(mx.array([[3, 4, 5, 6]]), cache=c0))
+                    mx.eval(lm(mx.array([[7, 8, 9, 10]]), cache=c1))
+                assert lm.mtp_verify_rows_ok([c0, c1], 3)
+                merged = [DeepseekV41Cache.merge([a, b]) for a, b in zip(c0, c1)]
+                logits_v = lm(
+                    mx.array([[11, 12, 13], [14, 15, 16]]),
+                    cache=merged,
+                    target_verify=True,
+                )
+                mx.eval(logits_v)
+                assert logits_v.shape == (2, 3, lm._config.vocab_size)
+                assert mx.all(mx.isfinite(logits_v)).item()
+
+                assert kernels.proof_count() == proofs_after_load
+                assert lazy_format_compiles == []
+
+                if expect_rscale_dtype == mx.bfloat16:
+                    # Mismatched w1/w3 oqh_signs must decline the shared fused MoE plan.
+                    orig_s3 = ex0.w3["oqh_signs"]
+                    ex0.w3["oqh_signs"] = -orig_s3
+                    try:
+                        assert (
+                            decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is None
+                        )
+                    finally:
+                        ex0.w3["oqh_signs"] = orig_s3
+                    assert (
+                        decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is not None
+                    )
+
+                    # Mixing OqhSwitchLinear w1 with FormatSwitchLinear w3 declines.
+                    orig_w1, orig_w3 = ex0.w1, ex0.w3
+                    leg1 = OqhSwitchLinear(c.dim, c.moe_inter_dim, 8, orig_w1.bits, 256)
+                    leg1.weight = orig_w1["weight"]
+                    leg1.rscale = orig_w1["rscale"]
+                    leg1.oqh_signs = orig_w1["oqh_signs"]
+                    ex0.w1 = leg1
+                    try:
+                        assert (
+                            decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is None
+                        )
+                    finally:
+                        ex0.w1 = orig_w1
+
+                    # Mismatched OqhSwitchLinear w1/w3 signs, block, or dtype decline.
+                    leg3 = OqhSwitchLinear(c.dim, c.moe_inter_dim, 8, orig_w3.bits, 256)
+                    leg3.weight = orig_w3["weight"]
+                    leg3.rscale = orig_w3["rscale"]
+                    ex0.w1, ex0.w3 = leg1, leg3
+                    try:
+                        for bad_signs in (
+                            -orig_w3["oqh_signs"],
+                            orig_w3["oqh_signs"].reshape(-1, 128),
+                            orig_w3["oqh_signs"].astype(mx.float16),
+                        ):
+                            leg3.oqh_signs = bad_signs
+                            assert (
+                                decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim)
+                                is None
+                            )
+                        leg3.oqh_signs = orig_w3["oqh_signs"]
+                        leg_plan = decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim)
+                        assert leg_plan is not None
+                        assert leg_plan.rot_x is not None
+                        assert leg_plan.rot_h is not None
+                    finally:
+                        ex0.w1, ex0.w3 = orig_w1, orig_w3
+
+                    # Bias on a FormatSwitchLinear declines projection_faces and _make_plan.
+                    ex0.w1["bias"] = mx.zeros((8, c.moe_inter_dim), mx.bfloat16)
+                    try:
+                        assert decode_moe.projection_faces(
+                            ex0.w1, c.dim, c.moe_inter_dim
+                        ) == (None, None)
+                        assert (
+                            decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is None
+                        )
+                    finally:
+                        ex0.w1.pop("bias")
+            finally:
+                model.close()
 
     _verify_model(out, expect_rscale_dtype=mx.bfloat16)
 
@@ -1552,3 +1717,39 @@ def test_v41_oq3h_fused_decode_and_batched_verify_supported(tmp_path, monkeypatc
         mx.eval(list(st.values()))
         mx.save_safetensors(str(fp16_out / fname), st)
     _verify_model(fp16_out, expect_rscale_dtype=mx.float16)
+
+
+def test_projection_faces_declines_non_oqh_fp16_format_switch():
+    fmt = OqhAffineFormat()
+    weight = mx.zeros((2, 64, 32), mx.uint32)
+    signs = mx.ones((2, 128), mx.bfloat16)
+    with testing.verified("deepseek_v41"):
+        fp16_sw = FormatSwitchLinear(
+            fmt,
+            4,
+            64,
+            256,
+            {
+                "weight": weight,
+                "oqh_scales": mx.ones((2, 64, 4), mx.float16),
+                "oqh_biases": mx.zeros((2, 64, 4), mx.float16),
+                "oqh_signs": signs,
+            },
+            placeholders=False,
+        )
+        bf16_sw = FormatSwitchLinear(
+            fmt,
+            4,
+            64,
+            256,
+            {
+                "weight": weight,
+                "oqh_scales": mx.ones((2, 64, 4), mx.bfloat16),
+                "oqh_biases": mx.zeros((2, 64, 4), mx.bfloat16),
+                "oqh_signs": signs,
+            },
+            placeholders=False,
+        )
+    assert decode_moe.projection_faces(fp16_sw, 256, 64) == (None, None)
+    dot, _ = decode_moe.projection_faces(bf16_sw, 256, 64)
+    assert dot is not None

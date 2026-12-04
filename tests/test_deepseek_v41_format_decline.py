@@ -122,6 +122,19 @@ def test_decode_and_engram_readers_decline_format_layers():
 
     assert decode_moe.projection_faces(lin, 64, 64) == (None, None)
     assert decode_moe.projection_faces(sw, 64, 64) == (None, None)
+    with testing.verified("deepseek_v41"):
+        mxfp_sw = FormatSwitchLinear(
+            formats.get("mxfp4"),
+            4,
+            32,
+            256,
+            {
+                "weight": mx.zeros((2, 64, 32), dtype=mx.uint32),
+                "scales": mx.full((2, 64, 8), 127, dtype=mx.uint8),
+            },
+            placeholders=False,
+        )
+    assert decode_moe.projection_faces(mxfp_sw, 256, 64) == (None, None)
     moe = language.MoE(cfg)
     moe.experts.w1 = _make_format_switch(4, 64, 256)
     moe.experts.w3 = _make_format_switch(4, 64, 256)

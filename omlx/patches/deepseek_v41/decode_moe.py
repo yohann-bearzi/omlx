@@ -466,6 +466,20 @@ def tile_header():
 
 _ROLES = ("R1", "R3", "R2", "S1", "S3", "S2")
 _UP_ROLES = ("R1", "R3", "S1", "S3")
+_WARM_DOT_SPECS = (
+    ("up", _UP_ROLES, False),
+    ("down", ("R2", "S2"), False),
+    ("up_r_nb", ("R1", "R3"), False),
+    ("down_r_nb", ("R2",), False),
+    ("up_s_nb", ("S1", "S3"), False),
+    ("down_s_nb", ("S2",), False),
+    ("up_s_nb", ("S1", "S3"), True),
+    ("down_s_nb", ("S2",), True),
+)
+_WARM_TILE_SPECS = (
+    ("up_s_nb_mma", ("S1", "S3"), False),
+    ("down_s_nb_mma", ("S2",), False),
+)
 _PLAN_LOCK = Lock()
 
 
@@ -481,6 +495,10 @@ class _Plan:
     shared_vpt: int
     rotate_x: bool
     rotate_h: bool
+    rot_x: tuple | None = None
+    rot_h: tuple | None = None
+    dot_faces: tuple = ()
+    tile_faces: tuple = ()
 
 
 @cache
@@ -636,6 +654,12 @@ def _make_plan(moe, dim, inter):
             w1, w3
         ):
             return None
+        if isinstance(w1, OqhSwitchLinear) and (
+            w1.block != w3.block
+            or w1.signs.dtype != w3.signs.dtype
+            or not mx.array_equal(w1.signs, w3.signs).item()
+        ):
+            return None
 
     def fits(found, roles):
         return table_bytes(*(found[role][0] for role in roles)) <= formats.TABLE_BYTES
@@ -654,6 +678,19 @@ def _make_plan(moe, dim, inter):
             inputs
         )
 
+    def _bind_rot(proj):
+        if isinstance(proj, OqhSwitchLinear):
+            return (proj.rotate, ())
+        tx, tensors = formats.input_transform(proj, refuse=False)
+        return (tx.apply, tensors)
+
+    has_tiles = len(tiles) == 3 and fits(tiles, ("S1", "S3"))
+    dot_faces = tuple((role, dots[role][0]) for role in _ROLES)
+    tile_faces = (
+        tuple((role, tiles[role][0]) for role in ("S1", "S3", "S2"))
+        if has_tiles
+        else ()
+    )
     gen = gpu_generation()
     return _Plan(
         (bind("up", _UP_ROLES), bind("down", ("R2", "S2"))),
@@ -667,13 +704,32 @@ def _make_plan(moe, dim, inter):
         ),
         (
             (bind("up_s_nb_mma", ("S1", "S3")), bind("down_s_nb_mma", ("S2",)))
-            if len(tiles) == 3 and fits(tiles, ("S1", "S3"))
+            if has_tiles
             else ()
         ),
         max(dots[role][0].vpt for role in ("S1", "S3", "S2")),
         rotate_x,
         rotate_h,
+        _bind_rot(moe.experts.w1) if rotate_x else None,
+        _bind_rot(moe.experts.w2) if rotate_h else None,
+        dot_faces,
+        tile_faces,
     )
+
+
+def warm_plan(plan: _Plan | None) -> None:
+    """Pre-build every face-bound MoE kernel for a fused decode plan."""
+    if plan is None:
+        return
+    dot_by_role = dict(plan.dot_faces)
+    for kind, roles, unrolled in _WARM_DOT_SPECS:
+        bindings = tuple((role, dot_by_role[role]) for role in roles)
+        _kernel(kind, bindings, plan.rotate_x, plan.rotate_h, unrolled)
+    if plan.tile_faces:
+        tile_by_role = dict(plan.tile_faces)
+        for kind, roles, unrolled in _WARM_TILE_SPECS:
+            bindings = tuple((role, tile_by_role[role]) for role in roles)
+            _kernel(kind, bindings, plan.rotate_x, plan.rotate_h, unrolled)
 
 
 def _plan(moe, config):
@@ -725,11 +781,9 @@ def _gate(moe, x, config):
     )
 
 
-def _rotate(proj, x):
-    if isinstance(proj, OqhSwitchLinear):
-        return proj.rotate(x)
-    tx, tensors = formats.input_transform(proj, refuse=False)
-    return tx.apply(x, *tensors)
+def _apply_rot(bound, x):
+    fn, args = bound
+    return fn(x, *args)
 
 
 def fused_decode_moe_nb(moe, x, config, mma=None):
@@ -758,8 +812,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
         config.n_activated_experts,
     )
     scores, xq = _gate(moe, x, config)
-    e = moe.experts
-    rot_x, rot_h = plan.rotate_x, plan.rotate_h
+    rot_h = plan.rotate_h
     limit = _const((config.swiglu_limit,))
     rps = plan.routed_rows
     threads = 32 * 32 // rps
@@ -774,7 +827,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
             xq,
             *up_inputs,
         ]
-        + ([_rotate(e.w1, x)] if rot_x else []),
+        + ([_apply_rot(plan.rot_x, x)] if plan.rot_x is not None else []),
         template=[
             ("NE", ne),
             ("TOPK", topk),
@@ -798,7 +851,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
     )[0]
     partial = down_r(
         inputs=[hq, idx, *routed_inputs]
-        + [_rotate(e.w2, h.reshape(nb * topk, inter)) for h in hb],
+        + [_apply_rot(plan.rot_h, h.reshape(nb * topk, inter)) for h in hb],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
         grid=(nb * topk * 32, dim // 4, 1),
         threadgroup=(topk * 32, 1, 1),
@@ -848,8 +901,7 @@ def fused_decode_moe(moe, x, config):
         config.n_activated_experts,
     )
     scores, xq = _gate(moe, x.reshape(1, -1), config)
-    e = moe.experts
-    rot_x, rot_h = plan.rotate_x, plan.rotate_h
+    rot_h = plan.rotate_h
     rps = plan.single_rows
     threads = 1024 // rps
     hq, idx, w, *hb = up_k(
@@ -861,7 +913,9 @@ def fused_decode_moe(moe, x, config):
             xq,
             *up_inputs,
         ]
-        + ([_rotate(e.w1, x.reshape(1, -1))] if rot_x else []),
+        + (
+            [_apply_rot(plan.rot_x, x.reshape(1, -1))] if plan.rot_x is not None else []
+        ),
         template=[
             ("NE", ne),
             ("TOPK", topk),
@@ -877,7 +931,7 @@ def fused_decode_moe(moe, x, config):
     )
     out = down_k(
         inputs=[hq, idx, *down_inputs]
-        + [_rotate(e.w2, h.reshape(topk, inter)) for h in hb],
+        + [_apply_rot(plan.rot_h, h.reshape(topk, inter)) for h in hb],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
         grid=(dim // 2 * (topk + 1) * 32, 1, 1),
         threadgroup=((topk + 1) * 32, 1, 1),
