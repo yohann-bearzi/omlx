@@ -333,16 +333,84 @@ def test_qwen35_dense_plugin_writer_and_loader_admit_oqel(tmp_path, config):
 
 
 def test_qwen35_unlisted_plugin_mode_still_refused(tmp_path, monkeypatch):
-    config = {"model_type": "qwen3_5", "omlx_quant_formats": {"oqel": {}}}
+    formats.load()
+    monkeypatch.setitem(formats._FORMATS, "example", formats.get("affine"))
+    config = {"model_type": "qwen3_5", "omlx_quant_formats": {"example": {}}}
     (tmp_path / "config.json").write_text(json.dumps(config))
-    monkeypatch.setattr(format_load, "PLUGIN_ALLOWLIST", frozenset())
     with pytest.raises(formats.FormatRefusedError, match="plugin format allowlist"):
         format_load.check_engine_loader(tmp_path, "vlm")
     with (
-        pytest.raises(formats.FormatRefusedError),
+        pytest.raises(formats.FormatRefusedError, match="plugin format allowlist"),
         format_load.loading(tmp_path),
     ):
         pass
+
+
+def test_qwen35_decision_models_refused_at_load(tmp_path):
+    from omlx.model_discovery import (
+        CLEF_HEAD_CONFIG,
+        CLEF_HEAD_WEIGHTS,
+        D3_DECISION_CONFIG,
+        D3_FORMAT_ID,
+        D3_READOUT_WEIGHTS,
+    )
+
+    q35_oqel = {"model_type": "qwen3_5", "omlx_quant_formats": {"oqel": {}}}
+
+    clef = tmp_path / "clef_oqel"
+    clef.mkdir()
+    (clef / "config.json").write_text(json.dumps(q35_oqel))
+    (clef / CLEF_HEAD_WEIGHTS).write_bytes(b"")
+    (clef / CLEF_HEAD_CONFIG).write_text("{}")
+
+    d3 = tmp_path / "d3_oqel"
+    d3.mkdir()
+    (d3 / "config.json").write_text(json.dumps(q35_oqel))
+    (d3 / D3_READOUT_WEIGHTS).write_bytes(b"")
+    (d3 / D3_DECISION_CONFIG).write_text(json.dumps({"format_id": D3_FORMAT_ID}))
+
+    openjev = tmp_path / "openjev_oqel"
+    (openjev / "helper").mkdir(parents=True)
+    (openjev / "config.json").write_text(json.dumps(q35_oqel))
+    (openjev / "helper" / "shim.py").write_text("")
+
+    openjev_hyphen = tmp_path / "openjev_hyphen_oqel"
+    (openjev_hyphen / "helper").mkdir(parents=True)
+    (openjev_hyphen / "config.json").write_text(
+        json.dumps({"model_type": "Qwen3-5", "omlx_quant_formats": {"oqel": {}}})
+    )
+    (openjev_hyphen / "helper" / "shim.py").write_text("")
+
+    for kind, decision_dir in (
+        ("clef", clef),
+        ("d3", d3),
+        ("openjev", openjev),
+        ("openjev", openjev_hyphen),
+    ):
+        for loader in ("vlm", "batched"):
+            with pytest.raises(formats.FormatRefusedError, match=f"loads no {kind}"):
+                format_load.check_engine_loader(decision_dir, loader)
+        with (
+            pytest.raises(formats.FormatRefusedError, match=f"loads no {kind}"),
+            format_load.loading(decision_dir),
+        ):
+            pass
+
+    openjev_stock = tmp_path / "openjev_hyphen_stock"
+    (openjev_stock / "helper").mkdir(parents=True)
+    (openjev_stock / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "Qwen3-5",
+                "quantization": {"bits": 4, "group_size": 64},
+            }
+        )
+    )
+    (openjev_stock / "helper" / "shim.py").write_text("")
+    assert format_load._ported(format_load._Checkpoint(openjev_stock)) is False
+    with format_load.loading(openjev_stock) as cp:
+        assert cp.verified is False
+        assert cp.verified_modes == frozenset()
 
 
 def test_qwen35_dense_oqh_uses_format_bridge_in_phase2(tmp_path):
@@ -417,12 +485,27 @@ def test_qwen35_decision_models_refused_at_write(tmp_path, monkeypatch):
     (d3 / "config.json").write_text(json.dumps(q35_cfg))
     (d3 / D3_READOUT_WEIGHTS).write_bytes(b"")
     (d3 / D3_DECISION_CONFIG).write_text(json.dumps({"format_id": D3_FORMAT_ID}))
+    openjev = tmp_path / "openjev_q35_spaces"
+    (openjev / "helper").mkdir(parents=True)
+    (openjev / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": " qwen3_5 ",
+                "quantization": {"bits": 4, "group_size": 64},
+            }
+        )
+    )
+    (openjev / "helper" / "shim.py").write_text("")
 
     # The family gate admits qwen3_5 now; the decision heads are refused by
     # the writer's native-reader check instead.
     assert oq._unverified_family(q35_cfg) is None
-    for idx, source in enumerate((clef, d3)):
-        with pytest.raises(formats.FormatRefusedError, match="native reader"):
+    for idx, (kind, source) in enumerate(
+        (("clef", clef), ("d3", d3), ("openjev", openjev))
+    ):
+        with pytest.raises(
+            formats.FormatRefusedError, match=f"writes no {kind}.*native reader"
+        ):
             oq._open_oq_run(
                 str(source),
                 str(tmp_path / f"out{idx}"),
@@ -430,6 +513,24 @@ def test_qwen35_decision_models_refused_at_write(tmp_path, monkeypatch):
                 enhanced=True,
                 quant_format=_WriteToy.mode,
             )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"model_type": "qwen3_5", "text_config": {}},
+        {"model_type": "qwen3_5", "text_config": {"model_type": " "}},
+        {"model_type": "qwen3_5_text"},
+    ],
+)
+def test_qwen35_dense_invalid_configs_refuse_oqel(tmp_path, config):
+    cfg = {**config, "omlx_quant_formats": {"oqel": {}}}
+    assert oq._unverified_family(cfg) is not None
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(formats.FormatRefusedError):
+        format_load.check_engine_loader(tmp_path, "vlm")
+    with pytest.raises(formats.FormatRefusedError), format_load.loading(tmp_path):
+        pass
 
 
 @pytest.mark.parametrize(

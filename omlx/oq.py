@@ -8265,7 +8265,9 @@ def _open_oq_run(
         config = json.load(f)
     if not isinstance(config, dict):
         raise ValueError(f"config.json must be a JSON object: {config_path}")
-    normalized_model_type = str(config.get("model_type", "")).lower().replace("-", "_")
+    normalized_model_type = (
+        str(config.get("model_type", "")).strip().lower().replace("-", "_")
+    )
     mimo_multimodal = (
         normalized_model_type in {"mimo_v2", "mimo_v2_flash"}
         and _has_vision_subconfig(config)

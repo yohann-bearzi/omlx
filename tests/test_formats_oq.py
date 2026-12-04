@@ -1601,8 +1601,8 @@ _QUOTED_FAMILIES = {
         (
             # A decision model by its model type, whatever its sidecars:
             # served as one, its loader refuses it (format_load.refuse_family).
-            "qwen3_5",
-            {"model_type": "qwen3_5"},
+            "qwen3",
+            {"model_type": "qwen3"},
             _NOT_VERIFIED,
         ),
         (
@@ -1649,7 +1649,7 @@ _QUOTED_FAMILIES = {
 def test_a_family_not_verified_is_refused(toy, tmp_path, family, config, why):
     source = tmp_path / "source"
     source.mkdir()
-    if family == "qwen3_5":
+    if family == "qwen3":
         # Clef's joint head beside it.
         for name in ("joint_head.safetensors", "joint_head_config.json"):
             (source / name).write_text("{}")
@@ -1671,7 +1671,7 @@ def test_a_family_not_verified_is_refused(toy, tmp_path, family, config, why):
     said = str(refusal.value)
     for spelled, quoted in _PAGE_FAMILY.items():
         said = said.replace(spelled, quoted)
-    quoted_spelling = config.get("model_type") in (family, "glm5", "qwen3_5")
+    quoted_spelling = config.get("model_type") in (family, "glm5", "qwen3")
     if family in _QUOTED_FAMILIES and quoted_spelling:
         assert _quoted(said)
     assert not output.exists() and toy.offered == []

@@ -128,7 +128,10 @@ def test_recorded_affine_does_not_bypass_plugin_family_gate(tmp_path, monkeypatc
         },
     )
     assert frozenset({"qwen4_exp", "qwen3_5", "deepseek_v41"}) == format_load.PORTED
-    assert frozenset({("qwen4_exp", "oqel")}) == format_load.PLUGIN_ALLOWLIST
+    assert (
+        frozenset({("qwen4_exp", "oqel"), ("qwen3_5", "oqel")})
+        == format_load.PLUGIN_ALLOWLIST
+    )
     assert not hasattr(format_load, "FORMAT_ALLOWLIST")
     for config in configs:
         (tmp_path / "config.json").write_text(json.dumps(config))

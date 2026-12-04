@@ -1504,6 +1504,14 @@ def test_memo_drop_preserves_live_entries_under_traced_concurrent_drops():
             batch_ready.wait()
             batch_done.wait()
         finished = True
+        for t in threads:
+            t.join()
+        assert not errors, f"dropper thread failed: {errors!r}"
+        entries = transforms._MEMO.entries
+        assert len(entries) == 2, f"expected the 2 live entries, got {len(entries)}"
+        assert all(e[0]() is not None for e in entries)
+        assert transforms.recall(live[0], ("live", 0)) is not None
+        assert transforms.recall(live[1], ("live", 1)) is not None
     finally:
         if not finished:
             batch_ready.abort()
@@ -1511,10 +1519,67 @@ def test_memo_drop_preserves_live_entries_under_traced_concurrent_drops():
         for t in threads:
             t.join()
         sys.setswitchinterval(old_interval)
-    assert not errors, f"dropper thread failed: {errors!r}"
-    entries = transforms._MEMO.entries
-    assert len(entries) == 2, f"expected the 2 live entries, got {len(entries)}"
-    assert all(e[0]() is not None for e in entries)
-    assert transforms.recall(live[0], ("live", 0)) is not None
-    assert transforms.recall(live[1], ("live", 1)) is not None
+        transforms.clear()
+
+
+def test_memo_drop_tolerates_concurrent_clear():
     transforms.clear()
+    rot = mx.zeros((1, 16))
+    errors: list[BaseException] = []
+    unraisables: list[BaseException] = []
+
+    def _on_unraisable(args) -> None:
+        if args.exc_value is not None:
+            unraisables.append(args.exc_value)
+
+    def _run_step(target_step: int) -> None:
+        holder: list[mx.array] = []
+        a = mx.zeros((1, 16))
+        transforms.remember(a, rot, ("clear-step", target_step))
+        holder.append(a)
+        del a
+        paused = threading.Event()
+        cleared = threading.Event()
+        step = 0
+
+        def _trace(frame, event, arg):
+            nonlocal step
+            if event == "line" and frame.f_code.co_name == "drop":
+                step += 1
+                if step == target_step:
+                    paused.set()
+                    cleared.wait(timeout=5.0)
+            return _trace
+
+        def _dropper() -> None:
+            try:
+                sys.settrace(_trace)
+                arr = holder.pop()
+                del arr
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                sys.settrace(None)
+                paused.set()
+
+        t = threading.Thread(target=_dropper)
+        t.start()
+        try:
+            assert paused.wait(timeout=5.0)
+            transforms.clear()
+        finally:
+            cleared.set()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+
+    old_hook = sys.unraisablehook
+    sys.unraisablehook = _on_unraisable
+    try:
+        for target_step in range(1, 10):
+            _run_step(target_step)
+        assert not errors, f"dropper thread failed: {errors!r}"
+        assert not unraisables, f"unraisable error in memo drop: {unraisables!r}"
+        assert len(transforms._MEMO.entries) == 0
+    finally:
+        sys.unraisablehook = old_hook
+        transforms.clear()

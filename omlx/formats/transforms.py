@@ -23,7 +23,6 @@ fails closed.
 
 from __future__ import annotations
 
-import contextlib
 import math
 import sys
 import threading
@@ -326,8 +325,10 @@ class _Memo(threading.local):
                 except IndexError:
                     continue
                 if entry[0] is ref:
-                    with contextlib.suppress(ValueError):
+                    try:
                         entries.remove(entry)
+                    except ValueError:
+                        return
                     return
 
         self.drop = drop

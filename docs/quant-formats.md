@@ -650,8 +650,8 @@ oQ refuses a format before it reads a weight:
   any spelling of its model type (lower case, `-` for `_`), the checkpoint's and its
   text model's: families quant formats have been verified with end to end. A family
   enters with the run that verifies it; two have so far, Qwen3.8 Flash-Next (`qwen4_exp`
-  with its text model `qwen4_exp_text`) and Qwen3.8-27B (`qwen3_5` with its text model
-  `qwen3_5_text`). Families mlx-lm's own code serves come back
+  with its text model `qwen4_exp_text`) and Qwen3.8-27B (`qwen3_5` alone or with its
+  text model `qwen3_5_text`). Families mlx-lm's own code serves come back
   after the proof of concept. The family is read from the config alone,
 GLM-5.3's `glm5_next` pair is not yet verified: its fused input projections decline a format layer, but its routed experts stay oQ's affine until the family port; a test marks a tiny checkpoint verified with `omlx.formats.testing.verified`. The family is read from the config alone,
   never from a directory's name; a decision model identified by its declared family,

@@ -1116,6 +1116,16 @@ def _oqh_stock_allowed(config: dict, marked_mode: str | None) -> bool:
     return oqh_loading._verified_format_family(config)
 
 
+def _decision_kind(path: Path, config: dict):
+    model_type = _family_name(config.get("model_type"))
+    normalized = (
+        {**config, "model_type": model_type}
+        if model_type is not None and model_type != config.get("model_type")
+        else config
+    )
+    return decision_kind(path, normalized, use_name_hint=False)
+
+
 def _ported(checkpoint: _Checkpoint) -> bool:
     """Whether the checkpoint's family is one the stock switch has ported."""
     if not checkpoint._allow_stock_switch or _stock_switch_suspended():
@@ -1130,7 +1140,7 @@ def _ported(checkpoint: _Checkpoint) -> bool:
         return False
     if not _oqh_stock_allowed(config, checkpoint._marked_mode()):
         return False
-    return decision_kind(checkpoint.shown, config, use_name_hint=False) is None
+    return _decision_kind(checkpoint.shown, config) is None
 
 
 def _checkpoint_modes(
@@ -1186,7 +1196,7 @@ def _refuse_family(checkpoint: _Checkpoint, mode: str | None = None) -> None:
         and not _stock_switch_suspended()
         and sharded is None
         and ported_family(config)
-        and decision_kind(checkpoint.shown, config, use_name_hint=False) is None
+        and _decision_kind(checkpoint.shown, config) is None
         and _oqh_stock_allowed(config, declared)
     )
     if mode is None and declared is None:
@@ -1230,6 +1240,14 @@ def _refuse_family(checkpoint: _Checkpoint, mode: str | None = None) -> None:
         )
         raise _refused(
             f"oMLX loads no {name} checkpoint in a quant format: {why}; "
+            "have the family verified",
+            primary,
+            checkpoint,
+        )
+    if (decision := _decision_kind(checkpoint.shown, config)) is not None:
+        raise _refused(
+            f"oMLX loads no {decision} checkpoint in a quant format: "
+            f"{oq._QUANT_FORMAT_MISREAD.get(decision, oq._NOT_VERIFIED)}; "
             "have the family verified",
             primary,
             checkpoint,
