@@ -61,7 +61,7 @@ def format_module(
     weight = weights.get(f"{prefix}.weight")
     if weight is None:
         raise ValueError(f"oQh tensor {prefix}: missing weight")
-    if weight.ndim not in (2, 3):
+    if weight.ndim not in (2, 3) or weight.size == 0:
         raise ValueError(f"oQh tensor {prefix}: invalid weight shape {weight.shape}")
     if weight.dtype != mx.uint32:
         raise ValueError(f"oQh tensor {prefix}: invalid weight dtype {weight.dtype}")
@@ -149,6 +149,12 @@ def format_module(
                 f"oQh tensor {prefix}: invalid {t_name} dtype {arr.dtype}, "
                 f"expected {exp_dtype}"
             )
+    if bias is not None and (
+        not isinstance(bias, mx.array)
+        or bias.shape != (*stack, n)
+        or not mx.issubdtype(bias.dtype, mx.floating)
+    ):
+        raise ValueError(f"oQh tensor {prefix}: invalid bias")
     layer_cls = FormatSwitchLinear if weight.ndim == 3 else FormatLinear
     return layer_cls(
         reader,

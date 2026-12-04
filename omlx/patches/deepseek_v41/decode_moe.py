@@ -31,7 +31,7 @@ import mlx.nn as nn
 
 from ... import formats
 from ...formats.kernels import Matrices, gpu_generation, table_bytes, unrolled_tile_ok
-from ...formats.linear import _FormatLayer
+from ...formats.linear import FormatSwitchLinear, _FormatLayer
 from ...oqh.modules import OqhSwitchLinear
 from ..module_cache import cached_per_module
 from .quantization import QuantizedProjection, V41FormatLinear, V41FormatSwitchLinear
@@ -552,6 +552,10 @@ def projection_faces(proj, k, n, *, with_tile=True, dtype=mx.bfloat16):
         if "bias" in proj or formats.input_transform(proj):
             return None, None
         reader = proj
+    elif isinstance(proj, FormatSwitchLinear):
+        if "bias" in proj or formats.input_transform(proj) is None:
+            return None, None
+        reader = proj
     elif isinstance(proj, (QuantizedProjection, OqhSwitchLinear)):
         reader = nn.Module()
         dict.update(reader, proj)
@@ -569,7 +573,7 @@ def projection_faces(proj, k, n, *, with_tile=True, dtype=mx.bfloat16):
         if face is None:
             return None
         if not face.exact_for(dtype):
-            if reader is proj or face.dtypes != (mx.float16,):
+            if (reader is proj and proj.mode != "oqh") or face.dtypes != (mx.float16,):
                 return None
             face = replace(face, type=face.type.replace("<T>", "<half>"))
         names = (formats.tensor_names(proj)[0], *face.tensors)
@@ -599,7 +603,13 @@ def _make_plan(moe, dim, inter):
         expert = moe.experts if role.startswith("R") else moe.shared_experts
         proj = getattr(expert, "w" + role[1], None)
         k, n = (inter, dim) if role.endswith("2") else (dim, inter)
-        rotated = isinstance(proj, OqhSwitchLinear)
+        is_fmt_rot = (
+            isinstance(proj, FormatSwitchLinear)
+            and not isinstance(proj, V41FormatSwitchLinear)
+            and "bias" not in proj
+            and formats.input_transform(proj) is not None
+        )
+        rotated = isinstance(proj, OqhSwitchLinear) or is_fmt_rot
         rotations.append(rotated)
         if not rotated and not (
             isinstance(
@@ -618,6 +628,14 @@ def _make_plan(moe, dim, inter):
     rotate_x, rotate_h = rotations[0], rotations[2]
     if rotate_x != rotations[1] or any(rotations[3:]):
         return None
+    if rotate_x:
+        w1, w3 = moe.experts.w1, moe.experts.w3
+        if isinstance(w1, OqhSwitchLinear) != isinstance(w3, OqhSwitchLinear):
+            return None
+        if isinstance(w1, FormatSwitchLinear) and not formats.transforms.same_transform(
+            w1, w3
+        ):
+            return None
 
     def fits(found, roles):
         return table_bytes(*(found[role][0] for role in roles)) <= formats.TABLE_BYTES
@@ -707,6 +725,13 @@ def _gate(moe, x, config):
     )
 
 
+def _rotate(proj, x):
+    if isinstance(proj, OqhSwitchLinear):
+        return proj.rotate(x)
+    tx, tensors = formats.input_transform(proj, refuse=False)
+    return tx.apply(x, *tensors)
+
+
 def fused_decode_moe_nb(moe, x, config, mma=None):
     """NB tokens at once. x: [NB, dim] bf16 (ffn_norm outputs). Returns [NB, dim] bf16; each
     token's result equals fused_decode_moe on that token alone, bit for bit without matrix
@@ -749,7 +774,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
             xq,
             *up_inputs,
         ]
-        + ([e.w1.rotate(x)] if rot_x else []),
+        + ([_rotate(e.w1, x)] if rot_x else []),
         template=[
             ("NE", ne),
             ("TOPK", topk),
@@ -773,7 +798,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
     )[0]
     partial = down_r(
         inputs=[hq, idx, *routed_inputs]
-        + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
+        + [_rotate(e.w2, h.reshape(nb * topk, inter)) for h in hb],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
         grid=(nb * topk * 32, dim // 4, 1),
         threadgroup=(topk * 32, 1, 1),
@@ -836,7 +861,7 @@ def fused_decode_moe(moe, x, config):
             xq,
             *up_inputs,
         ]
-        + ([e.w1.rotate(x.reshape(1, -1))] if rot_x else []),
+        + ([_rotate(e.w1, x.reshape(1, -1))] if rot_x else []),
         template=[
             ("NE", ne),
             ("TOPK", topk),
@@ -852,7 +877,7 @@ def fused_decode_moe(moe, x, config):
     )
     out = down_k(
         inputs=[hq, idx, *down_inputs]
-        + [e.w2.rotate(h.reshape(topk, inter)) for h in hb],
+        + [_rotate(e.w2, h.reshape(topk, inter)) for h in hb],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
         grid=(dim // 2 * (topk + 1) * 32, 1, 1),
         threadgroup=((topk + 1) * 32, 1, 1),

@@ -49,6 +49,7 @@ def planned_bytes(inventory, allocation, names) -> int:
 
 def float_experts(module, first: int, stop: int) -> mx.array:
     if isinstance(module, FormatSwitchLinear):
+        module.refuse_placeholders()
         shared = set(module.fmt.shared_tensors)
         sliced = {
             name: module[name] if name in shared else module[name][first:stop]

@@ -1443,6 +1443,23 @@ def test_format_module_public_validation_refuses_corrupt_tensors():
 
         base_row = {f"proj.{k}": v for k, v in row_tensors.items()}
         base_grp = {f"proj.{k}": v for k, v in grp_tensors.items()}
+        base_row_3d = {
+            "proj.weight": mx.stack([base_row["proj.weight"], base_row["proj.weight"]]),
+            "proj.rscale": mx.stack([base_row["proj.rscale"], base_row["proj.rscale"]]),
+            "proj.oqh_signs": base_row["proj.oqh_signs"],
+        }
+
+        valid_row_bias = oqh_loading.format_module(
+            "proj", {**base_row, "proj.bias": mx.zeros((64,), mx.bfloat16)}
+        )
+        assert isinstance(valid_row_bias, FormatLinear)
+        assert valid_row_bias["bias"].shape == (64,)
+
+        valid_3d_bias = oqh_loading.format_module(
+            "proj", {**base_row_3d, "proj.bias": mx.zeros((2, 64), mx.bfloat16)}
+        )
+        assert isinstance(valid_3d_bias, FormatSwitchLinear)
+        assert valid_3d_bias["bias"].shape == (2, 64)
 
         bad_cases = [
             (
@@ -1475,6 +1492,14 @@ def test_format_module_public_validation_refuses_corrupt_tensors():
                 {**base_row, "proj.weight": base_row["proj.weight"][None, None]},
             ),
             (
+                "weight_zero_experts",
+                {
+                    **base_row,
+                    "proj.weight": mx.zeros((0, 64, 24), mx.uint32),
+                    "proj.rscale": mx.zeros((0, 64), mx.bfloat16),
+                },
+            ),
+            (
                 "unsupported_bits_7",
                 {**base_row, "proj.weight": mx.zeros((64, 256 * 7 // 32), mx.uint32)},
             ),
@@ -1498,6 +1523,26 @@ def test_format_module_public_validation_refuses_corrupt_tensors():
             (
                 "biases_without_scales",
                 {**base_row, "proj.oqh_biases": base_grp["proj.oqh_biases"]},
+            ),
+            (
+                "scales_zero_last_dim",
+                {**base_grp, "proj.oqh_scales": mx.zeros((64, 0), mx.bfloat16)},
+            ),
+            (
+                "bias_wrong_shape",
+                {**base_row, "proj.bias": mx.zeros((63,), mx.bfloat16)},
+            ),
+            (
+                "bias_int32",
+                {**base_row, "proj.bias": mx.zeros((64,), mx.int32)},
+            ),
+            (
+                "bias_non_array",
+                {**base_row, "proj.bias": [0.0] * 64},
+            ),
+            (
+                "bias_3d_wrong_rank",
+                {**base_row_3d, "proj.bias": mx.zeros((64,), mx.bfloat16)},
             ),
         ]
         for _label, tensors in bad_cases:

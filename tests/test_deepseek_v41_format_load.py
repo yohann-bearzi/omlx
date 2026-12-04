@@ -782,8 +782,8 @@ def test_v41_oq3h_zero_decode_and_zero_lazy_compiles_after_load(
     wmap = index["weight_map"]
     qmods = cfg["omlx_deepseek_v41"]["quantized_modules"]
     comp_mods = [m for m in list(qmods) if ".compressor." in m]
+    shards = {}
     if comp_mods:
-        shards = {}
         for m in comp_mods:
             spec = qmods.pop(m)
             fname = wmap[f"{m}.weight"]
@@ -801,11 +801,28 @@ def test_v41_oq3h_zero_decode_and_zero_lazy_compiles_after_load(
             st[f"{m}.weight"] = w
             wmap.pop(f"{m}.scales", None)
             wmap.pop(f"{m}.biases", None)
-        for fname, st in shards.items():
-            mx.eval(list(st.values()))
-            mx.save_safetensors(str(out / fname), st)
-        cfg_path.write_text(json.dumps(cfg))
-        idx_path.write_text(json.dumps(index))
+    # Give layer 0 w3 a distinct bit-width unused by any w1 so w3 warming
+    # per_rows=(1, topk) is exercised independently of w1.
+    oqh_tensors = cfg["omlx_oqh"]["tensors"]
+    w1_bits = {
+        spec["bits"] for name, spec in oqh_tensors.items() if name.endswith(".w1")
+    }
+    alt_bits = next(b for b in (2, 3, 4, 5) if b not in w1_bits)
+    w3_name = "language_model.layers.0.ffn.experts.w3"
+    w3_key = f"{w3_name}.weight"
+    w3_fname = wmap[w3_key]
+    if w3_fname not in shards:
+        shards[w3_fname] = dict(mx.load(str(out / w3_fname)))
+    w3_old = shards[w3_fname][w3_key]
+    shards[w3_fname][w3_key] = mx.zeros(
+        (w3_old.shape[0], w3_old.shape[1], 256 * alt_bits // 32), mx.uint32
+    )
+    oqh_tensors[w3_name]["bits"] = alt_bits
+    for fname, st in shards.items():
+        mx.eval(list(st.values()))
+        mx.save_safetensors(str(out / fname), st)
+    cfg_path.write_text(json.dumps(cfg))
+    idx_path.write_text(json.dumps(index))
 
     monkeypatch.setattr(kernels, "_PROOFS", {})
     monkeypatch.setattr(kernels, "_RAW_KERNELS", {})
@@ -894,7 +911,7 @@ def test_v41_oq3h_zero_decode_and_zero_lazy_compiles_after_load(
         ("missing_signs_in_shard", "one shard"),
         ("split_across_shards", "one shard"),
         ("extra_sibling_tensor", "Unexpected oQh"),
-        ("duplicate_across_shards", "Duplicate|Unexpected or misplaced weight"),
+        ("duplicate_across_shards", "Duplicate oQh module across shards"),
         ("corrupt_signs_ndim", "oqh_signs"),
         ("corrupt_weight_dtype", "weight"),
         ("corrupt_rscale_shape", "rscale"),
@@ -975,19 +992,13 @@ def test_v41_oq3h_corrupt_and_missing_tensors_fail_closed(
         weight_map[extra_key] = fname
         idx_path.write_text(json.dumps(index))
     elif case == "duplicate_across_shards":
-        fname = weight_map[f"{target}.weight"]
-        shard_tensors = dict(mx.load(str(ckpt / fname)))
         dup_file = "model-dup.safetensors"
+        extra_key = f"{target}.extra"
         mx.save_safetensors(
             str(ckpt / dup_file),
-            {
-                f"{target}.weight": shard_tensors[f"{target}.weight"],
-                f"{target}.rscale": shard_tensors[f"{target}.rscale"],
-                f"{target}.oqh_signs": shard_tensors[f"{target}.oqh_signs"],
-                "extra_dup_trigger": mx.zeros((1,), mx.bfloat16),
-            },
+            {extra_key: mx.zeros((1,), mx.bfloat16)},
         )
-        weight_map["extra_dup_trigger"] = dup_file
+        weight_map[extra_key] = dup_file
         idx_path.write_text(json.dumps(index))
     elif case == "corrupt_signs_ndim":
         key = f"{target}.oqh_signs"
@@ -1146,6 +1157,23 @@ def test_float_experts_slices_oqh_format_switch_linear_and_inverts_rotation(
             assert float(mx.max(mx.abs(got - want)).item()) < 1e-3
             assert float(mx.max(mx.abs(got - raw_rot.astype(mx.float32))).item()) > 1e-2
 
+        # Non-transformed FormatSwitchLinear whose fmt.decode returns bfloat16
+        # must still be returned as float32.
+        from omlx.formats.linear import FormatSwitchLinear
+
+        toy = _ToyV41Format()
+        with _registered(toy), testing.verified("deepseek_v41"):
+            w_toy = mx.random.normal((4, 64, 64)).astype(mx.bfloat16)
+            enc = toy.encode(w_toy, bits=4, group_size=32)
+            toy_switch = FormatSwitchLinear(toy, 4, 32, 64, enc, placeholders=False)
+            got_toy = v41_oqh.float_experts(toy_switch, 1, 3)
+            want_toy = toy.decode({k: v[1:3] for k, v in enc.items()}, 4, 32).astype(
+                mx.float32
+            )
+            mx.eval(got_toy, want_toy)
+            assert got_toy.dtype == mx.float32
+            assert mx.array_equal(got_toy, want_toy).item()
+
         # Fail closed when input_transform lacks inverse_weight.
         no_inv_tx = transforms.InputTransform(
             version=transforms.TRANSFORM_VERSION,
@@ -1164,3 +1192,363 @@ def test_float_experts_slices_oqh_format_switch_linear_and_inverts_rotation(
             v41_oqh.float_experts(experts.w1, 0, 1)
     finally:
         model.close()
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("weight_int32", "Invalid oQh weight tensor"),
+        ("weight_2d", "Invalid oQh weight tensor"),
+        ("weight_wrong_shape", "Invalid oQh weight tensor"),
+        ("signs_int8", "Invalid oQh signs tensor"),
+        ("signs_1d", "Invalid oQh signs tensor"),
+        ("signs_wrong_block", "Invalid oQh signs tensor"),
+        ("rscale_int32", "Invalid oQh rscale tensor"),
+        ("rscale_wrong_shape", "Invalid oQh rscale tensor"),
+    ],
+)
+def test_v41_oq3h_tp_rank_refuses_corrupt_tensors(
+    tiny_v41_oq3h_checkpoint, tmp_path, case, match
+):
+    from types import SimpleNamespace
+
+    _, src_out = tiny_v41_oq3h_checkpoint
+    ckpt = tmp_path / f"tp_{case}"
+    shutil.copytree(src_out, ckpt)
+    idx_path = ckpt / "model.safetensors.index.json"
+    index = json.loads(idx_path.read_text())
+    weight_map = index["weight_map"]
+    target = "language_model.layers.0.ffn.experts.w1"
+
+    def _edit_shard(key, fn):
+        fname = weight_map[key]
+        tensors = dict(mx.load(str(ckpt / fname)))
+        fn(tensors, key)
+        mx.eval(list(tensors.values()))
+        mx.save_safetensors(str(ckpt / fname), tensors)
+
+    if case == "weight_int32":
+        _edit_shard(
+            f"{target}.weight", lambda t, k: t.__setitem__(k, t[k].astype(mx.int32))
+        )
+    elif case == "weight_2d":
+        _edit_shard(f"{target}.weight", lambda t, k: t.__setitem__(k, t[k][0]))
+    elif case == "weight_wrong_shape":
+        _edit_shard(
+            f"{target}.weight",
+            lambda t, k: t.__setitem__(k, mx.zeros((4, 256, 8), mx.uint32)),
+        )
+    elif case == "signs_int8":
+        _edit_shard(
+            f"{target}.oqh_signs",
+            lambda t, k: t.__setitem__(k, mx.ones(t[k].shape, mx.int8)),
+        )
+    elif case == "signs_1d":
+        _edit_shard(
+            f"{target}.oqh_signs",
+            lambda t, k: t.__setitem__(k, t[k].reshape(-1)),
+        )
+    elif case == "signs_wrong_block":
+        _edit_shard(
+            f"{target}.oqh_signs",
+            lambda t, k: t.__setitem__(k, mx.ones((2, 128), mx.bfloat16)),
+        )
+    elif case == "rscale_int32":
+        _edit_shard(
+            f"{target}.rscale",
+            lambda t, k: t.__setitem__(k, mx.ones(t[k].shape, mx.int32)),
+        )
+    elif case == "rscale_wrong_shape":
+        _edit_shard(
+            f"{target}.rscale",
+            lambda t, k: t.__setitem__(k, mx.ones((4, 254), mx.bfloat16)),
+        )
+
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    with pytest.raises(ValueError, match=match):
+        load(ckpt, tensor=group, engram_ssd_offload=True)
+
+
+def test_v41_oq3h_w1_w3_share_rotation_memo(
+    tiny_v41_oq3h_checkpoint, tmp_path, monkeypatch
+):
+    from omlx.custom_kernels.oqh import fast as oqh_fast
+    from omlx.formats import transforms
+
+    _, src_out = tiny_v41_oq3h_checkpoint
+    model, _ = load(src_out, engram_ssd_offload=True)
+    try:
+        lm = model.language_model
+        for layer in lm.layers:
+            assert (
+                layer.ffn.experts.w1["oqh_signs"] is layer.ffn.experts.w3["oqh_signs"]
+            )
+
+        calls = []
+        real_rotate = oqh_fast.rotate
+
+        def spy_rotate(x, signs, block):
+            calls.append((tuple(x.shape), int(block)))
+            return real_rotate(x, signs, block)
+
+        monkeypatch.setattr(oqh_fast, "rotate", spy_rotate)
+        transforms.clear()
+        x_exp = mx.random.normal((1, 4, 1, 1, 256)).astype(mx.bfloat16)
+        idx = mx.array([[[0, 1], [2, 3], [1, 2], [3, 0]]], dtype=mx.uint32)
+        weights = mx.full((1, 4, 2), 0.5, dtype=mx.bfloat16)
+        out_exp = lm.layers[0].ffn.experts(x_exp, idx, weights)
+        mx.eval(out_exp)
+        assert mx.all(mx.isfinite(out_exp)).item()
+        assert len(calls) == 2
+    finally:
+        model.close()
+
+    # Unequal w1/w3 oqh_signs must not be aliased.
+    diff_ckpt = tmp_path / "oq3h_diff_signs"
+    shutil.copytree(src_out, diff_ckpt)
+    index = json.loads((diff_ckpt / "model.safetensors.index.json").read_text())
+    w3_key = "language_model.layers.0.ffn.experts.w3.oqh_signs"
+    fname = index["weight_map"][w3_key]
+    tensors = dict(mx.load(str(diff_ckpt / fname)))
+    tensors[w3_key] = -tensors[w3_key]
+    mx.eval(list(tensors.values()))
+    mx.save_safetensors(str(diff_ckpt / fname), tensors)
+    diff_model, _ = load(diff_ckpt, engram_ssd_offload=True)
+    try:
+        ex0 = diff_model.language_model.layers[0].ffn.experts
+        assert ex0.w1["oqh_signs"] is not ex0.w3["oqh_signs"]
+        assert mx.array_equal(ex0.w3["oqh_signs"], -ex0.w1["oqh_signs"]).item()
+    finally:
+        diff_model.close()
+
+
+def test_float_experts_refuses_placeholder_before_decode():
+    from omlx.formats.linear import FormatSwitchLinear
+    from omlx.patches.deepseek_v41 import oqh as v41_oqh
+
+    class _RaisingDecodeFormat(_ToyV41Format):
+        mode = "toy_v41_placeholder"
+
+        def decode(self, tensors, bits, group_size):
+            raise RuntimeError("decode must not run on placeholders")
+
+    fmt = _RaisingDecodeFormat()
+    with _registered(fmt), testing.verified("deepseek_v41"):
+        tensors = {
+            "codes": mx.zeros((2, 64, 32), mx.uint8),
+            "gains": mx.ones((2, 64, 2), mx.bfloat16),
+        }
+        layer = FormatSwitchLinear(fmt, 4, 32, 64, tensors, placeholders=True)
+        with pytest.raises(ValueError, match="placeholder"):
+            v41_oqh.float_experts(layer, 0, 1)
+
+
+def test_v41_oq3h_fused_decode_and_batched_verify_supported(tmp_path, monkeypatch):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("fused decode kernels are Metal-only")
+
+    from omlx import oq
+    from omlx.formats.linear import FormatSwitchLinear
+    from omlx.oqh.modules import OqhSwitchLinear
+    from omlx.patches.deepseek_v41 import decode_fused, decode_moe
+    from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+
+    source, _ = write_checkpoint(
+        tmp_path,
+        vision=False,
+        dim=1024,
+        moe_inter_dim=256,
+        n_layers=5,
+        n_heads=8,
+        head_dim=256,
+        q_lora_rank=256,
+        o_groups=2,
+        o_lora_rank=128,
+        rope_head_dim=32,
+        index_head_dim=64,
+        n_routed_experts=8,
+        n_activated_experts=2,
+    )
+    fp32_markers = ("hc_", "attn_sink", "gate.bias", "compressor.")
+    src_path = source / "model.safetensors"
+    src_weights = dict(mx.load(str(src_path)))
+    for key, arr in list(src_weights.items()):
+        if arr.dtype == mx.float32 and not any(m in key for m in fp32_markers):
+            arr = arr.astype(mx.bfloat16)
+            if key.endswith("wo_a.weight"):
+                packed, scales = mx.quantize(arr, group_size=32, bits=8, mode="mxfp8")[
+                    :2
+                ]
+                arr = mx.dequantize(
+                    packed,
+                    scales,
+                    None,
+                    group_size=32,
+                    bits=8,
+                    mode="mxfp8",
+                    dtype=mx.bfloat16,
+                )
+            src_weights[key] = arr
+    mx.eval(list(src_weights.values()))
+    mx.save_safetensors(str(src_path), src_weights)
+
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    out = tmp_path / "oq3h_1024"
+    quantize(
+        source,
+        out,
+        oq_level=3,
+        enhanced=True,
+        hadamard=True,
+        target_bpw=32,
+        hard_cap_bpw=32,
+        imatrix_num_samples=2,
+        imatrix_seq_length=8,
+        sensitivity_map_override={i: 1.0 for i in range(5)},
+    )
+
+    # Match real FP8-source V4.1 checkpoints: quantize_input=True on quantized_modules,
+    # and compressor kept dense FP32.
+    cfg_path = out / "config.json"
+    idx_path = out / "model.safetensors.index.json"
+    cfg = json.loads(cfg_path.read_text())
+    index = json.loads(idx_path.read_text())
+    wmap = index["weight_map"]
+    qmods = cfg["omlx_deepseek_v41"]["quantized_modules"]
+    shards = {}
+    for mod_name in [m for m in list(qmods) if ".compressor." in m]:
+        spec = qmods.pop(mod_name)
+        fname = wmap[f"{mod_name}.weight"]
+        if fname not in shards:
+            shards[fname] = dict(mx.load(str(out / fname)))
+        st = shards[fname]
+        st[f"{mod_name}.weight"] = mx.dequantize(
+            st[f"{mod_name}.weight"],
+            st.pop(f"{mod_name}.scales"),
+            st.pop(f"{mod_name}.biases", None),
+            group_size=spec.get("group_size", 32),
+            bits=spec["bits"],
+            mode=spec["mode"],
+        ).astype(mx.float32)
+        wmap.pop(f"{mod_name}.scales", None)
+        wmap.pop(f"{mod_name}.biases", None)
+    for spec in qmods.values():
+        spec["quantize_input"] = True
+    for fname, st in shards.items():
+        mx.eval(list(st.values()))
+        mx.save_safetensors(str(out / fname), st)
+    cfg_path.write_text(json.dumps(cfg))
+    idx_path.write_text(json.dumps(index))
+
+    def _verify_model(ckpt_dir, *, expect_rscale_dtype):
+        model, _ = load(ckpt_dir, engram_ssd_offload=True)
+        try:
+            lm = model.language_model
+            ex0 = lm.layers[0].ffn.experts
+            assert isinstance(ex0.w1, FormatSwitchLinear)
+            assert not isinstance(ex0.w1, OqhSwitchLinear)
+            assert ex0.w1["rscale"].dtype == expect_rscale_dtype
+            assert decode_fused.supported(lm.layers[0], lm._config) is not None
+            assert all(
+                decode_fused.supported(layer, lm._config) is not None
+                for layer in lm.layers
+            )
+
+            # Single-token and batched fused MoE match unfused MoE (exercises all
+            # four _rotate sites without compounding across 5 random layers).
+            c = lm._config
+            ffn = lm.layers[0].ffn
+            x1 = mx.random.normal((1, 1, c.dim)).astype(mx.bfloat16) * 0.5
+            f1, _, _ = decode_moe.fused_decode_moe(ffn, x1, c)
+            u1 = ffn(x1, None)
+            x2 = mx.random.normal((2, c.dim)).astype(mx.bfloat16) * 0.5
+            f2, _, _ = decode_moe.fused_decode_moe_nb(ffn, x2, c, mma=False)
+            u2 = ffn(x2[:, None, :], None).reshape(2, c.dim)
+            mx.eval(f1, u1, f2, u2)
+            for got, ref in ((f1, u1), (f2, u2)):
+                got_f, ref_f = got.astype(mx.float32), ref.astype(mx.float32)
+                assert mx.all(mx.isfinite(got_f)).item()
+                rel_l2 = float(
+                    mx.linalg.norm(got_f - ref_f)
+                    / mx.maximum(mx.linalg.norm(ref_f), 1e-6)
+                )
+                assert rel_l2 < 1e-2
+
+            # Single-token full fused decode succeeds with finite logits.
+            c_fused = lm.make_cache()
+            mx.eval(lm(mx.array([[3, 4, 5, 6]]), cache=c_fused))
+            logits_fused = lm(mx.array([[11]]), cache=c_fused)
+            mx.eval(logits_fused)
+            assert logits_fused.shape == (1, 1, c.vocab_size)
+            assert mx.all(mx.isfinite(logits_fused)).item()
+
+            # Batched B=2 mtp_verify_states succeeds (previously raised ValueError).
+            c0 = lm.make_cache()
+            c1 = lm.make_cache()
+            mx.eval(lm(mx.array([[3, 4, 5, 6]]), cache=c0))
+            mx.eval(lm(mx.array([[7, 8, 9, 10]]), cache=c1))
+            assert lm.mtp_verify_rows_ok([c0, c1], 3)
+            merged = [DeepseekV41Cache.merge([a, b]) for a, b in zip(c0, c1)]
+            logits_v = lm(
+                mx.array([[11, 12, 13], [14, 15, 16]]),
+                cache=merged,
+                target_verify=True,
+            )
+            mx.eval(logits_v)
+            assert logits_v.shape == (2, 3, lm._config.vocab_size)
+            assert mx.all(mx.isfinite(logits_v)).item()
+
+            if expect_rscale_dtype == mx.bfloat16:
+                # Mismatched w1/w3 oqh_signs must decline the shared fused MoE plan.
+                orig_s3 = ex0.w3["oqh_signs"]
+                ex0.w3["oqh_signs"] = -orig_s3
+                try:
+                    assert decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is None
+                finally:
+                    ex0.w3["oqh_signs"] = orig_s3
+                assert decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is not None
+
+                # Mixing OqhSwitchLinear w1 with FormatSwitchLinear w3 declines.
+                orig_w1 = ex0.w1
+                leg = OqhSwitchLinear(c.dim, c.moe_inter_dim, 8, orig_w1.bits, 256)
+                leg.weight = orig_w1["weight"]
+                leg.rscale = orig_w1["rscale"]
+                leg.oqh_signs = orig_w1["oqh_signs"]
+                ex0.w1 = leg
+                try:
+                    assert decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is None
+                finally:
+                    ex0.w1 = orig_w1
+
+                # Bias on a FormatSwitchLinear declines projection_faces and _make_plan.
+                ex0.w1["bias"] = mx.zeros((8, c.moe_inter_dim), mx.bfloat16)
+                try:
+                    assert decode_moe.projection_faces(
+                        ex0.w1, c.dim, c.moe_inter_dim
+                    ) == (None, None)
+                    assert decode_moe._make_plan(ffn, c.dim, c.moe_inter_dim) is None
+                finally:
+                    ex0.w1.pop("bias")
+        finally:
+            model.close()
+
+    _verify_model(out, expect_rscale_dtype=mx.bfloat16)
+
+    # Also verify fp16 rscale takes the <half> face rewrite and passes B=2 verify.
+    fp16_out = tmp_path / "oq3h_1024_fp16"
+    shutil.copytree(out, fp16_out)
+    fp16_idx = json.loads((fp16_out / "model.safetensors.index.json").read_text())
+    rscale_files = {
+        fname
+        for key, fname in fp16_idx["weight_map"].items()
+        if key.endswith(".rscale")
+    }
+    for fname in rscale_files:
+        st = dict(mx.load(str(fp16_out / fname)))
+        for key in list(st):
+            if key.endswith(".rscale"):
+                st[key] = st[key].astype(mx.float16)
+        mx.eval(list(st.values()))
+        mx.save_safetensors(str(fp16_out / fname), st)
+    _verify_model(fp16_out, expect_rscale_dtype=mx.float16)

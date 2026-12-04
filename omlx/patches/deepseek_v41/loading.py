@@ -865,6 +865,23 @@ def load(
                         layer.engram.embed, DiskEngramEmbedding
                     ):
                         layer.engram.embed.make_resident()
+            if use_oqh_format:
+                for layer in model.language_model.pipeline_layers:
+                    w1 = layer.ffn.experts.w1
+                    w3 = layer.ffn.experts.w3
+                    if (
+                        isinstance(w1, FormatSwitchLinear)
+                        and isinstance(w3, FormatSwitchLinear)
+                        and "oqh_signs" in w1
+                        and "oqh_signs" in w3
+                    ):
+                        s1, s3 = w1["oqh_signs"], w3["oqh_signs"]
+                        if (
+                            s1.shape == s3.shape
+                            and s1.dtype == s3.dtype
+                            and mx.array_equal(s1, s3).item()
+                        ):
+                            w3["oqh_signs"] = s1
             mx.eval(model.parameters())
             if config.a8_prefill:
                 tagged = tag_dense_a8(model.language_model, config.a8_prefill_min_tokens)
