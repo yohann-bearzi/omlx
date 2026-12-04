@@ -537,6 +537,8 @@ def decision_kind(
                 config = json.load(f)
         except (OSError, ValueError):
             return None
+    if not isinstance(config, dict):
+        return None
     model_type = config.get("model_type")
     if model_type in {"lfm3_vl", "lfm3_omni"} and (
         "D1Model" in (config.get("architectures") or ())
@@ -749,6 +751,8 @@ def detect_model_type(model_path: Path) -> ModelType:
         with open(config_path) as f:
             config = json.load(f)
     except (json.JSONDecodeError, IOError):
+        return "llm"
+    if not isinstance(config, dict):
         return "llm"
 
     if decision_kind(model_path, config) is not None:

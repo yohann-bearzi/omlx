@@ -139,6 +139,8 @@ def preflight_text_remote_code(
         allow_patterns=_REMOTE_CODE_METADATA_PATTERNS,
     )
     config = lm_utils.load_config(metadata_path)
+    if not isinstance(config, dict):
+        return
     ensure_model_code_trusted(
         config,
         model_path=metadata_path,
@@ -581,6 +583,8 @@ def _patch_mlx_lm_load_config() -> None:
 
     def _patched(model_path, *args, **kwargs):
         cfg = _original(model_path, *args, **kwargs)
+        if not isinstance(cfg, dict):
+            return cfg
         normalize_qwen35_text_config(cfg)
         normalize_hy_v3_rope_config(cfg)
         # Cluster ranks load MiniMax through mlx-lm, not the patched mlx-vlm.
@@ -808,6 +812,8 @@ def maybe_apply_pre_load_patches(
         logger.debug(
             "Could not read %s for pre-load patch dispatch: %s", config_path, e
         )
+        return
+    if not isinstance(config, dict):
         return
 
     normalize_qwen35_text_config(config)
@@ -1431,6 +1437,8 @@ def _nextn_weight_prefixes(model_path: str | Path) -> tuple[str, ...]:
     try:
         config = json.loads((Path(model_path) / "config.json").read_text())
     except Exception:
+        return ()
+    if not isinstance(config, dict):
         return ()
     if config.get("model_type") == "qwen4_exp":
         # The dedicated Qwen4 runtime constructs a root-level MTP module and
