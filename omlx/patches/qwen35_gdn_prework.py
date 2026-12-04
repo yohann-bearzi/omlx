@@ -2236,6 +2236,9 @@ def apply_qwen35_gdn_prework_patch() -> bool:
     from mlx_vlm.speculative.ops.linear import _target_verify_linears
 
     cls = q35.Qwen3_5GatedDeltaNet
+    if getattr(cls.__call__, "_omlx_gdn_prework_original", None) is not None:
+        _PATCHED = True
+        return True
     original = cls.__call__
     original_verify = Qwen3_5BatchInvariantForward._gated_delta
     scales = {

@@ -2131,6 +2131,20 @@ def test_gdn_verify_fused_keeps_recurrence_with_dual_gated_norm(monkeypatch):
     assert isinstance(gdn.norm, q35.Qwen3_5RMSNormGated)
     mx.eval(wrapper.parameters())
 
+    cls = q35.Qwen3_5GatedDeltaNet
+    monkeypatch.setattr(cls, "__call__", cls.__call__, raising=False)
+    monkeypatch.setattr(
+        Qwen3_5BatchInvariantForward,
+        "_gated_delta",
+        Qwen3_5BatchInvariantForward._gated_delta,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        cls,
+        "_omlx_gdn_prework_patched",
+        getattr(cls, "_omlx_gdn_prework_patched", False),
+        raising=False,
+    )
     monkeypatch.setattr(qwen35_gdn_prework, "_PATCHED", False)
     assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
 
@@ -2657,3 +2671,34 @@ def test_transformed_sibling_binds_dot_replay():
         mx.eval(a(x))
         mx.eval(b(x))
         assert b.__dict__[linear._KEPT]._tx_dot is not None
+
+
+def test_apply_gdn_prework_patch_is_idempotent(monkeypatch):
+    from mlx_vlm.models.qwen3_5 import language as q35
+    from mlx_vlm.models.qwen3_5.speculative_verifier import (
+        Qwen3_5BatchInvariantForward,
+    )
+
+    from omlx.patches import qwen35_gdn_prework
+
+    cls = q35.Qwen3_5GatedDeltaNet
+    monkeypatch.setattr(cls, "__call__", cls.__call__, raising=False)
+    monkeypatch.setattr(
+        Qwen3_5BatchInvariantForward,
+        "_gated_delta",
+        Qwen3_5BatchInvariantForward._gated_delta,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        cls,
+        "_omlx_gdn_prework_patched",
+        getattr(cls, "_omlx_gdn_prework_patched", False),
+        raising=False,
+    )
+    monkeypatch.setattr(qwen35_gdn_prework, "_PATCHED", False)
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    wrapped = cls.__call__
+    # A stale flag (a test or verifier resetting it) must not wrap twice.
+    monkeypatch.setattr(qwen35_gdn_prework, "_PATCHED", False)
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    assert cls.__call__ is wrapped
