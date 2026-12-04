@@ -423,6 +423,34 @@ def test_writer_failure_preserves_cause_on_bad_config_or_io_error(
     assert "not admissible" in (output / "VERIFY-FAILED.txt").read_text()
 
 
+@pytest.mark.parametrize("raw", ["[]", "[1]", "null", "42", '"bad"'])
+def test_non_dict_config_reaches_lm_refusal_path(tmp_path, monkeypatch, raw):
+    from contextlib import contextmanager
+
+    from omlx import oq, oq_verify
+
+    output = tmp_path / "lm"
+    output.mkdir()
+    (output / "config.json").write_text(raw)
+
+    @contextmanager
+    def patches(path, config, **kwargs):
+        assert isinstance(config, dict)
+        yield False
+
+    def refuse(*args, **kwargs):
+        raise ValueError("the loaded model is not admissible")
+
+    monkeypatch.setattr(oq, "_calibration_patches", patches)
+    monkeypatch.setattr(oq, "_on_mlx_thread", lambda run: run())
+    monkeypatch.setattr("omlx.utils.model_loading.lm_load_compat", refuse)
+    with pytest.raises(ValueError, match="not admissible"):
+        oq_verify.verify_written_format_checkpoint(output)
+    assert "not admissible" in (output / "VERIFY-FAILED.txt").read_text()
+    record = json.loads((output / "config.json").read_text())["omlx_verification"]
+    assert record["verified"] is False
+
+
 def test_vlm_verification_uses_serving_load_contexts(tmp_path, monkeypatch):
     from contextlib import contextmanager, nullcontext
 
