@@ -1712,7 +1712,9 @@ def test_format_module_public_validation_refuses_corrupt_tensors():
                 oqh_loading.format_module("proj", tensors)
 
 
-def test_verified_format_family_single_node_v41_and_tp_isolation():
+def test_verified_format_family_single_node_v41_and_tp_isolation(tmp_path):
+    assert set(oqh_loading.OQH_PORTED) == {"qwen4_exp", "qwen3_5"}
+    assert set(oqh_loading.OQH_SINGLE_NODE_PORTED) == {"deepseek_v41"}
     assert _verified_format_family({"model_type": "deepseek_v41"}) is False
     assert (
         _verified_format_family({"model_type": "deepseek_v41"}, single_node=True)
@@ -1733,6 +1735,23 @@ def test_verified_format_family_single_node_v41_and_tp_isolation():
     assert _verified_format_family({"model_type": "qwen3_5_moe"}) is False
     assert (
         _verified_format_family({"model_type": "qwen3_5_moe"}, single_node=True)
+        is False
+    )
+    v41_oqh = {"model_type": "deepseek_v41", "omlx_oqh": {"version": 1}}
+    assert format_load._oqh_stock_allowed(v41_oqh, None) is True
+    assert format_load._oqh_stock_allowed(v41_oqh, "mxfp8") is False
+    with format_load.sharded_loading(tmp_path, "tp"):
+        assert format_load._oqh_stock_allowed(v41_oqh, None) is False
+    assert (
+        format_load._oqh_stock_allowed(
+            {"model_type": "qwen3_5_moe", "omlx_oqh": {"version": 1}}, None
+        )
+        is False
+    )
+    assert (
+        format_load._oqh_stock_allowed(
+            {"model_type": "glm5_next", "omlx_oqh": {"version": 1}}, None
+        )
         is False
     )
     assert "deepseek_v41" not in oq._QUANT_FORMAT_VERIFIED

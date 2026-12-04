@@ -3649,6 +3649,7 @@ async def test_engine_start_propagates_ane_format_refused_error(
     from omlx.formats import FormatRefusedError
     from omlx.model_settings import ModelSettings
     from omlx.patches import qwen35_ane_prefill as ane_patch
+    from omlx.patches import qwen35_q4_mlp as q4_mlp_patch
     from omlx.utils import model_loading
 
     (tmp_path / "config.json").write_text(
@@ -3659,6 +3660,19 @@ async def test_engine_start_propagates_ane_format_refused_error(
         ane_patch,
         "enable_qwen35_ane_prefill",
         lambda *_a, **_k: (_ for _ in ()).throw(want),
+    )
+    monkeypatch.setattr(
+        q4_mlp_patch, "apply_qwen35_q4_mlp_patch", lambda *_a, **_k: False
+    )
+    monkeypatch.setattr(
+        q4_mlp_patch,
+        "apply_qwen35_q4_lm_prefill_linear_patch",
+        lambda *_a, **_k: False,
+    )
+    monkeypatch.setattr(
+        q4_mlp_patch,
+        "apply_qwen35_q4_prefill_linear_patch",
+        lambda *_a, **_k: False,
     )
     monkeypatch.setattr(
         model_loading, "maybe_apply_pre_load_patches", lambda *_a, **_k: None

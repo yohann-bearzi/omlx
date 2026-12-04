@@ -12207,7 +12207,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -12235,7 +12235,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -12304,7 +12304,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -12329,7 +12329,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -12354,7 +12354,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -12382,7 +12382,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -12451,7 +12451,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -12476,7 +12476,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -12504,7 +12504,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -12598,7 +12598,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -13226,7 +13226,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "eba9906fa095",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -13252,7 +13252,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "3a2ff1d7335a",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -13278,7 +13278,7 @@
       "face_sha256": "0df8c171dac0",
       "skeleton_sha256": "3a2ff1d7335a",
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z"
+      "measured_at": "2026-12-04T15:04:14Z"
     },
     {
       "key": {
@@ -15429,7 +15429,7 @@
         "vec_store": false
       },
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z",
+      "measured_at": "2026-12-04T15:04:14Z",
       "face_sha256": "229683603da1",
       "skeleton_sha256": "f778865c14c5"
     },
@@ -15459,7 +15459,7 @@
         "vec_store": false
       },
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z",
+      "measured_at": "2026-12-04T15:04:14Z",
       "face_sha256": "229683603da1",
       "skeleton_sha256": "f778865c14c5"
     },
@@ -15489,7 +15489,7 @@
         "vec_store": false
       },
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z",
+      "measured_at": "2026-12-04T15:04:14Z",
       "face_sha256": "229683603da1",
       "skeleton_sha256": "f778865c14c5"
     },
@@ -15519,7 +15519,7 @@
         "vec_store": false
       },
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z",
+      "measured_at": "2026-12-04T15:04:14Z",
       "face_sha256": "229683603da1",
       "skeleton_sha256": "f778865c14c5"
     },
@@ -15550,7 +15550,7 @@
         "compensated_bf16": true
       },
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z",
+      "measured_at": "2026-12-04T15:04:14Z",
       "face_sha256": "229683603da1",
       "skeleton_sha256": "3d5c701d01b2"
     },
@@ -15580,7 +15580,7 @@
         "vec_store": false
       },
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z",
+      "measured_at": "2026-12-04T15:04:14Z",
       "face_sha256": "229683603da1",
       "skeleton_sha256": "f778865c14c5"
     },
@@ -15610,7 +15610,7 @@
         "vec_store": false
       },
       "exactness": "rule17_fp32",
-      "measured_at": "2026-12-04T05:09:12Z",
+      "measured_at": "2026-12-04T15:04:14Z",
       "face_sha256": "229683603da1",
       "skeleton_sha256": "f778865c14c5"
     },

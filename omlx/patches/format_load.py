@@ -1113,7 +1113,9 @@ def _oqh_stock_allowed(config: dict, marked_mode: str | None) -> bool:
         return False
     from ..oqh import loading as oqh_loading
 
-    return oqh_loading._verified_format_family(config)
+    return oqh_loading._verified_format_family(
+        config, single_node=getattr(_SHARDED, "entry", None) is None
+    )
 
 
 def _decision_kind(path: Path, config: dict):

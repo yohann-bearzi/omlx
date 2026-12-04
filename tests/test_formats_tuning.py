@@ -591,7 +591,7 @@ def test_m3u_2048_splitk_bf16_shadow_is_visible(tmp_path):
         k=8192,
         rows_bucket="2048-2048",
     )
-    shadow["skeleton_sha256"] = "55330bab78f9"
+    shadow["skeleton_sha256"] = "59f59091c33c"
     _write(tmp_path / "v1", "applegpu_g15d_c80", [fallback, shadow])
     tuning.reset_cache()
     pol = tuning.lookup(
@@ -3596,25 +3596,30 @@ def test_sorted_gather_steel_register_requires_mma_bm():
     face = affine.tile_face(3, 64, mx.bfloat16)
     m3u = "applegpu_g15d_c80"
     for comp in (False, True):
-        valid = schema.SortedGatherPolicy(
-            "steel",
-            8,
-            16,
-            128,
-            2,
-            1,
-            sched="register_fp32",
-            compensated_bf16=comp,
-        )
-        invalid = schema.SortedGatherPolicy(
-            "steel",
-            4,
-            2,
-            64,
-            2,
-            1,
-            sched="register_fp32",
-            compensated_bf16=comp,
-        )
-        assert valid.is_legal(face, 5120, 2304, 1536, m3u, mx.bfloat16)
-        assert not invalid.is_legal(face, 5120, 2304, 1536, m3u, mx.bfloat16)
+        for bm in (8, 16):
+            valid = schema.SortedGatherPolicy(
+                "steel",
+                bm,
+                16,
+                128,
+                2,
+                1,
+                sched="register_fp32",
+                compensated_bf16=comp,
+            )
+            assert valid.is_legal(face, 5120, 2304, 1536, m3u, mx.bfloat16), (comp, bm)
+        for bm in (2, 3, 4):
+            invalid = schema.SortedGatherPolicy(
+                "steel",
+                bm,
+                2,
+                64,
+                2,
+                1,
+                sched="register_fp32",
+                compensated_bf16=comp,
+            )
+            assert not invalid.is_legal(face, 5120, 2304, 1536, m3u, mx.bfloat16), (
+                comp,
+                bm,
+            )
