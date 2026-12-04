@@ -2236,7 +2236,20 @@ def apply_qwen35_gdn_prework_patch() -> bool:
     from mlx_vlm.speculative.ops.linear import _target_verify_linears
 
     cls = q35.Qwen3_5GatedDeltaNet
-    if getattr(cls.__call__, "_omlx_gdn_prework_original", None) is not None:
+    decode_patched = (
+        getattr(cls.__call__, "_omlx_gdn_prework_original", None) is not None
+    )
+    verify_patched = (
+        getattr(
+            Qwen3_5BatchInvariantForward._gated_delta,
+            "_omlx_gdn_prework_original",
+            None,
+        )
+        is not None
+    )
+    if decode_patched and verify_patched:
+        cls._omlx_gdn_prework_patched = True
+        qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
         _PATCHED = True
         return True
     original = cls.__call__
@@ -2633,11 +2646,13 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             )
         return result
 
-    decode._omlx_gdn_prework_original = original
-    cls.__call__ = decode
+    if not decode_patched:
+        decode._omlx_gdn_prework_original = original
+        cls.__call__ = decode
     cls._omlx_gdn_prework_patched = True
-    verify._omlx_gdn_prework_original = original_verify
-    Qwen3_5BatchInvariantForward._gated_delta = verify
+    if not verify_patched:
+        verify._omlx_gdn_prework_original = original_verify
+        Qwen3_5BatchInvariantForward._gated_delta = verify
     qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
     _PATCHED = True
     logger.info("Qwen fused GDN prework patch applied")

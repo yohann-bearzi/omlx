@@ -2132,20 +2132,9 @@ def test_gdn_verify_fused_keeps_recurrence_with_dual_gated_norm(monkeypatch):
     mx.eval(wrapper.parameters())
 
     cls = q35.Qwen3_5GatedDeltaNet
-    monkeypatch.setattr(cls, "__call__", cls.__call__, raising=False)
-    monkeypatch.setattr(
-        Qwen3_5BatchInvariantForward,
-        "_gated_delta",
-        Qwen3_5BatchInvariantForward._gated_delta,
-        raising=False,
+    _restore_gdn_prework_hooks(
+        monkeypatch, cls, Qwen3_5BatchInvariantForward, qwen35_gdn_prework
     )
-    monkeypatch.setattr(
-        cls,
-        "_omlx_gdn_prework_patched",
-        getattr(cls, "_omlx_gdn_prework_patched", False),
-        raising=False,
-    )
-    monkeypatch.setattr(qwen35_gdn_prework, "_PATCHED", False)
     assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
 
     seq = 4
@@ -2673,6 +2662,29 @@ def test_transformed_sibling_binds_dot_replay():
         assert b.__dict__[linear._KEPT]._tx_dot is not None
 
 
+def _restore_gdn_prework_hooks(monkeypatch, cls, verifier, prework):
+    monkeypatch.setattr(cls, "__call__", cls.__call__, raising=False)
+    monkeypatch.setattr(cls, "_normalize_qk", cls._normalize_qk)
+    monkeypatch.setattr(
+        verifier,
+        "_gated_delta",
+        verifier._gated_delta,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        verifier,
+        "_normalize_gated_delta_qk",
+        verifier.__dict__["_normalize_gated_delta_qk"],
+    )
+    monkeypatch.setattr(
+        cls,
+        "_omlx_gdn_prework_patched",
+        getattr(cls, "_omlx_gdn_prework_patched", False),
+        raising=False,
+    )
+    monkeypatch.setattr(prework, "_PATCHED", False)
+
+
 def test_apply_gdn_prework_patch_is_idempotent(monkeypatch):
     from mlx_vlm.models.qwen3_5 import language as q35
     from mlx_vlm.models.qwen3_5.speculative_verifier import (
@@ -2682,23 +2694,74 @@ def test_apply_gdn_prework_patch_is_idempotent(monkeypatch):
     from omlx.patches import qwen35_gdn_prework
 
     cls = q35.Qwen3_5GatedDeltaNet
-    monkeypatch.setattr(cls, "__call__", cls.__call__, raising=False)
-    monkeypatch.setattr(
-        Qwen3_5BatchInvariantForward,
-        "_gated_delta",
-        Qwen3_5BatchInvariantForward._gated_delta,
-        raising=False,
+    verifier = Qwen3_5BatchInvariantForward
+    _restore_gdn_prework_hooks(monkeypatch, cls, verifier, qwen35_gdn_prework)
+
+    orig_call = getattr(cls.__call__, "_omlx_gdn_prework_original", cls.__call__)
+    stock_verify = getattr(
+        verifier._gated_delta, "_omlx_gdn_prework_original", verifier._gated_delta
     )
-    monkeypatch.setattr(
-        cls,
-        "_omlx_gdn_prework_patched",
-        getattr(cls, "_omlx_gdn_prework_patched", False),
-        raising=False,
-    )
-    monkeypatch.setattr(qwen35_gdn_prework, "_PATCHED", False)
+    cls.__call__ = orig_call
+    verifier._gated_delta = stock_verify
+    cls._omlx_gdn_prework_patched = False
+
+    if cls.__dict__.get("_normalize_qk") is qwen35_gdn_prework._qwen35_normalize_qk:
+
+        def _stock_norm(self, q, k):
+            return q, k
+
+        def _stock_verify_norm(layer, q, k):
+            return q, k
+
+        monkeypatch.setattr(cls, "_normalize_qk", _stock_norm)
+        monkeypatch.setattr(
+            verifier, "_normalize_gated_delta_qk", staticmethod(_stock_verify_norm)
+        )
+
+    orig_norm = cls._normalize_qk
+    orig_verify_norm = verifier.__dict__["_normalize_gated_delta_qk"]
+    with monkeypatch.context() as ctx:
+        _restore_gdn_prework_hooks(ctx, cls, verifier, qwen35_gdn_prework)
+        assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+        assert cls._normalize_qk is qwen35_gdn_prework._qwen35_normalize_qk
+    assert cls._normalize_qk is orig_norm
+    assert verifier.__dict__["_normalize_gated_delta_qk"] is orig_verify_norm
+    assert cls.__call__ is orig_call
+    assert verifier._gated_delta is stock_verify
+
     assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
     wrapped = cls.__call__
-    # A stale flag (a test or verifier resetting it) must not wrap twice.
+    wrapped_verify = verifier._gated_delta
+    assert wrapped is not orig_call
+    assert getattr(wrapped, "_omlx_gdn_prework_original", None) is orig_call
+    assert wrapped_verify is not stock_verify
+    assert getattr(wrapped_verify, "_omlx_gdn_prework_original", None) is stock_verify
+    assert qwen35_gdn_prework._PATCHED is True
+
     monkeypatch.setattr(qwen35_gdn_prework, "_PATCHED", False)
     assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    assert qwen35_gdn_prework._PATCHED is True
     assert cls.__call__ is wrapped
+    assert verifier._gated_delta is wrapped_verify
+
+    verifier._gated_delta = stock_verify
+    monkeypatch.setattr(qwen35_gdn_prework, "_PATCHED", False)
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    assert qwen35_gdn_prework._PATCHED is True
+    assert cls.__call__ is wrapped
+    repaired_verify = verifier._gated_delta
+    assert repaired_verify is not stock_verify
+    assert getattr(repaired_verify, "_omlx_gdn_prework_original", None) is stock_verify
+
+    cls.__call__ = orig_call
+    cls._omlx_gdn_prework_patched = True
+    monkeypatch.setattr(qwen35_gdn_prework, "_PATCHED", False)
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    assert qwen35_gdn_prework._PATCHED is True
+    assert cls.__call__ is not orig_call
+    assert getattr(cls.__call__, "_omlx_gdn_prework_original", None) is orig_call
+    assert verifier._gated_delta is repaired_verify
+    assert (
+        getattr(verifier._gated_delta, "_omlx_gdn_prework_original", None)
+        is stock_verify
+    )
