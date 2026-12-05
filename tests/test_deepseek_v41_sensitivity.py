@@ -170,6 +170,28 @@ def test_measure_sensitivity_releases_temporary_quantized_projections(
         model.close()
 
 
+def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch):
+    source = write_affine_checkpoint(tmp_path, vision=False, bits=4)[0]
+    model, processor = load(source, engram_ssd_offload=True)
+    real_clear = mx.clear_cache
+    calls = []
+
+    def counted():
+        calls.append(1)
+        real_clear()
+
+    monkeypatch.setattr(v41_sensitivity.mx, "clear_cache", counted)
+    try:
+        scores = measure_sensitivity(
+            model, processor.tokenizer, bits=3, num_samples=2, seq_length=64
+        )
+        layers = len(model.language_model.layers)
+    finally:
+        model.close()
+    assert len(scores) == layers
+    assert len(calls) == layers
+
+
 def test_quantized_block_releases_temporaries_on_exception(tmp_path, monkeypatch):
     source = write_affine_checkpoint(tmp_path, vision=False, bits=4)[0]
     model, _ = load(source, engram_ssd_offload=True)
