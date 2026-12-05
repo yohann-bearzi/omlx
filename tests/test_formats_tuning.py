@@ -661,6 +661,54 @@ def test_deepseek_v41_mxfp4_sorted_gather_covers_2047_and_8k_chunks(monkeypatch,
                 )
 
 
+@pytest.mark.parametrize("chip", ("applegpu_g15d_c80", "applegpu_g17s_c40"))
+@pytest.mark.parametrize("bits", (2, 3, 4, 5))
+def test_deepseek_v41_oqh_sorted_gather_resolves_bits_2_to_5(monkeypatch, chip, bits):
+    monkeypatch.setattr(tuning, "_TABLE_DIRS", [tuning._V1])
+    tuning.register_skeleton("sorted_gather", tile_gather._BLOCK_SKELETON_TEXT)
+    tuning.register_skeleton(
+        "sorted_gather",
+        tile_gather._BLOCK_STEEL_REGISTER_TEXT,
+        variant="steel_register_fp32",
+    )
+    tuning.register_skeleton(
+        "sorted_gather",
+        tile_gather._BLOCK_STEEL_REPLAY_TEXT,
+        variant="steel_register_replay",
+    )
+    tuning.register_skeleton(
+        "sorted_gather", tile_gather._BLOCK_BF16_TEXT, variant="register_bf16"
+    )
+    tuning.register_skeleton(
+        "sorted_gather", tile_gather._BLOCK_FP32_TEXT, variant="register_fp32"
+    )
+    face = oqh._row_tile(bits, mx.bfloat16)
+    want_backend = "steel" if chip == "applegpu_g15d_c80" else "nax"
+    for n, k in ((2304, 5120), (5120, 2304)):
+        for rows in (384, 768, 1024, 1536, 3072, 6144, 12288, 24576, 49152):
+            pol = tuning.lookup(
+                "sorted_gather",
+                face,
+                dtype="bf16",
+                bits=bits,
+                group=128,
+                n=n,
+                k=k,
+                rows=rows,
+                chip=chip,
+            )
+            assert pol is not None, (chip, bits, n, k, rows)
+            assert pol.backend == want_backend, (chip, bits, n, k, rows, pol)
+            assert pol.is_legal(face, k, n, rows, chip, mx.bfloat16), (
+                chip,
+                bits,
+                n,
+                k,
+                rows,
+                pol,
+            )
+
+
 def test_27b_shapes_hit_tuned_entries_on_m3u_and_m5(monkeypatch):
     monkeypatch.setattr(tuning, "_TABLE_DIRS", [tuning._V1])
     tuning.register_skeleton("dense_tile", tile_dense._SKELETON_TEXT)
