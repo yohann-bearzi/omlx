@@ -10906,25 +10906,33 @@ def _temporary_quantize_block(
     # Muse Spark NVFP4 experts this level passes through are written unchanged.
     passthrough = _muse_spark_passthrough_capture_skip(config, oq_level, group_size)
     saved = {}
-    for path, module in tree_flatten(block.leaf_modules(), is_leaf=nn.Module.is_module):
-        if not hasattr(module, "weight") or not hasattr(module, "to_quantized"):
-            continue
-        if getattr(module.weight, "ndim", 0) < 2:
-            continue
-        if inkling2_layout.is_expert_carrier(module):
-            continue
-        norm_path = _normalize_quant_path(path)
-        if _is_muse_spark(config):
-            # The fused qkvg_proj takes the one format oQ gives its parts.
-            norm_path = muse_spark_layout.oq_names(norm_path)[0]
-            layer_path = f"{muse_spark_layout.LAYER_PREFIX}{layer_idx}.{norm_path}"
-            if layer_path in passthrough:
+    try:
+        for path, module in tree_flatten(
+            block.leaf_modules(), is_leaf=nn.Module.is_module
+        ):
+            if not hasattr(module, "weight") or not hasattr(module, "to_quantized"):
                 continue
-        bits, gs, mode = _get_predicate_bits(norm_path, config, oq_level, group_size)
-        if bits is None or module.weight.shape[-1] % gs != 0:
-            continue
-        saved[path] = module.weight
-        module.weight = _qdq_weight_only(module.weight, bits, gs, mode)
+            if getattr(module.weight, "ndim", 0) < 2:
+                continue
+            if inkling2_layout.is_expert_carrier(module):
+                continue
+            norm_path = _normalize_quant_path(path)
+            if _is_muse_spark(config):
+                # The fused qkvg_proj takes the one format oQ gives its parts.
+                norm_path = muse_spark_layout.oq_names(norm_path)[0]
+                layer_path = f"{muse_spark_layout.LAYER_PREFIX}{layer_idx}.{norm_path}"
+                if layer_path in passthrough:
+                    continue
+            bits, gs, mode = _get_predicate_bits(
+                norm_path, config, oq_level, group_size
+            )
+            if bits is None or module.weight.shape[-1] % gs != 0:
+                continue
+            saved[path] = module.weight
+            module.weight = _qdq_weight_only(module.weight, bits, gs, mode)
+    except BaseException:
+        _restore_saved_weights(block, saved)
+        raise
     return saved
 
 
@@ -13117,6 +13125,10 @@ class _OQGramCollector(OQImatrixCollector):
 
     def begin_forward(self) -> None:
         self._readers = {}
+
+    def restore(self, model) -> None:
+        self._readers.clear()
+        super().restore(model)
 
     def _first_reader(self, name: str, *arrays) -> bool:
         key = tuple(id(a) for a in arrays)

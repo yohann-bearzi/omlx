@@ -7268,6 +7268,9 @@ def test_sensitivity_restore_clears_per_module_cache(monkeypatch):
                 module_cache.cached_per_module(
                     self, "_test_sens", lambda m: m.proj.weight, depth=1
                 )
+                module_cache.cached_per_module(
+                    self.proj, "_test_sens_child", lambda m: m.weight, depth=0
+                )
                 if self.proj.weight is not orig_weight:
                     temp_refs.append(weakref.ref(self.proj.weight))
                     if raise_on_perturbed:
@@ -7296,15 +7299,22 @@ def test_sensitivity_restore_clears_per_module_cache(monkeypatch):
 
     base_clear = module_cache.clear_cached
 
-    def _install_clear_observer(target_block):
+    def _install_clear_observer(mp, target_block):
         def clear_then_read(module):
             base_clear(module)
             if module is target_block:
                 module_cache.cached_per_module(
                     target_block, "_test_sens", lambda m: m.proj.weight, depth=1
                 )
+            elif module is target_block.proj:
+                module_cache.cached_per_module(
+                    target_block.proj,
+                    "_test_sens_child",
+                    lambda m: m.weight,
+                    depth=0,
+                )
 
-        monkeypatch.setattr(module_cache, "clear_cached", clear_then_read)
+        mp.setattr(module_cache, "clear_cached", clear_then_read)
 
     def _make_dense_proj(seed):
         proj = nn.Linear(64, 64, bias=False)
@@ -7325,51 +7335,239 @@ def test_sensitivity_restore_clears_per_module_cache(monkeypatch):
         mx.eval(proj.weight, proj.scales, proj.biases)
         return proj
 
-    monkeypatch.setattr(
-        oq_mod,
-        "_load_calibration_data",
-        lambda *args, **kwargs: mx.array([[1, 2, 3, 4, 5, 6, 7, 8]]),
-    )
-    quant_helper = TestMeasureSensitivityQuantizedGroupSize()
-
-    for raise_on_perturbed in (False, True):
-        dense_proj = _make_dense_proj(17)
-        dense_orig = dense_proj.weight
-        dense_model, dense_block, dense_refs = _build_cached_model(
-            dense_proj, raise_on_perturbed=raise_on_perturbed
+    with monkeypatch.context() as slot_mp:
+        slot_mp.setattr(module_cache, "_SLOTS", set(module_cache._SLOTS))
+        slot_mp.setattr(
+            oq_mod,
+            "_load_calibration_data",
+            lambda *args, **kwargs: mx.array([[1, 2, 3, 4, 5, 6, 7, 8]]),
         )
-        _install_clear_observer(dense_block)
-        if raise_on_perturbed:
-            with pytest.raises(KeyError, match="boom"):
-                _measure_sensitivity_from_model(
+        quant_helper = TestMeasureSensitivityQuantizedGroupSize()
+
+        for raise_on_perturbed in (False, True):
+            dense_proj = _make_dense_proj(17)
+            dense_orig = dense_proj.weight
+            dense_model, dense_block, dense_refs = _build_cached_model(
+                dense_proj, raise_on_perturbed=raise_on_perturbed
+            )
+            _install_clear_observer(slot_mp, dense_block)
+            if raise_on_perturbed:
+                with pytest.raises(KeyError, match="boom"):
+                    _measure_sensitivity_from_model(
+                        dense_model, None, {"model_type": "llama"}, 4
+                    )
+            else:
+                scores = _measure_sensitivity_from_model(
                     dense_model, None, {"model_type": "llama"}, 4
                 )
-        else:
-            scores = _measure_sensitivity_from_model(
-                dense_model, None, {"model_type": "llama"}, 4
-            )
-            assert set(scores) == {0}
-        assert dense_proj.weight is dense_orig
-        assert dense_refs
-        gc.collect()
-        assert all(ref() is None for ref in dense_refs)
+                assert set(scores) == {0}
+            assert dense_proj.weight is dense_orig
+            assert dense_refs
+            gc.collect()
+            assert all(ref() is None for ref in dense_refs)
 
-        q_proj = _make_quant_proj(19)
-        q_orig = q_proj.weight
-        q_model, q_block, q_refs = _build_cached_model(
-            q_proj, raise_on_perturbed=raise_on_perturbed
+            q_proj = _make_quant_proj(19)
+            q_orig = q_proj.weight
+            q_model, q_block, q_refs = _build_cached_model(
+                q_proj, raise_on_perturbed=raise_on_perturbed
+            )
+            _install_clear_observer(slot_mp, q_block)
+            if raise_on_perturbed:
+                with pytest.raises(KeyError, match="boom"):
+                    quant_helper._measure(slot_mp, q_model)
+            else:
+                q_scores = quant_helper._measure(slot_mp, q_model)
+                assert set(q_scores) == {0}
+            assert q_proj.weight is q_orig
+            assert q_refs
+            gc.collect()
+            assert all(ref() is None for ref in q_refs)
+
+    assert "_test_sens" not in module_cache._SLOTS
+    assert "_test_sens_child" not in module_cache._SLOTS
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+def test_temporary_quantize_block_restores_on_mid_block_error(monkeypatch):
+    from omlx import oq as oq_mod
+
+    class _TwoChildBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = nn.Linear(64, 64, bias=False)
+            self.second = nn.Linear(64, 64, bias=False)
+            self.first.weight = mx.random.normal(
+                (64, 64), key=mx.random.key(23)
+            ).astype(mx.bfloat16)
+            self.second.weight = mx.random.normal(
+                (64, 64), key=mx.random.key(29)
+            ).astype(mx.bfloat16)
+            mx.eval(self.first.weight, self.second.weight)
+
+        def __call__(self, x, mask=None, cache=None, position_ids=None):
+            module_cache.cached_per_module(
+                self, "_test_mid_err", lambda m: m.first.weight, depth=1
+            )
+            module_cache.cached_per_module(
+                self.first, "_test_mid_err_child", lambda m: m.weight, depth=0
+            )
+            return x + self.second(self.first(x))
+
+    class _Inner(nn.Module):
+        def __init__(self, layers):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(64, 64)
+            self.layers = layers
+
+        def __call__(self, x):
+            h = self.embed_tokens(x)
+            for layer in self.layers:
+                h = layer(h)
+            return h
+
+    class _Toy(nn.Module):
+        def __init__(self, layers):
+            super().__init__()
+            self.model = _Inner(layers)
+
+    with monkeypatch.context() as slot_mp:
+        slot_mp.setattr(module_cache, "_SLOTS", set(module_cache._SLOTS))
+        block = _TwoChildBlock()
+        orig_first = block.first.weight
+        orig_second = block.second.weight
+        model = _Toy([block])
+
+        real_qdq = oq_mod._qdq_weight_only
+        temp_refs = []
+        calls = 0
+
+        def failing_qdq(weight, bits, group_size, mode):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                out = real_qdq(weight, bits, group_size, mode)
+                temp_refs.append(weakref.ref(out))
+                return out
+            module_cache.cached_per_module(
+                block, "_test_mid_err", lambda m: m.first.weight, depth=1
+            )
+            module_cache.cached_per_module(
+                block.first, "_test_mid_err_child", lambda m: m.weight, depth=0
+            )
+            raise RuntimeError("boom")
+
+        slot_mp.setattr(
+            oq_mod,
+            "_load_calibration_data",
+            lambda *args, **kwargs: mx.array([[1, 2, 3, 4]]),
         )
-        _install_clear_observer(q_block)
-        if raise_on_perturbed:
-            with pytest.raises(KeyError, match="boom"):
-                quant_helper._measure(monkeypatch, q_model)
-        else:
-            q_scores = quant_helper._measure(monkeypatch, q_model)
-            assert set(q_scores) == {0}
-        assert q_proj.weight is q_orig
-        assert q_refs
+        slot_mp.setattr(oq_mod, "_qdq_weight_only", failing_qdq)
+
+        with pytest.raises(RuntimeError, match="boom"):
+            _measure_sensitivity_from_model(model, None, {"model_type": "llama"}, 4)
+
+        assert calls == 2
+        assert block.first.weight is orig_first
+        assert block.second.weight is orig_second
+        assert len(temp_refs) == 1
         gc.collect()
-        assert all(ref() is None for ref in q_refs)
+        assert temp_refs[0]() is None
+
+    assert "_test_mid_err" not in module_cache._SLOTS
+    assert "_test_mid_err_child" not in module_cache._SLOTS
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+def test_quantized_sensitivity_restores_on_mid_block_error(monkeypatch):
+    from omlx import oq as oq_mod
+
+    def _make_qproj(seed):
+        proj = nn.QuantizedLinear(
+            64, 64, bias=False, group_size=64, bits=8, mode="affine"
+        )
+        w = mx.random.normal((64, 64), key=mx.random.key(seed)).astype(mx.bfloat16)
+        proj.weight, proj.scales, proj.biases = mx.quantize(
+            w, group_size=64, bits=8, mode="affine"
+        )
+        mx.eval(proj.weight, proj.scales, proj.biases)
+        return proj
+
+    class _TwoQuantBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = _make_qproj(31)
+            self.second = _make_qproj(37)
+
+        def __call__(self, x, mask=None, cache=None, position_ids=None):
+            module_cache.cached_per_module(
+                self, "_test_qmid_err", lambda m: m.first.weight, depth=1
+            )
+            module_cache.cached_per_module(
+                self.first, "_test_qmid_err_child", lambda m: m.weight, depth=0
+            )
+            return x + self.second(self.first(x))
+
+    class _Inner(nn.Module):
+        def __init__(self, layers):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(64, 64)
+            self.layers = layers
+
+        def __call__(self, x):
+            h = self.embed_tokens(x)
+            for layer in self.layers:
+                h = layer(h)
+            return h
+
+    class _Toy(nn.Module):
+        def __init__(self, layers):
+            super().__init__()
+            self.model = _Inner(layers)
+
+    with monkeypatch.context() as slot_mp:
+        slot_mp.setattr(module_cache, "_SLOTS", set(module_cache._SLOTS))
+        block = _TwoQuantBlock()
+        orig_first_w = block.first.weight
+        orig_first_s = block.first.scales
+        orig_second_w = block.second.weight
+        model = _Toy([block])
+
+        real_quantize = oq_mod.mx.quantize
+        temp_refs = []
+        calls = 0
+
+        def failing_quantize(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                out = real_quantize(*args, **kwargs)
+                temp_refs.append(weakref.ref(out[0]))
+                return out
+            module_cache.cached_per_module(
+                block, "_test_qmid_err", lambda m: m.first.weight, depth=1
+            )
+            module_cache.cached_per_module(
+                block.first, "_test_qmid_err_child", lambda m: m.weight, depth=0
+            )
+            raise RuntimeError("boom")
+
+        slot_mp.setattr(oq_mod.mx, "quantize", failing_quantize)
+        quant_helper = TestMeasureSensitivityQuantizedGroupSize()
+
+        with pytest.raises(RuntimeError, match="boom"):
+            quant_helper._measure(slot_mp, model)
+
+        assert calls == 2
+        assert block.first.weight is orig_first_w
+        assert block.first.scales is orig_first_s
+        assert block.first.bits == 8
+        assert block.second.weight is orig_second_w
+        assert len(temp_refs) == 1
+        gc.collect()
+        assert temp_refs[0]() is None
+
+    assert "_test_qmid_err" not in module_cache._SLOTS
+    assert "_test_qmid_err_child" not in module_cache._SLOTS
 
 
 # =============================================================================

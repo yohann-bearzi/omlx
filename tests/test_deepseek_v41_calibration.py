@@ -8,10 +8,13 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from omlx import oq
 from omlx.oq import OQImatrixCollector
 from omlx.patches import module_cache
+from omlx.patches.deepseek_v41 import decode_fused, decode_moe, loading
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Expert
+from omlx.patches.deepseek_v41.oqh import iter_expert_grams
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection
 from tests.test_deepseek_v41 import write_affine_checkpoint
 
@@ -494,13 +497,11 @@ def test_sensitivity_replaces_stock_mxfp_format_layers(mode, bits):
 
 
 def test_gram_collector_restore_releases_collector(tmp_path, monkeypatch):
-    from omlx import oq
-    from omlx.patches.deepseek_v41 import loading
-
     source = write_affine_checkpoint(tmp_path, vision=False, bits=4)[0]
     model, _ = loading.load(source, engram_ssd_offload=True)
     try:
-        experts = model.language_model.layers[0].ffn.experts
+        ffn = model.language_model.layers[0].ffn
+        experts = ffn.experts
         orig_w1 = experts.w1
         orig_clear = module_cache.clear_cached
 
@@ -510,21 +511,52 @@ def test_gram_collector_restore_releases_collector(tmp_path, monkeypatch):
                 experts._transform_plan()
 
         monkeypatch.setattr(module_cache, "clear_cached", clear_then_read)
-        gram = oq._OQGramCollector()
-        ref = weakref.ref(gram)
-        gram.install(experts)
-        try:
-            gram.begin_forward()
-            logits = model.language_model(
-                mx.array([[3, 4, 5, 6]]), cache=model.language_model.make_cache()
-            )
-            mx.eval(logits)
-        finally:
-            gram.restore(experts)
-        assert gram.switch_rows
-        assert experts.w1 is orig_w1
-        del gram
-        gc.collect()
-        assert ref() is None
+        for target in (experts, ffn):
+            gram = oq._OQGramCollector()
+            ref = weakref.ref(gram)
+            gram.install(target)
+            try:
+                gram.begin_forward()
+                logits = model.language_model(
+                    mx.array([[3, 4, 5, 6]]), cache=model.language_model.make_cache()
+                )
+                mx.eval(logits)
+            finally:
+                gram.restore(target)
+            assert gram._readers == {}
+            assert gram.switch_rows
+            assert experts.w1 is orig_w1
+            del gram
+            gc.collect()
+            assert ref() is None
     finally:
         model.close()
+
+
+def test_iter_expert_grams_single_token_releases_collector(tmp_path, monkeypatch):
+    source = write_affine_checkpoint(tmp_path, vision=False, bits=4)[0]
+    monkeypatch.setattr(
+        oq, "_load_calibration_data", lambda *args, **kwargs: mx.array([[3]])
+    )
+    orig_make_block_plan = decode_fused._make_block_plan
+
+    def make_block_plan_with_moe(blk, c):
+        decode_moe._plan(blk.ffn, c)
+        return orig_make_block_plan(blk, c)
+
+    monkeypatch.setattr(decode_fused, "_make_block_plan", make_block_plan_with_moe)
+    gen = iter_expert_grams(
+        source, [0, 1], num_samples=1, seq_length=1, layers_per_pass=1
+    )
+    try:
+        i0, exp0, c0 = next(gen)
+        assert i0 == 0
+        ref0 = weakref.ref(c0)
+        del c0, exp0
+        i1, exp1, c1 = next(gen)
+        assert i1 == 1
+        del c1, exp1
+        gc.collect()
+        assert ref0() is None
+    finally:
+        gen.close()

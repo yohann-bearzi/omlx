@@ -17,6 +17,7 @@ from ... import formats, oq
 from ...formats.linear import FormatSwitchLinear, _FormatLayer
 from ...oqh import format as fmt
 from ...oqh import quantize, targets
+from ..module_cache import clear_cached
 from .loading import load
 from .quantization import QuantizedProjection
 
@@ -186,6 +187,8 @@ def iter_expert_grams(
                 core.start_idx, core.end_idx = stages
                 for i, collector in collectors.items():
                     collector.restore(core.layers[i].ffn.experts)
+                    clear_cached(core.layers[i].ffn)
+                    clear_cached(core.layers[i])
             stage_start = group[-1] + 1
             for i in group:
                 yield i, core.layers[i].ffn.experts, collectors[i]

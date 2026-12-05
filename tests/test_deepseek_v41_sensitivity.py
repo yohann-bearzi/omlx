@@ -174,22 +174,77 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
     source = write_affine_checkpoint(tmp_path, vision=False, bits=4)[0]
     model, processor = load(source, engram_ssd_offload=True)
     real_clear = mx.clear_cache
-    calls = []
+    orig_capture = v41_sensitivity._CaptureBlock
+    orig_qp = v41_sensitivity.QuantizedProjection
+    layers = len(model.language_model.layers)
+    captured_first_refs = []
+    temp_refs = []
+    events = []
+
+    class TrackedCapture(orig_capture):
+        def __init__(self, block, samples):
+            super().__init__(block, samples)
+            self._recorded = False
+
+        def __call__(self, *args, **kwargs):
+            out = super().__call__(*args, **kwargs)
+            if not self._recorded:
+                captured_first_refs.append(weakref.ref(self.samples[0][2]))
+                self._recorded = True
+            return out
+
+    class TrackedProjection(orig_qp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            temp_refs.append(weakref.ref(self))
+
+    def progress(phase, done, total):
+        if phase == "measure":
+            events.append(("progress", done))
 
     def counted():
-        calls.append(1)
+        layer_idx = sum(1 for kind, _ in events if kind == "clear")
+        gc.collect()
+        next_alive = (
+            captured_first_refs[layer_idx + 1]() is not None
+            if layer_idx + 1 < layers
+            else True
+        )
+        events.append(
+            (
+                "clear",
+                (
+                    layer_idx,
+                    captured_first_refs[layer_idx]() is None,
+                    all(ref() is None for ref in temp_refs),
+                    next_alive,
+                ),
+            )
+        )
         real_clear()
 
+    monkeypatch.setattr(v41_sensitivity, "_CaptureBlock", TrackedCapture)
+    monkeypatch.setattr(v41_sensitivity, "QuantizedProjection", TrackedProjection)
     monkeypatch.setattr(v41_sensitivity.mx, "clear_cache", counted)
     try:
         scores = measure_sensitivity(
-            model, processor.tokenizer, bits=3, num_samples=2, seq_length=64
+            model,
+            processor.tokenizer,
+            bits=3,
+            num_samples=2,
+            seq_length=64,
+            progress=progress,
         )
-        layers = len(model.language_model.layers)
     finally:
         model.close()
     assert len(scores) == layers
-    assert len(calls) == layers
+    expected_clears = [(i, True, True, True) for i in range(layers)]
+    assert [info for kind, info in events if kind == "clear"] == expected_clears
+    for i in range(layers):
+        clear_pos = events.index(("clear", (i, True, True, True)))
+        assert clear_pos > 0
+        assert events[clear_pos - 1] == ("progress", i)
+        assert events[clear_pos + 1] == ("progress", i + 1)
 
 
 def test_quantized_block_releases_temporaries_on_exception(tmp_path, monkeypatch):
