@@ -2683,6 +2683,7 @@ def _restore_gdn_prework_hooks(monkeypatch, cls, verifier, prework):
         raising=False,
     )
     monkeypatch.setattr(prework, "_PATCHED", False)
+    _restore_arrays_cache_replay_hooks(monkeypatch)
 
 
 def _restore_arrays_cache_replay_hooks(monkeypatch):
@@ -2834,7 +2835,6 @@ def test_gdn_call_wrappers_preserve_markers_and_idempotence(monkeypatch):
     cls = q35.Qwen3_5GatedDeltaNet
     verifier = Qwen3_5BatchInvariantForward
     _restore_gdn_prework_hooks(monkeypatch, cls, verifier, qwen35_gdn_prework)
-    _restore_arrays_cache_replay_hooks(monkeypatch)
 
     orig_call = _unwrap_callable(cls.__call__)
     stock_verify = _unwrap_callable(verifier._gated_delta)
@@ -3080,7 +3080,6 @@ def test_apply_gdn_prework_patch_holds_verify_patch_lock(monkeypatch):
     cls = q35.Qwen3_5GatedDeltaNet
     verifier = Qwen3_5BatchInvariantForward
     _restore_gdn_prework_hooks(monkeypatch, cls, verifier, qwen35_gdn_prework)
-    _restore_arrays_cache_replay_hooks(monkeypatch)
     qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
 
     def sentinel_call(self, inputs, mask=None, cache=None):
@@ -3163,16 +3162,7 @@ def test_gdn_and_replay_patchers_hold_verify_patch_lock(monkeypatch, target):
         assert getattr(cls.__call__, "__wrapped__", None) is sentinel_call
         return
 
-    monkeypatch.setattr(ArraysCache, "_recorded_length", ArraysCache._recorded_length)
-    monkeypatch.setattr(
-        ArraysCache, "commit_speculation", ArraysCache.commit_speculation
-    )
-    monkeypatch.setattr(
-        qwen35_gdn_verify_fused, "_PATCHED", qwen35_gdn_verify_fused._PATCHED
-    )
-    monkeypatch.setattr(
-        qwen35_gdn_verify_fused, "_NORM_CLASS", qwen35_gdn_verify_fused._NORM_CLASS
-    )
+    _restore_arrays_cache_replay_hooks(monkeypatch)
     ArraysCache._recorded_length = _unwrap_callable(ArraysCache._recorded_length)
     ArraysCache.commit_speculation = _unwrap_callable(ArraysCache.commit_speculation)
     qwen35_gdn_verify_fused._PATCHED = False
@@ -3286,6 +3276,7 @@ def test_gdn_prework_tests_restore_arrays_cache_hooks(monkeypatch):
     for fn in (
         test_gdn_call_wrappers_preserve_markers_and_idempotence,
         test_apply_gdn_prework_patch_holds_verify_patch_lock,
+        test_apply_gdn_prework_patch_is_idempotent,
     ):
         ArraysCache._recorded_length = orig_recorded
         ArraysCache.commit_speculation = orig_commit
