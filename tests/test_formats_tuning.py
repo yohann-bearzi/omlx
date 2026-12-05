@@ -1074,6 +1074,33 @@ def test_27b_lut_profile_wildcards_match_tabled_tile_face_on_both_chips(monkeypa
             and m3_reg16.bn == 16
             and m3_reg16.wm == 8
         )
+        for (n, k, rows), expected in (
+            ((6144, 5120, 8), ("steel", "register_fp32", 8, 8, 128, 8, 1)),
+            ((10240, 5120, 8), ("steel", "register_fp32", 8, 8, 128, 8, 1)),
+            ((10240, 5120, 12), ("steel", "register_fp32", 16, 16, 128, 8, 1)),
+            ((12288, 5120, 12), ("steel", "packed_register_fp32", 16, 16, 128, 16, 1)),
+        ):
+            pol = tuning.lookup(
+                "dense_tile",
+                lut_faces[4],
+                dtype=mx.bfloat16,
+                bits=4,
+                group=group,
+                n=n,
+                k=k,
+                rows=rows,
+                chip="applegpu_g15d_c80",
+            )
+            assert pol is not None
+            assert (
+                pol.backend,
+                pol.sched,
+                pol.bm,
+                pol.bn,
+                pol.bk,
+                pol.wm,
+                pol.wn,
+            ) == expected
         m5_prefill = tuning.lookup(
             "dense_tile",
             lut_faces[4],
