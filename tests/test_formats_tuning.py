@@ -718,6 +718,11 @@ def test_27b_shapes_hit_tuned_entries_on_m3u_and_m5(monkeypatch):
     tuning.register_skeleton(
         "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
     )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._STEEL_PACKED_REGISTER_TEXT,
+        variant="packed_register_fp32",
+    )
     tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
     tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
     shapes = {
@@ -767,6 +772,11 @@ def test_27b_oqh_affine_and_row_scale_hit_tuning_tables_both_chips(monkeypatch):
     )
     tuning.register_skeleton(
         "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._STEEL_PACKED_REGISTER_TEXT,
+        variant="packed_register_fp32",
     )
     tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
     tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
@@ -859,6 +869,11 @@ def test_27b_lut_profile_wildcards_match_tabled_tile_face_on_both_chips(monkeypa
     )
     tuning.register_skeleton(
         "dense_tile", tile_dense._STEEL_QMV_TEXT, variant="register_qmv_fp32"
+    )
+    tuning.register_skeleton(
+        "dense_tile",
+        tile_dense._STEEL_PACKED_REGISTER_TEXT,
+        variant="packed_register_fp32",
     )
     tuning.register_skeleton("mma_tile", verify_skeleton._skeleton_material())
     tuning.register_skeleton("msg_tile", verify_skeleton._msg_skeleton_material())
@@ -1021,6 +1036,25 @@ def test_27b_lut_profile_wildcards_match_tabled_tile_face_on_both_chips(monkeypa
             and m3_reg8.sched == "register_fp32"
             and m3_reg8.bm == 8
         )
+        m3_packed8 = tuning.lookup(
+            "dense_tile",
+            lut_faces[4],
+            dtype=mx.bfloat16,
+            bits=4,
+            group=group,
+            n=5120,
+            k=17408,
+            rows=8,
+            chip="applegpu_g15d_c80",
+        )
+        assert (
+            m3_packed8 is not None
+            and m3_packed8.backend == "steel"
+            and m3_packed8.sched == "packed_register_fp32"
+            and m3_packed8.bm == 8
+            and m3_packed8.bn == 16
+            and m3_packed8.wm == 16
+        )
         m3_reg16 = tuning.lookup(
             "dense_tile",
             lut_faces[4],
@@ -1037,6 +1071,8 @@ def test_27b_lut_profile_wildcards_match_tabled_tile_face_on_both_chips(monkeypa
             and m3_reg16.backend == "steel"
             and m3_reg16.sched == "register_fp32"
             and m3_reg16.bm == 16
+            and m3_reg16.bn == 16
+            and m3_reg16.wm == 8
         )
         m5_prefill = tuning.lookup(
             "dense_tile",
