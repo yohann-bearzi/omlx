@@ -129,6 +129,8 @@ def _wrap_mixer(
     x_arg: str,
     token_args: tuple[str, ...] = (),
 ) -> None:
+    if getattr(cls.__call__, "_omlx_packed_mixer", False):
+        return
     with transforms._VERIFY_PATCH_LOCK:
         current = cls.__call__
         if getattr(current, "_omlx_packed_mixer", False):

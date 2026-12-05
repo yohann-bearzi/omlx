@@ -2918,8 +2918,10 @@ def test_gdn_call_wrappers_preserve_markers_and_idempotence(monkeypatch):
     )
 
     _reset()
-    ArraysCache._recorded_length = _unwrap_callable(ArraysCache._recorded_length)
-    ArraysCache.commit_speculation = _unwrap_callable(ArraysCache.commit_speculation)
+    orig_recorded = _unwrap_callable(ArraysCache._recorded_length)
+    orig_commit = _unwrap_callable(ArraysCache.commit_speculation)
+    ArraysCache._recorded_length = orig_recorded
+    ArraysCache.commit_speculation = orig_commit
     qwen35_gdn_verify_fused._PATCHED = False
     barrier = threading.Barrier(4)
 
@@ -2949,6 +2951,8 @@ def test_gdn_call_wrappers_preserve_markers_and_idempotence(monkeypatch):
         assert depth <= 3
         cur = cur.__wrapped__
     assert depth == 3
+    assert getattr(ArraysCache._recorded_length, "__wrapped__", None) is orig_recorded
+    assert getattr(ArraysCache.commit_speculation, "__wrapped__", None) is orig_commit
     qwen35_gdn_prework._PATCHED = False
     assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
     qwen35_q4_mlp.apply_qwen35_vlm_gdn_projection_hook()
@@ -3070,3 +3074,123 @@ def test_apply_gdn_prework_patch_holds_verify_patch_lock(monkeypatch):
         getattr(verifier._gated_delta, "_omlx_gdn_prework_original", None)
         is sentinel_verify
     )
+
+
+@pytest.mark.parametrize(
+    "target", ["projection_hook", "packed_mixer", "arrays_cache_replay"]
+)
+def test_gdn_and_replay_patchers_hold_verify_patch_lock(monkeypatch, target):
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen3_5 import language as q35
+
+    from omlx.patches import qwen35_gdn_verify_fused, qwen35_q4_mlp
+    from omlx.prefill import packed
+
+    cls = q35.Qwen3_5GatedDeltaNet
+    errors = []
+
+    if target in ("projection_hook", "packed_mixer"):
+        monkeypatch.setattr(cls, "__call__", cls.__call__)
+        cls.__call__ = _unwrap_callable(cls.__call__)
+
+        def sentinel_call(self, inputs, mask=None, cache=None):
+            return inputs
+
+        def _worker():
+            try:
+                if target == "projection_hook":
+                    qwen35_q4_mlp.apply_qwen35_vlm_gdn_projection_hook()
+                else:
+                    packed._wrap_mixer(
+                        cls, q35._create_qwen3_5_ssm_mask, x_arg="inputs"
+                    )
+            except BaseException as exc:
+                errors.append(exc)
+
+        with transforms._VERIFY_PATCH_LOCK:
+            t = threading.Thread(target=_worker)
+            t.start()
+            t.join(0.25)
+            alive = t.is_alive()
+            cls.__call__ = sentinel_call
+        t.join(5.0)
+        assert alive, f"{target} bypassed _VERIFY_PATCH_LOCK"
+        assert not t.is_alive()
+        assert not errors
+        assert getattr(cls.__call__, "__wrapped__", None) is sentinel_call
+        return
+
+    monkeypatch.setattr(ArraysCache, "_recorded_length", ArraysCache._recorded_length)
+    monkeypatch.setattr(
+        ArraysCache, "commit_speculation", ArraysCache.commit_speculation
+    )
+    monkeypatch.setattr(
+        qwen35_gdn_verify_fused, "_PATCHED", qwen35_gdn_verify_fused._PATCHED
+    )
+    monkeypatch.setattr(
+        qwen35_gdn_verify_fused, "_NORM_CLASS", qwen35_gdn_verify_fused._NORM_CLASS
+    )
+    ArraysCache._recorded_length = _unwrap_callable(ArraysCache._recorded_length)
+    ArraysCache.commit_speculation = _unwrap_callable(ArraysCache.commit_speculation)
+    qwen35_gdn_verify_fused._PATCHED = False
+
+    def sentinel_recorded(self, index):
+        return 0
+
+    def sentinel_commit(self, lengths, generation=None):
+        return None
+
+    def _worker():
+        try:
+            qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+        except BaseException as exc:
+            errors.append(exc)
+
+    with transforms._VERIFY_PATCH_LOCK:
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join(0.25)
+        alive = t.is_alive()
+        ArraysCache._recorded_length = sentinel_recorded
+        ArraysCache.commit_speculation = sentinel_commit
+    t.join(5.0)
+    assert alive, "arrays_cache_replay bypassed _VERIFY_PATCH_LOCK"
+    assert not t.is_alive()
+    assert not errors
+    assert (
+        getattr(ArraysCache._recorded_length, "__wrapped__", None) is sentinel_recorded
+    )
+    assert (
+        getattr(ArraysCache.commit_speculation, "__wrapped__", None) is sentinel_commit
+    )
+
+
+def test_wrap_mixer_fast_path_skips_lock_when_already_wrapped():
+    from omlx.prefill import packed
+
+    class DummyMixer:
+        def __call__(self, inputs, mask=None, cache=None):
+            return inputs
+
+    packed._wrap_mixer(DummyMixer, lambda x, c: None, x_arg="inputs")
+    wrapped = DummyMixer.__call__
+    assert getattr(wrapped, "_omlx_packed_mixer", False) is True
+
+    errors = []
+
+    def _worker():
+        try:
+            packed._wrap_mixer(DummyMixer, lambda x, c: None, x_arg="inputs")
+        except BaseException as exc:
+            errors.append(exc)
+
+    with transforms._VERIFY_PATCH_LOCK:
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join(1.0)
+        alive = t.is_alive()
+    t.join(5.0)
+    assert not alive, "_wrap_mixer acquired _VERIFY_PATCH_LOCK when already wrapped"
+    assert not t.is_alive()
+    assert not errors
+    assert DummyMixer.__call__ is wrapped
