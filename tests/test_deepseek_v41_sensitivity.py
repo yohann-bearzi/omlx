@@ -184,15 +184,12 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
     class TrackedCapture(orig_capture):
         def __init__(self, block, samples):
             super().__init__(block, samples)
-            self._recorded = False
+            self._refs = []
+            captured_refs.append(self._refs)
 
         def __call__(self, *args, **kwargs):
             out = super().__call__(*args, **kwargs)
-            if not self._recorded:
-                captured_refs.append(
-                    [weakref.ref(sample[2]) for sample in self.samples]
-                )
-                self._recorded = True
+            self._refs.append(weakref.ref(self.samples[-1][2]))
             return out
 
     class TrackedProjection(orig_qp):
@@ -208,7 +205,7 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
         layer_idx = sum(1 for kind, _ in events if kind == "clear")
         gc.collect()
         next_alive = (
-            any(ref() is not None for ref in captured_refs[layer_idx + 1])
+            all(ref() is not None for ref in captured_refs[layer_idx + 1])
             if layer_idx + 1 < layers
             else True
         )
@@ -233,13 +230,14 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
             model,
             processor.tokenizer,
             bits=3,
-            num_samples=1,
+            num_samples=2,
             seq_length=64,
             progress=progress,
         )
     finally:
         model.close()
     assert len(scores) == layers
+    assert [len(refs) for refs in captured_refs] == [2] * layers
     expected_clears = [(i, True, True, True) for i in range(layers)]
     assert [info for kind, info in events if kind == "clear"] == expected_clears
     for i in range(layers):
