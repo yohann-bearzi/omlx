@@ -876,15 +876,16 @@ def test_27b_lut_profile_wildcards_match_tabled_tile_face_on_both_chips(monkeypa
     assert tuning.table_profile(lut_tg_max) == "lut_tg"
     assert tuning.table_profile(plain_face) == "plain"
 
-    large_shapes = (
+    oqel_27b_shapes = (
         (10240, 5120),
         (6144, 5120),
         (17408, 5120),
         (5120, 17408),
         (12288, 5120),
-        (5120, 6144),
     )
+    large_shapes = (*oqel_27b_shapes, (5120, 6144))
     small_shapes = ((1024, 5120), (48, 5120))
+    gate_rows = (2, 3, 4, 5, 8, 9, 12, 16, 24, 32, 48, 64, 512, 1024, 2047, 2048, 4096)
 
     m3u_expected = {
         **{
@@ -892,11 +893,9 @@ def test_27b_lut_profile_wildcards_match_tabled_tile_face_on_both_chips(monkeypa
             for n, k in small_shapes
             for bits in (3, 4)
         },
-        **{
-            (bits, n, k): (2, 3, 4, 32, 64, 512, 2048, 4096)
-            for n, k in large_shapes
-            for bits in (3, 4)
-        },
+        **{(3, n, k): (2, 3, 4, 32, 64, 512, 2048, 4096) for n, k in large_shapes},
+        (4, 5120, 6144): (2, 3, 4, 32, 64, 512, 2048, 4096),
+        **{(4, n, k): gate_rows for n, k in oqel_27b_shapes},
     }
     m5_expected = {
         (4, 48, 5120): (2, 3, 4, 8, 16, 48, 64, 512, 2048, 4096),
@@ -905,16 +904,12 @@ def test_27b_lut_profile_wildcards_match_tabled_tile_face_on_both_chips(monkeypa
         (3, 1024, 5120): (2, 3, 4, 8, 12, 16, 24, 48, 2048, 4096),
         (4, 5120, 6144): (2, 3, 4, 8, 16),
         (3, 5120, 6144): (2, 3, 4),
-        (4, 6144, 5120): (2, 3, 16, 48, 64),
         (3, 6144, 5120): (2, 3, 4, 48, 64),
-        (4, 10240, 5120): (2, 3),
         (3, 10240, 5120): (2, 3, 4),
-        (4, 12288, 5120): (2, 3, 4, 8, 48, 64),
         (3, 12288, 5120): (2, 3, 4, 64),
-        (4, 5120, 17408): (2, 3, 4, 8),
         (3, 5120, 17408): (2, 3, 4),
-        (4, 17408, 5120): (2, 3, 8),
         (3, 17408, 5120): (2, 3, 4),
+        **{(4, n, k): gate_rows for n, k in oqel_27b_shapes},
     }
 
     routes = ("dense_tile", "mma_tile", "msg_tile")
@@ -1009,7 +1004,83 @@ def test_27b_lut_profile_wildcards_match_tabled_tile_face_on_both_chips(monkeypa
         assert m5_nax is not None and m5_nax.backend == "nax"
         assert (m5_nax.bm, m5_nax.bn, m5_nax.bk, m5_nax.sched) == (96, 64, 128, "seg")
 
-    for n, k in large_shapes:
+        m3_reg8 = tuning.lookup(
+            "dense_tile",
+            lut_faces[4],
+            dtype=mx.bfloat16,
+            bits=4,
+            group=group,
+            n=17408,
+            k=5120,
+            rows=5,
+            chip="applegpu_g15d_c80",
+        )
+        assert (
+            m3_reg8 is not None
+            and m3_reg8.backend == "steel"
+            and m3_reg8.sched == "register_fp32"
+            and m3_reg8.bm == 8
+        )
+        m3_reg16 = tuning.lookup(
+            "dense_tile",
+            lut_faces[4],
+            dtype=mx.bfloat16,
+            bits=4,
+            group=group,
+            n=5120,
+            k=17408,
+            rows=12,
+            chip="applegpu_g15d_c80",
+        )
+        assert (
+            m3_reg16 is not None
+            and m3_reg16.backend == "steel"
+            and m3_reg16.sched == "register_fp32"
+            and m3_reg16.bm == 16
+        )
+        m5_prefill = tuning.lookup(
+            "dense_tile",
+            lut_faces[4],
+            dtype=mx.bfloat16,
+            bits=4,
+            group=group,
+            n=17408,
+            k=5120,
+            rows=2048,
+            chip="applegpu_g17s_c40",
+        )
+        assert m5_prefill is not None and m5_prefill.backend == "nax"
+        assert (
+            m5_prefill.bm,
+            m5_prefill.bn,
+            m5_prefill.bk,
+            m5_prefill.wm,
+            m5_prefill.wn,
+            m5_prefill.sched,
+        ) == (128, 64, 128, 2, 2, "seg")
+
+    aff_b4g64 = affine.tile_face(4, 64, mx.bfloat16)
+    for n, k in ((10240, 5120), (6144, 5120), (5120, 17408)):
+        for rows in (5, 7):
+            pol = tuning.lookup(
+                "dense_tile",
+                aff_b4g64,
+                dtype=mx.bfloat16,
+                bits=4,
+                group=64,
+                n=n,
+                k=k,
+                rows=rows,
+                chip="applegpu_g15d_c80",
+            )
+            assert (
+                pol is not None
+                and pol.backend == "steel"
+                and pol.sched == "register_fp32"
+                and pol.bm == 8
+            )
+
+    for n, k in ((5120, 6144),):
         for rows in (8, 16):
             assert all(
                 tuning.lookup(
