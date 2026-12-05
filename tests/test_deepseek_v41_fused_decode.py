@@ -24,7 +24,7 @@ import pytest
 from mlx.utils import tree_flatten
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
-from omlx.formats import testing
+from omlx.formats import mxfp, testing
 from omlx.formats.linear import FormatSwitchLinear
 from omlx.oqh import format as oqh_format
 from omlx.oqh import loading as oqh_loading
@@ -1691,3 +1691,56 @@ def test_warm_model_heterogeneous_moe_key_asymmetric_rot_and_plan_invalidation(
     assert rebuilt.rot_x[1][0] is new_s
     ex0.w3["oqh_signs"] = -new_s
     assert decode_moe._plan(model.layers[0].ffn, c) is None
+
+
+@pytest.mark.parametrize("nb", [4, 10])
+def test_v41_tile_staged_group_scale_extremes_and_multi_tile(nb):
+    k, dim = 64, 16
+    # Row 0: s=0 (2^-127), codes=0x01 (2^-9) -> needs unscaled MMA before scaling to avoid FTZ.
+    # Rows 1..3: s=254, 246 (big=false edge), 247 (big=true edge), codes=0x38 (1.0).
+    # Row 4: s=255 (NaN). Row 5: s=127 (1.0), codes=0x38 (1.0).
+    w_bytes = np.full((dim, k), 0x38, dtype=np.uint8)
+    w_bytes[0, :] = 0x01
+    w_u32 = mx.array(w_bytes.view(np.uint32))
+    sc_np = np.full((dim, k // 32), 127, dtype=np.uint8)
+    sc_np[0, :] = 0
+    sc_np[1, :] = 254
+    sc_np[2, :] = 246
+    sc_np[3, :] = 247
+    sc_np[4, :] = 255
+    scales = mx.array(sc_np)
+
+    hqs_np = np.ones((nb, k), dtype=np.float32)
+    hqs_np[0, :] = float(2.0**30)
+    hqs_np[1, :] = float(2.0**-100)
+    if nb > 8:
+        hqs_np[8, :] = float(2.0**30)
+        hqs_np[9, :] = float(2.0**-100)
+    hqs = mx.array(hqs_np, mx.bfloat16).reshape(nb * k)
+
+    decode_moe._kernel.cache_clear()
+    kern = decode_moe._kernel(
+        "down_s_nb_mma", (("S2", mxfp._tile(8)),), False, False, False
+    )
+    out = kern(
+        inputs=[hqs, w_u32, scales],
+        template=[("DIM", dim), ("INTER", k), ("NB", nb)],
+        grid=(dim // 8 * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(nb * dim,)],
+        output_dtypes=[mx.bfloat16],
+    )[0].reshape(nb, dim)
+    mx.eval(out)
+    got = np.asarray(out.astype(mx.float32))
+
+    check_hi = (0, 8) if nb > 8 else (0,)
+    check_lo = (1, 9) if nb > 8 else (1,)
+    for b in check_hi:
+        assert got[b, 0] == float(2.0**-100), (nb, b, got[b, 0])
+        assert np.isnan(got[b, 4]), (nb, b, got[b, 4])
+    for b in check_lo:
+        assert got[b, 1] == float(2.0**33), (nb, b, got[b, 1])
+        assert got[b, 2] == float(2.0**25), (nb, b, got[b, 2])
+        assert got[b, 3] == float(2.0**26), (nb, b, got[b, 3])
+    assert got[2, 5] == 64.0
+    assert np.isnan(got[2, 4])

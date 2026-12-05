@@ -384,6 +384,25 @@ METAL_FUNC void v41_up(A a, B b, size_t row, const device X* x, uint lane,
 
 _TILE_HEADER = r"""
 #include <metal_simdgroup_matrix>
+template <typename R, typename = void>
+struct omlx_v41_group_scale { static constant constexpr bool value = false; };
+template <typename R>
+struct omlx_v41_group_scale<R, omlx_void<decltype(R::Staged::HAS_GROUP_SCALE)>> {
+    static constant constexpr bool value =
+        R::Staged::HAS_GROUP_SCALE && (R::GROUP == 32)
+        && metal::is_same_v<typename R::Staged::Scale, uchar>;
+};
+
+template <typename R>
+METAL_FUNC float v41_scale_fma(float acc, float v, uchar s) {
+    const float scale_unit = R::Staged::decode_scale(127u).factor;
+    const uint shift = (as_type<uint>(scale_unit) >> 23) - 127u;
+    const bool big = uint(s) >= 255u - shift;
+    const uint e1 = s == 255u ? 0x7fc00000u : ((uint(s) + (big ? 0u : shift)) << 23);
+    const float f2 = big ? scale_unit : 1.0f;
+    return metal::fma(v * as_type<float>(e1), f2, acc);
+}
+
 template <int K, int NB, int KS = 2, int STRIDE = K, bool GROUPED = false, typename F, typename X>
 METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint ks,
                          threadgroup float* red, threadgroup float* t0, threadgroup float* t1) {
@@ -397,6 +416,45 @@ METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint 
         simdgroup_matrix<float, 8, 8> acc[CT], a, b;
         for (int c = 0; c < CT; ++c)
             for (int e = 0; e < 2; ++e) acc[c].thread_elements()[e] = 0;
+        if constexpr (omlx_v41_group_scale<R>::value) {
+            bool valid[CT][2];
+            const device X* xp[CT][2];
+            for (int c = 0; c < CT; ++c)
+                for (int e = 0; e < 2; ++e) {
+                    const uint v = 8 * c + fn + e;
+                    valid[c][e] = v < uint(NB);
+                    xp[c][e] = x + size_t(valid[c][e] ? v : 0) * STRIDE + 4 * fm;
+                }
+            for (uint g = ks * (K / 32) / KS; g < (ks + 1) * (K / 32) / KS; ++g) {
+                const uint base = g * 32;
+                const auto q = R::Staged::fetch(r, base / 8 + fn / 2);
+                const float4 wx = R::Staged::decode4_raw(q, 0);
+                const float4 wy = R::Staged::decode4_raw(q, 1);
+                float4 xv[CT][2];
+                for (int c = 0; c < CT; ++c)
+                    for (int e = 0; e < 2; ++e)
+                        xv[c][e] = valid[c][e]
+                            ? float4(xp[c][e][base], xp[c][e][base + 1], xp[c][e][base + 2], xp[c][e][base + 3])
+                            : float4(0.0f);
+                simdgroup_matrix<float, 8, 8> part[CT];
+                for (int c = 0; c < CT; ++c)
+                    for (int e = 0; e < 2; ++e) part[c].thread_elements()[e] = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    a.thread_elements()[0] = wx[j];
+                    a.thread_elements()[1] = wy[j];
+                    for (int c = 0; c < CT; ++c) {
+                        b.thread_elements()[0] = xv[c][0][j];
+                        b.thread_elements()[1] = xv[c][1][j];
+                        simdgroup_multiply_accumulate(part[c], a, b, part[c]);
+                    }
+                }
+                const uchar se = R::Staged::fetch_scale(r, g);
+                for (int c = 0; c < CT; ++c)
+                    for (int e = 0; e < 2; ++e)
+                        acc[c].thread_elements()[e] = v41_scale_fma<R>(
+                            acc[c].thread_elements()[e], part[c].thread_elements()[e], se);
+            }
+        } else {
         V41_K_LOOP
         for (uint block = ks * (K / 32) / KS; block < (ks + 1) * (K / 32) / KS; ++block) {
             const uint k = 32 * block, run = k / 8 + fn / 2;
@@ -432,6 +490,7 @@ METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint 
                     const float v = part[c].thread_elements()[e];
                     acc[c].thread_elements()[e] = GROUPED ? acc[c].thread_elements()[e] + v : v;
                 }
+        }
         }
         for (int c = 0; c < CT; ++c)
             for (int e = 0; e < 2; ++e) {
@@ -530,7 +589,9 @@ def _kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
     for role, face in bindings:
         shared = batched and role.startswith("S") and not tile
         pair = kind == "up_s_nb" and unrolled and role.startswith("S")
-        inputs.extend(matrices.add(role, face, shared=shared, pair=pair))
+        inputs.extend(
+            matrices.add(role, face.staged if tile else face, shared=shared, pair=pair)
+        )
         if shared:
             source = source.replace(role + "_VPT", str(face.vpt))
     if rotate_x and routed_up:
