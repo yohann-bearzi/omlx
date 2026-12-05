@@ -1787,14 +1787,34 @@ def test_tile_header_omits_group_scale_for_non_mxfp(monkeypatch):
         decode_moe._kernel("down_s_nb_mma", (("S2", aff_face),), False, False)
         decode_layer._build_kernel("woa_mma", (("W", mxfp._tile(8)),), False, False, 1)
         decode_moe._kernel("down_s_nb_mma", (("S2", mxfp._tile(8)),), False, False)
+        sentinel_face = replace(
+            aff_face, key="sentinel_tile", staged_source="// STAGED_SENTINEL"
+        )
+        decode_moe._kernel("down_s_nb_mma", (("S2", sentinel_face),), False, False)
+        decode_moe._kernel(
+            "up_s_nb_mma",
+            (("S1", mxfp._tile(8)), ("S3", aff_face)),
+            False,
+            False,
+        )
 
-    aff_headers = [h for n, h in headers.items() if "affine_tile" in n]
+    aff_headers = [
+        h for n, h in headers.items() if "down_s_nb_mma_affine_tile" in n
+    ]
     dl_headers = [h for n, h in headers.items() if n.startswith("v41_decode_woa_mma")]
     mxfp_headers = [h for n, h in headers.items() if "down_s_nb_mma_mxfp8_tile" in n]
     assert len(aff_headers) == 1 and "v41_scale_fma" not in aff_headers[0]
     assert "omlx_v41_group_scale" not in aff_headers[0]
     assert len(dl_headers) == 1 and "v41_scale_fma" not in dl_headers[0]
     assert len(mxfp_headers) == 1 and "v41_scale_fma" in mxfp_headers[0]
+    sentinel_headers = [h for n, h in headers.items() if "sentinel_tile" in n]
+    mixed_headers = [
+        h
+        for n, h in headers.items()
+        if "up_s_nb_mma" in n and "mxfp8_tile" in n and "affine_tile" in n
+    ]
+    assert len(sentinel_headers) == 1 and "STAGED_SENTINEL" not in sentinel_headers[0]
+    assert len(mixed_headers) == 1 and "v41_scale_fma" in mixed_headers[0]
 
     # A Staged face with HAS_GROUP_SCALE=false and no Scale typedef must SFINAE cleanly.
     matrices = Matrices()

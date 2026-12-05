@@ -1708,3 +1708,28 @@ def test_sorted_blocks_prepared_rejects_mismatched_transforms(monkeypatch):
         assert out is not None
         mx.eval(out)
         assert out.shape == (16, 1, 2 * n)
+
+        # A non-prepared paired call rotates the input itself.
+        weight = mx.ones((experts, *layout["weight"][0]), mx.uint32)
+        w1n = FormatSwitchLinear(
+            fmt, 3, 0, k, {**base_tensors, "weight": weight, "oqh_signs": signs}
+        )
+        w3n = FormatSwitchLinear(
+            fmt, 3, 0, k, {**base_tensors, "weight": weight, "oqh_signs": signs}
+        )
+        nonzero_x = mx.ones((16, 1, k), mx.bfloat16)
+        paired = w1n._sorted_blocks(
+            nonzero_x, idx, w1n._keep(), w3n, prepared=False
+        )
+        assert paired is not None
+        want = mx.concatenate(
+            [
+                w1n(nonzero_x, idx, sorted_indices=True),
+                w3n(nonzero_x, idx, sorted_indices=True),
+            ],
+            axis=-1,
+        )
+        mx.eval(paired, want)
+        assert mx.array_equal(
+            mx.view(paired, mx.uint8), mx.view(want, mx.uint8)
+        ).item()
