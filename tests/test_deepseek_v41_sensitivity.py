@@ -1,6 +1,7 @@
 """V4.1 layer sensitivity preserves the full-forward cache and weights."""
 
 import gc
+import inspect
 import weakref
 from types import SimpleNamespace
 
@@ -202,6 +203,10 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
             events.append(("progress", done))
 
     def counted():
+        frame = inspect.currentframe().f_back
+        for name in ("row", "reference", "actual", "original", "converted"):
+            assert frame.f_locals.get(name, None) is None, name
+        assert "baseline" not in frame.f_locals
         layer_idx = sum(1 for kind, _ in events if kind == "clear")
         gc.collect()
         next_alive = (
