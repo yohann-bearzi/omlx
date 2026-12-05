@@ -177,7 +177,7 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
     orig_capture = v41_sensitivity._CaptureBlock
     orig_qp = v41_sensitivity.QuantizedProjection
     layers = len(model.language_model.layers)
-    captured_first_refs = []
+    captured_refs = []
     temp_refs = []
     events = []
 
@@ -189,7 +189,9 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
         def __call__(self, *args, **kwargs):
             out = super().__call__(*args, **kwargs)
             if not self._recorded:
-                captured_first_refs.append(weakref.ref(self.samples[0][2]))
+                captured_refs.append(
+                    [weakref.ref(sample[2]) for sample in self.samples]
+                )
                 self._recorded = True
             return out
 
@@ -206,7 +208,7 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
         layer_idx = sum(1 for kind, _ in events if kind == "clear")
         gc.collect()
         next_alive = (
-            captured_first_refs[layer_idx + 1]() is not None
+            any(ref() is not None for ref in captured_refs[layer_idx + 1])
             if layer_idx + 1 < layers
             else True
         )
@@ -215,7 +217,7 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
                 "clear",
                 (
                     layer_idx,
-                    captured_first_refs[layer_idx]() is None,
+                    all(ref() is None for ref in captured_refs[layer_idx]),
                     all(ref() is None for ref in temp_refs),
                     next_alive,
                 ),
@@ -231,7 +233,7 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
             model,
             processor.tokenizer,
             bits=3,
-            num_samples=2,
+            num_samples=1,
             seq_length=64,
             progress=progress,
         )

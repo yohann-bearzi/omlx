@@ -173,6 +173,7 @@ def measure_sensitivity(
         # Release this layer's retained inputs as soon as its measurement ends.
         rows.clear()
         del baseline
+        row = reference = actual = original = converted = None
         mx.clear_cache()
         if progress:
             progress("measure", index + 1, len(layers))

@@ -7388,7 +7388,8 @@ def test_sensitivity_restore_clears_per_module_cache(monkeypatch):
 
 
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
-def test_temporary_quantize_block_restores_on_mid_block_error(monkeypatch):
+@pytest.mark.parametrize("exc_cls", [RuntimeError, KeyboardInterrupt])
+def test_temporary_quantize_block_restores_on_mid_block_error(monkeypatch, exc_cls):
     from omlx import oq as oq_mod
 
     class _TwoChildBlock(nn.Module):
@@ -7454,7 +7455,7 @@ def test_temporary_quantize_block_restores_on_mid_block_error(monkeypatch):
             module_cache.cached_per_module(
                 block.first, "_test_mid_err_child", lambda m: m.weight, depth=0
             )
-            raise RuntimeError("boom")
+            raise exc_cls("boom")
 
         slot_mp.setattr(
             oq_mod,
@@ -7463,7 +7464,7 @@ def test_temporary_quantize_block_restores_on_mid_block_error(monkeypatch):
         )
         slot_mp.setattr(oq_mod, "_qdq_weight_only", failing_qdq)
 
-        with pytest.raises(RuntimeError, match="boom"):
+        with pytest.raises(exc_cls, match="boom"):
             _measure_sensitivity_from_model(model, None, {"model_type": "llama"}, 4)
 
         assert calls == 2
