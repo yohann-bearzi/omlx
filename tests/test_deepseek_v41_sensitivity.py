@@ -171,6 +171,14 @@ def test_measure_sensitivity_releases_temporary_quantized_projections(
         model.close()
 
 
+def _assert_sensitivity_frame_released(frame):
+    assert frame is not None and frame.f_code is measure_sensitivity.__code__
+    locals_map = frame.f_locals
+    for name in ("baseline", "row", "reference", "actual", "original", "converted"):
+        assert name in frame.f_code.co_varnames, name
+        assert locals_map.get(name) is None, name
+
+
 def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch):
     source = write_affine_checkpoint(tmp_path, vision=False, bits=4)[0]
     model, processor = load(source, engram_ssd_offload=True)
@@ -203,10 +211,7 @@ def test_measure_sensitivity_clears_metal_cache_per_layer(tmp_path, monkeypatch)
             events.append(("progress", done))
 
     def counted():
-        frame = inspect.currentframe().f_back
-        for name in ("row", "reference", "actual", "original", "converted"):
-            assert frame.f_locals.get(name, None) is None, name
-        assert "baseline" not in frame.f_locals
+        _assert_sensitivity_frame_released(inspect.currentframe().f_back)
         layer_idx = sum(1 for kind, _ in events if kind == "clear")
         gc.collect()
         next_alive = (
@@ -290,3 +295,8 @@ def test_quantized_block_releases_temporaries_on_exception(tmp_path, monkeypatch
         assert all(ref() is None for ref in refs)
     finally:
         model.close()
+
+
+def test_assert_sensitivity_frame_released_rejects_wrong_frame():
+    with pytest.raises(AssertionError):
+        _assert_sensitivity_frame_released(inspect.currentframe())
