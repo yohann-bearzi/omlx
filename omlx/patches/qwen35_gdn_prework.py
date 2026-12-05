@@ -43,7 +43,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 
 from .. import formats
-from ..formats import kernels
+from ..formats import kernels, transforms
 from ..formats.linear import FormatLinear
 from . import qwen35_gdn_verify_fused
 from .module_cache import cached_per_module
@@ -2235,425 +2235,445 @@ def apply_qwen35_gdn_prework_patch() -> bool:
     from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
     from mlx_vlm.speculative.ops.linear import _target_verify_linears
 
-    cls = q35.Qwen3_5GatedDeltaNet
-    decode_patched = (
-        getattr(cls.__call__, "_omlx_gdn_prework_original", None) is not None
-    )
-    verify_patched = (
-        getattr(
-            Qwen3_5BatchInvariantForward._gated_delta,
-            "_omlx_gdn_prework_original",
-            None,
+    # Apply outside _VERIFY_PATCH_LOCK (non-reentrant threading.Lock).
+    qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+    with transforms._VERIFY_PATCH_LOCK:
+        if _PATCHED:
+            return True
+        cls = q35.Qwen3_5GatedDeltaNet
+        original = cls.__call__
+        original_verify = Qwen3_5BatchInvariantForward._gated_delta
+        decode_patched = (
+            getattr(original, "_omlx_gdn_prework_original", None) is not None
         )
-        is not None
-    )
-    if decode_patched and verify_patched:
-        cls._omlx_gdn_prework_patched = True
-        qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
-        _PATCHED = True
-        return True
-    original = cls.__call__
-    original_verify = Qwen3_5BatchInvariantForward._gated_delta
-    scales = {
-        dtype: (mx.array(128**-1, dtype=dtype), mx.array(128**-0.5, dtype=dtype))
-        for dtype in (mx.float16, mx.bfloat16)
-    }
+        verify_patched = (
+            getattr(original_verify, "_omlx_gdn_prework_original", None) is not None
+        )
+        if decode_patched and verify_patched:
+            cls._omlx_gdn_prework_patched = True
+            _PATCHED = True
+            return True
+        scales = {
+            dtype: (mx.array(128**-1, dtype=dtype), mx.array(128**-0.5, dtype=dtype))
+            for dtype in (mx.float16, mx.bfloat16)
+        }
 
-    def qwen4_decode(self, plan, inputs, cache):
-        """The fused B1/T1 decode on a cached plan, bit-identical to the per-call
-        path below: in-projection, one step launch (prework, recurrence and
-        norm-gate) and out-projection, each switchable back to its stock form."""
-        (
-            projections,
-            conv_w,
-            q_scale,
-            A_log,
-            dt_bias,
-            norm_w,
-            eps,
-            out_proj,
-            hk,
-            hv,
-            dk,
-            dv,
-            in_qmv,
-            out_qmv,
-            _stacked,
-        ) = plan
-        if in_qmv is not None and _QWEN4_DECODE_QMV:
-            projected = in_qmv(inputs)
-            mixed_qkv, z, b, a = mx.split(projected, _QWEN4_GDN_SPLITS, axis=-1)
-        else:
-            mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
-        if _QWEN4_DECODE_STEP_FUSED:
-            conv_state, state, gated = qwen4_decode_step_fused(
-                mixed_qkv,
-                z,
-                b,
-                a,
-                cache[0],
+        def qwen4_decode(self, plan, inputs, cache):
+            """The fused B1/T1 decode on a cached plan, bit-identical to the per-call
+            path below: in-projection, one step launch (prework, recurrence and
+            norm-gate) and out-projection, each switchable back to its stock form."""
+            (
+                projections,
                 conv_w,
                 q_scale,
                 A_log,
                 dt_bias,
-                cache[1],
                 norm_w,
                 eps,
+                out_proj,
                 hk,
                 hv,
                 dk,
                 dv,
+                in_qmv,
+                out_qmv,
+                _stacked,
+            ) = plan
+            if in_qmv is not None and _QWEN4_DECODE_QMV:
+                projected = in_qmv(inputs)
+                mixed_qkv, z, b, a = mx.split(projected, _QWEN4_GDN_SPLITS, axis=-1)
+            else:
+                mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
+            if _QWEN4_DECODE_STEP_FUSED:
+                conv_state, state, gated = qwen4_decode_step_fused(
+                    mixed_qkv,
+                    z,
+                    b,
+                    a,
+                    cache[0],
+                    conv_w,
+                    q_scale,
+                    A_log,
+                    dt_bias,
+                    cache[1],
+                    norm_w,
+                    eps,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                )
+            else:
+                q, k, v, conv_state, g, beta = qwen4_decode_prework_fused(
+                    mixed_qkv,
+                    cache[0],
+                    conv_w,
+                    q_scale,
+                    b,
+                    a,
+                    A_log,
+                    dt_bias,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                )
+                out, state = _qwen4_decode_recurrence(q, k, v, g, beta, cache[1])
+                gated = _qwen4_norm_gate(out, z, norm_w, eps, hv, dv)
+            if out_qmv is not None and _QWEN4_DECODE_QMV:
+                result = out_qmv(gated)
+            else:
+                result = out_proj(gated)
+            cache[0], cache[1] = conv_state, state
+            if hasattr(cache, "advance"):
+                cache.advance(1)
+                q35._qwen3_5_advance_lengths_info(cache, 1)
+            global _QWEN4_DECODE_ENGAGED_LOGGED
+            if not _QWEN4_DECODE_ENGAGED_LOGGED:
+                _QWEN4_DECODE_ENGAGED_LOGGED = True
+                logger.info(
+                    "Qwen4 fused B1/T1 GDN decode prework and norm-gate engaged"
+                )
+            return result
+
+        @functools.wraps(original)
+        def decode(self, inputs, mask=None, cache=None, **kwargs):
+            # Runtime extensions (for example capture/verification keywords)
+            # must keep their original implementation and cache semantics.
+            if kwargs:
+                return original(self, inputs, mask=mask, cache=cache, **kwargs)
+            # Qwen4 B1/T1 decode first: its one-row input is below the prefill
+            # floor and its class is not Qwen3_5GatedDeltaNet, so the two gates
+            # below could not claim it.
+            if _QWEN4_DECODE_PLAN_ENABLED and mask is None and cache is not None:
+                plan = _qwen4_decode_plan(self)
+                if plan is not None:
+                    dtype = plan[1].dtype  # conv_w: the layer's compute dtype
+                    if _qwen4_decode_state_eligible(inputs, cache, dtype):
+                        return qwen4_decode(self, plan, inputs, cache)
+                    if _qwen4_batch_decode_state_eligible(inputs, cache, dtype):
+                        return _qwen4_batch_decode(self, plan, inputs, cache)
+            if _qwen4_prefill_eligible(self, inputs, mask, cache):
+                return _qwen4_prefill(self, inputs, cache)
+            if _qwen35_decode_eligible(self, inputs, mask, cache):
+                mixed_qkv = self.in_proj_qkv(inputs)
+                # The kernel reads projections, convolution weights and state as one dtype.
+                if mixed_qkv.dtype != inputs.dtype or mixed_qkv.shape != (
+                    1,
+                    1,
+                    self.conv_dim,
+                ):
+                    return original(self, inputs, mask=mask, cache=cache)
+                z = self.in_proj_z(inputs).reshape(
+                    1, 1, self.num_v_heads, self.head_v_dim
+                )
+                b, a = self._project_gates(inputs)
+                q_scale, k_scale = scales[inputs.dtype]
+                q, k, v, conv_state = gdn_prework_fused(
+                    mixed_qkv,
+                    cache[0],
+                    self.conv1d.weight,
+                    q_scale,
+                    k_scale,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.head_k_dim,
+                    self.head_v_dim,
+                )
+                # An ordinary ArraysCache has no speculative history to record.
+                # Compute both next states first, then commit them together;
+                # never retry stock code against a partially advanced cache.
+                out, state = q35.gated_delta_update(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    self.A_log,
+                    self.dt_bias,
+                    state=cache[1],
+                    use_kernel=True,
+                )
+                out = self.norm(out, z)
+                result = self.out_proj(out.reshape(1, 1, -1))
+                cache[0], cache[1] = conv_state, state
+                cache.advance(1)
+                q35._qwen3_5_advance_lengths_info(cache, 1)
+                global _QWEN35_DECODE_ENGAGED_LOGGED
+                if not _QWEN35_DECODE_ENGAGED_LOGGED:
+                    _QWEN35_DECODE_ENGAGED_LOGGED = True
+                    logger.info("Qwen B1/T1 fused GDN prework engaged")
+                return result
+
+            if not _qwen4_decode_dynamic_eligible(
+                self, inputs, mask, cache, None, False
+            ):
+                return original(self, inputs, mask=mask, cache=cache)
+            mixed_qkv, z, b, a = _target_verify_linears(
+                (self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a),
+                inputs,
             )
-        else:
             q, k, v, conv_state, g, beta = qwen4_decode_prework_fused(
                 mixed_qkv,
                 cache[0],
-                conv_w,
-                q_scale,
+                self.conv1d.weight,
+                mx.array(self.head_k_dim**-0.5, dtype=inputs.dtype),
                 b,
                 a,
-                A_log,
-                dt_bias,
-                hk,
-                hv,
-                dk,
-                dv,
-            )
-            out, state = _qwen4_decode_recurrence(q, k, v, g, beta, cache[1])
-            gated = _qwen4_norm_gate(out, z, norm_w, eps, hv, dv)
-        if out_qmv is not None and _QWEN4_DECODE_QMV:
-            result = out_qmv(gated)
-        else:
-            result = out_proj(gated)
-        cache[0], cache[1] = conv_state, state
-        if hasattr(cache, "advance"):
-            cache.advance(1)
-            q35._qwen3_5_advance_lengths_info(cache, 1)
-        global _QWEN4_DECODE_ENGAGED_LOGGED
-        if not _QWEN4_DECODE_ENGAGED_LOGGED:
-            _QWEN4_DECODE_ENGAGED_LOGGED = True
-            logger.info("Qwen4 fused B1/T1 GDN decode prework and norm-gate engaged")
-        return result
-
-    def decode(self, inputs, mask=None, cache=None, **kwargs):
-        # Runtime extensions (for example capture/verification keywords)
-        # must keep their original implementation and cache semantics.
-        if kwargs:
-            return original(self, inputs, mask=mask, cache=cache, **kwargs)
-        # Qwen4 B1/T1 decode first: its one-row input is below the prefill
-        # floor and its class is not Qwen3_5GatedDeltaNet, so the two gates
-        # below could not claim it.
-        if _QWEN4_DECODE_PLAN_ENABLED and mask is None and cache is not None:
-            plan = _qwen4_decode_plan(self)
-            if plan is not None:
-                dtype = plan[1].dtype  # conv_w: the layer's compute dtype
-                if _qwen4_decode_state_eligible(inputs, cache, dtype):
-                    return qwen4_decode(self, plan, inputs, cache)
-                if _qwen4_batch_decode_state_eligible(inputs, cache, dtype):
-                    return _qwen4_batch_decode(self, plan, inputs, cache)
-        if _qwen4_prefill_eligible(self, inputs, mask, cache):
-            return _qwen4_prefill(self, inputs, cache)
-        if _qwen35_decode_eligible(self, inputs, mask, cache):
-            mixed_qkv = self.in_proj_qkv(inputs)
-            # The kernel reads projections, convolution weights and state as one dtype.
-            if mixed_qkv.dtype != inputs.dtype or mixed_qkv.shape != (
-                1,
-                1,
-                self.conv_dim,
-            ):
-                return original(self, inputs, mask=mask, cache=cache)
-            z = self.in_proj_z(inputs).reshape(1, 1, self.num_v_heads, self.head_v_dim)
-            b, a = self._project_gates(inputs)
-            q_scale, k_scale = scales[inputs.dtype]
-            q, k, v, conv_state = gdn_prework_fused(
-                mixed_qkv,
-                cache[0],
-                self.conv1d.weight,
-                q_scale,
-                k_scale,
+                self.A_log,
+                self.dt_bias,
                 self.num_k_heads,
                 self.num_v_heads,
                 self.head_k_dim,
                 self.head_v_dim,
             )
-            # An ordinary ArraysCache has no speculative history to record.
-            # Compute both next states first, then commit them together;
-            # never retry stock code against a partially advanced cache.
-            out, state = q35.gated_delta_update(
-                q,
-                k,
-                v,
-                a,
-                b,
-                self.A_log,
-                self.dt_bias,
-                state=cache[1],
-                use_kernel=True,
+            out, state = _qwen4_decode_recurrence(q, k, v, g, beta, cache[1])
+            flat = qwen4_decode_norm_gate_fused(
+                out,
+                z,
+                self.norm.weight,
+                hv=self.num_v_heads,
+                dv=self.head_v_dim,
+                eps=self.norm.eps,
             )
-            out = self.norm(out, z)
-            result = self.out_proj(out.reshape(1, 1, -1))
+            result = self.out_proj(flat)
             cache[0], cache[1] = conv_state, state
-            cache.advance(1)
-            q35._qwen3_5_advance_lengths_info(cache, 1)
-            global _QWEN35_DECODE_ENGAGED_LOGGED
-            if not _QWEN35_DECODE_ENGAGED_LOGGED:
-                _QWEN35_DECODE_ENGAGED_LOGGED = True
-                logger.info("Qwen B1/T1 fused GDN prework engaged")
+            if hasattr(cache, "advance"):
+                cache.advance(1)
+                q35._qwen3_5_advance_lengths_info(cache, 1)
+            global _QWEN4_DECODE_ENGAGED_LOGGED
+            if not _QWEN4_DECODE_ENGAGED_LOGGED:
+                _QWEN4_DECODE_ENGAGED_LOGGED = True
+                logger.info(
+                    "Qwen4 fused B1/T1 GDN decode prework and norm-gate engaged"
+                )
             return result
 
-        if not _qwen4_decode_dynamic_eligible(self, inputs, mask, cache, None, False):
-            return original(self, inputs, mask=mask, cache=cache)
-        mixed_qkv, z, b, a = _target_verify_linears(
-            (self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a), inputs
-        )
-        q, k, v, conv_state, g, beta = qwen4_decode_prework_fused(
-            mixed_qkv,
-            cache[0],
-            self.conv1d.weight,
-            mx.array(self.head_k_dim**-0.5, dtype=inputs.dtype),
-            b,
-            a,
-            self.A_log,
-            self.dt_bias,
-            self.num_k_heads,
-            self.num_v_heads,
-            self.head_k_dim,
-            self.head_v_dim,
-        )
-        out, state = _qwen4_decode_recurrence(q, k, v, g, beta, cache[1])
-        flat = qwen4_decode_norm_gate_fused(
-            out,
-            z,
-            self.norm.weight,
-            hv=self.num_v_heads,
-            dv=self.head_v_dim,
-            eps=self.norm.eps,
-        )
-        result = self.out_proj(flat)
-        cache[0], cache[1] = conv_state, state
-        if hasattr(cache, "advance"):
-            cache.advance(1)
-            q35._qwen3_5_advance_lengths_info(cache, 1)
-        global _QWEN4_DECODE_ENGAGED_LOGGED
-        if not _QWEN4_DECODE_ENGAGED_LOGGED:
-            _QWEN4_DECODE_ENGAGED_LOGGED = True
-            logger.info("Qwen4 fused B1/T1 GDN decode prework and norm-gate engaged")
-        return result
-
-    def verify(verifier, layer, inputs, mask, cache):
-        length = inputs.shape[1]
-        # The fused prework emits either the stock Qwen3.5 RMS scaling or
-        # the stock Qwen4 L2 scaling (L2 kernel variant), bit-exact to the
-        # normalize implementation each verifier class installs.
-        compatible_norm = (
-            type(verifier)._normalize_gated_delta_qk
-            is Qwen3_5BatchInvariantForward._normalize_gated_delta_qk
-        )
-        l2_norm = False
-        if not compatible_norm:
-            sites = _qwen4_l2_norm_sites()
-            l2_norm = (
-                sites is not None
-                and type(verifier)._normalize_gated_delta_qk is sites[0]
-                and sites[1] is not None
-                and getattr(type(layer), "_normalize_qk", None) is sites[1]
+        @functools.wraps(original_verify)
+        def verify(verifier, layer, inputs, mask, cache):
+            length = inputs.shape[1]
+            # The fused prework emits either the stock Qwen3.5 RMS scaling or
+            # the stock Qwen4 L2 scaling (L2 kernel variant), bit-exact to the
+            # normalize implementation each verifier class installs.
+            compatible_norm = (
+                type(verifier)._normalize_gated_delta_qk
+                is Qwen3_5BatchInvariantForward._normalize_gated_delta_qk
             )
-        # Qwen4 B1 rows: the fused verify reproduces the per-op path below
-        # (one row bit for bit; longer windows reorder through the stacked
-        # FormatLinear projection, inside the contract's tolerance). The plan
-        # pins the layer geometry and weights, the state gate the inputs and
-        # both cache states.
-        if (
-            l2_norm
-            and _QWEN4_VERIFY_FUSED
-            and mask is None
-            and cache is not None
-            and cache.is_speculating
-            and cache.lengths is None
-            and 1 <= length <= _QWEN4_VERIFY_MAX_ROWS
-        ):
-            plan = _qwen4_verify_plan(layer)
-            # plan[4] is conv_w, which holds the layer's compute dtype.
-            if plan is not None and _qwen4_verify_state_eligible(
-                inputs, cache, plan[4].dtype
+            l2_norm = False
+            if not compatible_norm:
+                sites = _qwen4_l2_norm_sites()
+                l2_norm = (
+                    sites is not None
+                    and type(verifier)._normalize_gated_delta_qk is sites[0]
+                    and sites[1] is not None
+                    and getattr(type(layer), "_normalize_qk", None) is sites[1]
+                )
+            # Qwen4 B1 rows: the fused verify reproduces the per-op path below
+            # (one row bit for bit; longer windows reorder through the stacked
+            # FormatLinear projection, inside the contract's tolerance). The plan
+            # pins the layer geometry and weights, the state gate the inputs and
+            # both cache states.
+            if (
+                l2_norm
+                and _QWEN4_VERIFY_FUSED
+                and mask is None
+                and cache is not None
+                and cache.is_speculating
+                and cache.lengths is None
+                and 1 <= length <= _QWEN4_VERIFY_MAX_ROWS
             ):
-                result = _qwen4_verify(plan, inputs, cache)
-                if hasattr(cache, "advance"):
-                    cache.advance(length)
-                    q35._qwen3_5_advance_lengths_info(cache, length)
-                global _QWEN4_VERIFY_ENGAGED_LOGGED
-                if not _QWEN4_VERIFY_ENGAGED_LOGGED:
-                    _QWEN4_VERIFY_ENGAGED_LOGGED = True
+                plan = _qwen4_verify_plan(layer)
+                # plan[4] is conv_w, which holds the layer's compute dtype.
+                if plan is not None and _qwen4_verify_state_eligible(
+                    inputs, cache, plan[4].dtype
+                ):
+                    result = _qwen4_verify(plan, inputs, cache)
+                    if hasattr(cache, "advance"):
+                        cache.advance(length)
+                        q35._qwen3_5_advance_lengths_info(cache, length)
+                    global _QWEN4_VERIFY_ENGAGED_LOGGED
+                    if not _QWEN4_VERIFY_ENGAGED_LOGGED:
+                        _QWEN4_VERIFY_ENGAGED_LOGGED = True
+                        logger.info(
+                            "[gdn-prework] Qwen4 fused verify engaged (S=%d)", length
+                        )
+                    return result
+            # Qwen4 one-row MTP steps take the fused prework too, so their q/k/v
+            # match the fused B1/T1 decode kernel (same L2 arithmetic).
+            min_length = 1 if l2_norm else 2
+            if not (
+                (compatible_norm or l2_norm)
+                and cache is not None
+                and cache.is_speculating
+                and min_length <= length <= _VERIFY_PREWORK_MAX_ROWS
+                and mask is None
+                and inputs.dtype in (mx.bfloat16, mx.float16)
+                and layer.conv_kernel_size == 4
+                and layer.head_k_dim == 128
+                and layer.head_v_dim == 128
+                and cache.lengths is None
+                and cache[0] is not None
+                and cache[0].shape[0] == inputs.shape[0]
+                and cache[0].dtype == inputs.dtype
+                and layer.conv1d.weight.dtype == inputs.dtype
+                and getattr(layer.conv1d, "bias", None) is None
+            ):
+                global _VERIFY_REJECT_DIAG
+                # Only verify-width calls can engage; skip S=1 decode probes.
+                if (
+                    cache is not None
+                    and length >= min_length
+                    and _VERIFY_REJECT_DIAG < 3
+                ):
+                    _VERIFY_REJECT_DIAG += 1
+                    failed = [
+                        name
+                        for name, ok in (
+                            ("norm", compatible_norm or l2_norm),
+                            ("speculating", cache.is_speculating),
+                            (
+                                "length",
+                                min_length <= length <= _VERIFY_PREWORK_MAX_ROWS,
+                            ),
+                            ("mask", mask is None),
+                            ("inputs_dtype", inputs.dtype in (mx.bfloat16, mx.float16)),
+                            ("conv_kernel", layer.conv_kernel_size == 4),
+                            ("dk128", layer.head_k_dim == 128),
+                            ("dv128", layer.head_v_dim == 128),
+                            ("lengths", cache.lengths is None),
+                            (
+                                "c0",
+                                cache[0] is not None
+                                and cache[0].shape[0] == inputs.shape[0]
+                                and cache[0].dtype == inputs.dtype,
+                            ),
+                            (
+                                "conv_w",
+                                layer.conv1d.weight.dtype == inputs.dtype
+                                and getattr(layer.conv1d, "bias", None) is None,
+                            ),
+                        )
+                        if not ok
+                    ]
                     logger.info(
-                        "[gdn-prework] Qwen4 fused verify engaged (S=%d)", length
+                        "[gdn-prework] verify gate reject: %s (verifier=%s S=%d l2=%s)",
+                        failed,
+                        type(verifier).__name__,
+                        length,
+                        l2_norm,
                     )
-                return result
-        # Qwen4 one-row MTP steps take the fused prework too, so their q/k/v
-        # match the fused B1/T1 decode kernel (same L2 arithmetic).
-        min_length = 1 if l2_norm else 2
-        if not (
-            (compatible_norm or l2_norm)
-            and cache is not None
-            and cache.is_speculating
-            and min_length <= length <= _VERIFY_PREWORK_MAX_ROWS
-            and mask is None
-            and inputs.dtype in (mx.bfloat16, mx.float16)
-            and layer.conv_kernel_size == 4
-            and layer.head_k_dim == 128
-            and layer.head_v_dim == 128
-            and cache.lengths is None
-            and cache[0] is not None
-            and cache[0].shape[0] == inputs.shape[0]
-            and cache[0].dtype == inputs.dtype
-            and layer.conv1d.weight.dtype == inputs.dtype
-            and getattr(layer.conv1d, "bias", None) is None
-        ):
-            global _VERIFY_REJECT_DIAG
-            # Only verify-width calls can engage; skip S=1 decode probes.
-            if cache is not None and length >= min_length and _VERIFY_REJECT_DIAG < 3:
-                _VERIFY_REJECT_DIAG += 1
-                failed = [
-                    name
-                    for name, ok in (
-                        ("norm", compatible_norm or l2_norm),
-                        ("speculating", cache.is_speculating),
-                        ("length", min_length <= length <= _VERIFY_PREWORK_MAX_ROWS),
-                        ("mask", mask is None),
-                        ("inputs_dtype", inputs.dtype in (mx.bfloat16, mx.float16)),
-                        ("conv_kernel", layer.conv_kernel_size == 4),
-                        ("dk128", layer.head_k_dim == 128),
-                        ("dv128", layer.head_v_dim == 128),
-                        ("lengths", cache.lengths is None),
-                        (
-                            "c0",
-                            cache[0] is not None
-                            and cache[0].shape[0] == inputs.shape[0]
-                            and cache[0].dtype == inputs.dtype,
-                        ),
-                        (
-                            "conv_w",
-                            layer.conv1d.weight.dtype == inputs.dtype
-                            and getattr(layer.conv1d, "bias", None) is None,
-                        ),
+                return original_verify(verifier, layer, inputs, mask, cache)
+            mixed_qkv, z, b, a = verifier._linears(
+                (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
+                inputs,
+            )
+            inv = layer.head_k_dim**-0.5
+            if l2_norm:
+                q_scale = mx.array(inv, dtype=inputs.dtype)
+                k_scale = mx.array(1.0, dtype=inputs.dtype)
+            else:
+                q_scale = mx.array(inv * inv, dtype=inputs.dtype)
+                k_scale = mx.array(inv, dtype=inputs.dtype)
+            q, k, v, conv_state = gdn_prework_fused(
+                mixed_qkv,
+                cache[0],
+                layer.conv1d.weight,
+                q_scale,
+                k_scale,
+                layer.num_k_heads,
+                layer.num_v_heads,
+                layer.head_k_dim,
+                layer.head_v_dim,
+                l2=l2_norm,
+            )
+            recurrence = qwen35_gdn_verify_fused.recurrence_eligible(
+                layer, q, cache, length
+            )
+            fused = recurrence and not l2_norm
+            run_norm_gate = fused and qwen35_gdn_verify_fused.norm_gate_eligible(
+                layer, q
+            )
+            # The stock recording keeps an fp32 state per position and row each cycle.
+            replayed = recurrence and l2_norm
+            if fused and 0 not in cache._speculation["records"]:
+                qwen35_gdn_verify_fused.record_window(
+                    cache, 0, cache[0], mixed_qkv, layer.conv_kernel_size - 1
+                )
+            else:
+                conv_input = mx.concatenate([cache[0], mixed_qkv], axis=1)
+                cache.record_speculative_window(
+                    0, conv_input, layer.conv_kernel_size - 1
+                )
+            cache[0] = conv_state
+            if fused:
+                out = qwen35_gdn_verify_fused.verify_block(
+                    layer, cache, q, k, v, a, b, z, run_norm_gate=run_norm_gate
+                )
+            elif replayed:
+                batch = inputs.shape[0]
+                start = cache[1]
+                if start is None:
+                    start = mx.zeros(
+                        (batch, layer.num_v_heads, layer.head_v_dim, layer.head_k_dim),
+                        dtype=mx.float32,
                     )
-                    if not ok
-                ]
+                out, final = q35.gated_delta_update(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    layer.A_log,
+                    layer.dt_bias,
+                    state=start,
+                    use_kernel=not layer.training,
+                )
+                rows = (
+                    k,
+                    v,
+                    a.reshape(batch, length, layer.num_v_heads),
+                    b.reshape(batch, length, layer.num_v_heads),
+                )
+                qwen35_gdn_verify_fused.record_replay(
+                    cache, 1, layer, start, rows, length, final
+                )
+            else:
+                out, _ = q35.gated_delta_update(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    layer.A_log,
+                    layer.dt_bias,
+                    cache=cache,
+                    use_kernel=not layer.training,
+                )
+            if hasattr(cache, "advance"):
+                cache.advance(length)
+                q35._qwen3_5_advance_lengths_info(cache, length)
+            if not fused:
+                out = layer.norm(
+                    out, z.reshape(inputs.shape[0], length, -1, layer.head_v_dim)
+                ).reshape(inputs.shape[0], length, -1)
+            result = verifier._linear(layer.out_proj, out)
+            global _ENGAGED_LOGGED
+            if not _ENGAGED_LOGGED:
+                _ENGAGED_LOGGED = True
                 logger.info(
-                    "[gdn-prework] verify gate reject: %s (verifier=%s S=%d l2=%s)",
-                    failed,
-                    type(verifier).__name__,
+                    "[gdn-prework] fused verify prework engaged (S=%d, l2=%s)",
                     length,
                     l2_norm,
                 )
-            return original_verify(verifier, layer, inputs, mask, cache)
-        mixed_qkv, z, b, a = verifier._linears(
-            (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
-            inputs,
-        )
-        inv = layer.head_k_dim**-0.5
-        if l2_norm:
-            q_scale = mx.array(inv, dtype=inputs.dtype)
-            k_scale = mx.array(1.0, dtype=inputs.dtype)
-        else:
-            q_scale = mx.array(inv * inv, dtype=inputs.dtype)
-            k_scale = mx.array(inv, dtype=inputs.dtype)
-        q, k, v, conv_state = gdn_prework_fused(
-            mixed_qkv,
-            cache[0],
-            layer.conv1d.weight,
-            q_scale,
-            k_scale,
-            layer.num_k_heads,
-            layer.num_v_heads,
-            layer.head_k_dim,
-            layer.head_v_dim,
-            l2=l2_norm,
-        )
-        recurrence = qwen35_gdn_verify_fused.recurrence_eligible(
-            layer, q, cache, length
-        )
-        fused = recurrence and not l2_norm
-        run_norm_gate = fused and qwen35_gdn_verify_fused.norm_gate_eligible(layer, q)
-        # The stock recording keeps an fp32 state per position and row each cycle.
-        replayed = recurrence and l2_norm
-        if fused and 0 not in cache._speculation["records"]:
-            qwen35_gdn_verify_fused.record_window(
-                cache, 0, cache[0], mixed_qkv, layer.conv_kernel_size - 1
-            )
-        else:
-            conv_input = mx.concatenate([cache[0], mixed_qkv], axis=1)
-            cache.record_speculative_window(0, conv_input, layer.conv_kernel_size - 1)
-        cache[0] = conv_state
-        if fused:
-            out = qwen35_gdn_verify_fused.verify_block(
-                layer, cache, q, k, v, a, b, z, run_norm_gate=run_norm_gate
-            )
-        elif replayed:
-            batch = inputs.shape[0]
-            start = cache[1]
-            if start is None:
-                start = mx.zeros(
-                    (batch, layer.num_v_heads, layer.head_v_dim, layer.head_k_dim),
-                    dtype=mx.float32,
-                )
-            out, final = q35.gated_delta_update(
-                q,
-                k,
-                v,
-                a,
-                b,
-                layer.A_log,
-                layer.dt_bias,
-                state=start,
-                use_kernel=not layer.training,
-            )
-            rows = (
-                k,
-                v,
-                a.reshape(batch, length, layer.num_v_heads),
-                b.reshape(batch, length, layer.num_v_heads),
-            )
-            qwen35_gdn_verify_fused.record_replay(
-                cache, 1, layer, start, rows, length, final
-            )
-        else:
-            out, _ = q35.gated_delta_update(
-                q,
-                k,
-                v,
-                a,
-                b,
-                layer.A_log,
-                layer.dt_bias,
-                cache=cache,
-                use_kernel=not layer.training,
-            )
-        if hasattr(cache, "advance"):
-            cache.advance(length)
-            q35._qwen3_5_advance_lengths_info(cache, length)
-        if not fused:
-            out = layer.norm(
-                out, z.reshape(inputs.shape[0], length, -1, layer.head_v_dim)
-            ).reshape(inputs.shape[0], length, -1)
-        result = verifier._linear(layer.out_proj, out)
-        global _ENGAGED_LOGGED
-        if not _ENGAGED_LOGGED:
-            _ENGAGED_LOGGED = True
-            logger.info(
-                "[gdn-prework] fused verify prework engaged (S=%d, l2=%s)",
-                length,
-                l2_norm,
-            )
-        return result
+            return result
 
-    if not decode_patched:
-        decode._omlx_gdn_prework_original = original
-        cls.__call__ = decode
-    cls._omlx_gdn_prework_patched = True
-    if not verify_patched:
-        verify._omlx_gdn_prework_original = original_verify
-        Qwen3_5BatchInvariantForward._gated_delta = verify
-    qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
-    _PATCHED = True
+        if not decode_patched:
+            decode._omlx_gdn_prework_original = original
+            cls.__call__ = decode
+        cls._omlx_gdn_prework_patched = True
+        if not verify_patched:
+            verify._omlx_gdn_prework_original = original_verify
+            Qwen3_5BatchInvariantForward._gated_delta = verify
+        _PATCHED = True
     logger.info("Qwen fused GDN prework patch applied")
     return True

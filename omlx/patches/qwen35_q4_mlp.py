@@ -10,6 +10,7 @@ through to the original implementation.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import logging
 from collections.abc import Callable
@@ -21,6 +22,7 @@ from mlx_lm.models.activations import swiglu
 
 from omlx.custom_kernels.nax import is_nax_available
 
+from ..formats import transforms
 from ..formats.affine import AffineFormat
 from ..formats.linear import FormatLinear
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_glimmer_compat_applied
@@ -388,88 +390,90 @@ def apply_qwen35_vlm_gdn_projection_hook():
     from mlx_vlm.models.qwen3_5 import language
 
     cls = language.Qwen3_5GatedDeltaNet
-    if getattr(cls.__call__, "_omlx_gdn_projection_hook", False):
-        return
-    original = cls.__call__
+    with transforms._VERIFY_PATCH_LOCK:
+        if getattr(cls.__call__, "_omlx_gdn_projection_hook", False):
+            return
+        original = cls.__call__
 
-    def __call__(self, inputs, mask=None, cache=None):
-        projections = (
-            _LM_GDN_PREFILL_BACKEND(self, inputs, False)
-            if _LM_GDN_PREFILL_BACKEND is not None
-            else None
-        )
-        if projections is None:
-            return original(self, inputs, mask=mask, cache=cache)
-        B, S, _ = inputs.shape
-        mixed_qkv, z, b, a = projections
-        z = z.reshape(B, S, -1, self.head_v_dim)
+        @functools.wraps(original)
+        def __call__(self, inputs, mask=None, cache=None):
+            projections = (
+                _LM_GDN_PREFILL_BACKEND(self, inputs, False)
+                if _LM_GDN_PREFILL_BACKEND is not None
+                else None
+            )
+            if projections is None:
+                return original(self, inputs, mask=mask, cache=cache)
+            B, S, _ = inputs.shape
+            mixed_qkv, z, b, a = projections
+            z = z.reshape(B, S, -1, self.head_v_dim)
 
-        if cache is not None and cache[0] is not None:
-            conv_state = cache[0]
-            if conv_state.shape[0] != B:
+            if cache is not None and cache[0] is not None:
+                conv_state = cache[0]
+                if conv_state.shape[0] != B:
+                    conv_state = mx.zeros(
+                        (B, self.conv_kernel_size - 1, self.conv_dim),
+                        dtype=inputs.dtype,
+                    )
+            else:
                 conv_state = mx.zeros(
                     (B, self.conv_kernel_size - 1, self.conv_dim),
                     dtype=inputs.dtype,
                 )
-        else:
-            conv_state = mx.zeros(
-                (B, self.conv_kernel_size - 1, self.conv_dim),
-                dtype=inputs.dtype,
-            )
 
-        if mask is not None:
-            if mask.shape[0] != B:
-                mask = None
+            if mask is not None:
+                if mask.shape[0] != B:
+                    mask = None
+                else:
+                    mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
+            conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+            if cache is not None:
+                cache.update_window(
+                    0, conv_input, self.conv_kernel_size - 1, lengths=cache.lengths
+                )
+            if (
+                S == 1
+                and conv_input.shape[1] == self.conv_kernel_size
+                and self.conv1d.weight.dtype in (mx.bfloat16, mx.float16)
+            ):
+                conv_out = nn.silu(self._causal_conv1d_decode(conv_input))
             else:
-                mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
-        conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
-        if cache is not None:
-            cache.update_window(
-                0, conv_input, self.conv_kernel_size - 1, lengths=cache.lengths
+                conv_out = nn.silu(self.conv1d(conv_input))
+
+            q, k, v = [
+                t.reshape(B, S, h, d)
+                for t, h, d in zip(
+                    mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
+                    [self.num_k_heads, self.num_k_heads, self.num_v_heads],
+                    [self.head_k_dim, self.head_k_dim, self.head_v_dim],
+                )
+            ]
+
+            q, k = self._normalize_qk(q, k)
+
+            out, _ = language.gated_delta_update(
+                q,
+                k,
+                v,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                mask=mask,
+                use_kernel=not self.training,
+                cache=cache,
             )
-        if (
-            S == 1
-            and conv_input.shape[1] == self.conv_kernel_size
-            and self.conv1d.weight.dtype in (mx.bfloat16, mx.float16)
-        ):
-            conv_out = nn.silu(self._causal_conv1d_decode(conv_input))
-        else:
-            conv_out = nn.silu(self.conv1d(conv_input))
 
-        q, k, v = [
-            t.reshape(B, S, h, d)
-            for t, h, d in zip(
-                mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
-                [self.num_k_heads, self.num_k_heads, self.num_v_heads],
-                [self.head_k_dim, self.head_k_dim, self.head_v_dim],
-            )
-        ]
+            if cache is not None:
+                if hasattr(cache, "advance"):
+                    cache.advance(S)
+                    language._qwen3_5_advance_lengths_info(cache, S)
 
-        q, k = self._normalize_qk(q, k)
+            out = self.norm(out, z)
+            return self.out_proj(out.reshape(B, S, -1))
 
-        out, _ = language.gated_delta_update(
-            q,
-            k,
-            v,
-            a,
-            b,
-            self.A_log,
-            self.dt_bias,
-            mask=mask,
-            use_kernel=not self.training,
-            cache=cache,
-        )
-
-        if cache is not None:
-            if hasattr(cache, "advance"):
-                cache.advance(S)
-                language._qwen3_5_advance_lengths_info(cache, S)
-
-        out = self.norm(out, z)
-        return self.out_proj(out.reshape(B, S, -1))
-
-    __call__._omlx_gdn_projection_hook = True
-    cls.__call__ = __call__
+        __call__._omlx_gdn_projection_hook = True
+        cls.__call__ = __call__
 
 
 class _VLMQuantizedPrefillLinear(nn.QuantizedLinear):

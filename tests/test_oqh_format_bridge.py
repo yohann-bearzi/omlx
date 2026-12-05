@@ -2728,6 +2728,7 @@ def test_apply_gdn_prework_patch_is_idempotent(monkeypatch):
     assert verifier.__dict__["_normalize_gated_delta_qk"] is orig_verify_norm
     assert cls.__call__ is orig_call
     assert verifier._gated_delta is stock_verify
+    assert cls._omlx_gdn_prework_patched is False
 
     assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
     wrapped = cls.__call__
@@ -2736,11 +2737,32 @@ def test_apply_gdn_prework_patch_is_idempotent(monkeypatch):
     assert getattr(wrapped, "_omlx_gdn_prework_original", None) is orig_call
     assert wrapped_verify is not stock_verify
     assert getattr(wrapped_verify, "_omlx_gdn_prework_original", None) is stock_verify
+    assert cls._omlx_gdn_prework_patched is True
     assert qwen35_gdn_prework._PATCHED is True
 
-    monkeypatch.setattr(qwen35_gdn_prework, "_PATCHED", False)
-    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
-    assert qwen35_gdn_prework._PATCHED is True
+    replay_calls = []
+    log_calls = []
+    orig_replay = (
+        qwen35_gdn_prework.qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch
+    )
+    with monkeypatch.context() as spy:
+        spy.setattr(
+            qwen35_gdn_prework.qwen35_gdn_verify_fused,
+            "apply_arrays_cache_replay_patch",
+            lambda: (replay_calls.append(1), orig_replay())[1],
+        )
+        spy.setattr(
+            qwen35_gdn_prework.logger,
+            "info",
+            lambda *a, **kw: log_calls.append(a),
+        )
+        cls._omlx_gdn_prework_patched = False
+        spy.setattr(qwen35_gdn_prework, "_PATCHED", False)
+        assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+        assert qwen35_gdn_prework._PATCHED is True
+        assert cls._omlx_gdn_prework_patched is True
+        assert replay_calls == [1]
+        assert log_calls == []
     assert cls.__call__ is wrapped
     assert verifier._gated_delta is wrapped_verify
 
@@ -2764,4 +2786,287 @@ def test_apply_gdn_prework_patch_is_idempotent(monkeypatch):
     assert (
         getattr(verifier._gated_delta, "_omlx_gdn_prework_original", None)
         is stock_verify
+    )
+
+
+def _unwrap_callable(fn):
+    seen = set()
+    while id(fn) not in seen:
+        seen.add(id(fn))
+        inner = getattr(fn, "__wrapped__", None)
+        if inner is not None:
+            fn = inner
+            continue
+        inner = getattr(fn, "_omlx_gdn_prework_original", None)
+        if inner is not None:
+            fn = inner
+            continue
+        break
+    return fn
+
+
+def test_gdn_call_wrappers_preserve_markers_and_idempotence(monkeypatch):
+    from mlx_vlm.models.qwen3_5 import language as q35
+    from mlx_vlm.models.qwen3_5.speculative_verifier import (
+        Qwen3_5BatchInvariantForward,
+    )
+
+    from omlx.patches import qwen35_gdn_prework, qwen35_q4_mlp
+    from omlx.prefill import packed
+
+    cls = q35.Qwen3_5GatedDeltaNet
+    verifier = Qwen3_5BatchInvariantForward
+    _restore_gdn_prework_hooks(monkeypatch, cls, verifier, qwen35_gdn_prework)
+
+    orig_call = _unwrap_callable(cls.__call__)
+    stock_verify = _unwrap_callable(verifier._gated_delta)
+
+    def _reset():
+        cls.__call__ = orig_call
+        verifier._gated_delta = stock_verify
+        cls._omlx_gdn_prework_patched = False
+        qwen35_gdn_prework._PATCHED = False
+
+    # (a) prework -> projection_hook -> reset _PATCHED -> prework
+    _reset()
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    prework_call = cls.__call__
+    prework_verify = verifier._gated_delta
+    assert getattr(prework_call, "__wrapped__", None) is orig_call
+    assert getattr(prework_verify, "__wrapped__", None) is stock_verify
+
+    qwen35_q4_mlp.apply_qwen35_vlm_gdn_projection_hook()
+    hook_over_prework = cls.__call__
+    assert hook_over_prework is not prework_call
+    assert getattr(hook_over_prework, "__wrapped__", None) is prework_call
+    assert getattr(hook_over_prework.__wrapped__, "__wrapped__", None) is orig_call
+    assert hook_over_prework.__dict__.get("_omlx_gdn_projection_hook") is True
+    assert hook_over_prework.__dict__.get("_omlx_gdn_prework_original") is orig_call
+
+    qwen35_gdn_prework._PATCHED = False
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    assert qwen35_gdn_prework._PATCHED is True
+    assert cls.__call__ is hook_over_prework
+    assert verifier._gated_delta is prework_verify
+
+    # (b) projection_hook -> prework -> projection_hook
+    _reset()
+    qwen35_q4_mlp.apply_qwen35_vlm_gdn_projection_hook()
+    hook_call = cls.__call__
+    assert getattr(hook_call, "__wrapped__", None) is orig_call
+
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    prework_over_hook = cls.__call__
+    assert prework_over_hook is not hook_call
+    assert getattr(prework_over_hook, "__wrapped__", None) is hook_call
+    assert getattr(prework_over_hook.__wrapped__, "__wrapped__", None) is orig_call
+    assert prework_over_hook.__dict__.get("_omlx_gdn_prework_original") is hook_call
+    assert prework_over_hook.__dict__.get("_omlx_gdn_projection_hook") is True
+
+    qwen35_q4_mlp.apply_qwen35_vlm_gdn_projection_hook()
+    assert cls.__call__ is prework_over_hook
+
+    # (c) prework -> _wrap_mixer(cls, ...) -> reset _PATCHED -> prework
+    _reset()
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    prework_call = cls.__call__
+    prework_verify = verifier._gated_delta
+
+    packed._wrap_mixer(cls, q35._create_qwen3_5_ssm_mask, x_arg="inputs")
+    packed_over_prework = cls.__call__
+    assert packed_over_prework is not prework_call
+    assert getattr(packed_over_prework, "__wrapped__", None) is prework_call
+    assert getattr(packed_over_prework.__wrapped__, "__wrapped__", None) is orig_call
+    assert packed_over_prework.__dict__.get("_omlx_packed_mixer") is True
+    assert packed_over_prework.__dict__.get("_omlx_gdn_prework_original") is orig_call
+
+    qwen35_gdn_prework._PATCHED = False
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    assert qwen35_gdn_prework._PATCHED is True
+    assert cls.__call__ is packed_over_prework
+    assert verifier._gated_delta is prework_verify
+
+    # Reverse packed order: _wrap_mixer -> prework -> _wrap_mixer
+    _reset()
+    packed._wrap_mixer(cls, q35._create_qwen3_5_ssm_mask, x_arg="inputs")
+    packed_call = cls.__call__
+    assert getattr(packed_call, "__wrapped__", None) is orig_call
+
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    prework_over_packed = cls.__call__
+    assert prework_over_packed is not packed_call
+    assert getattr(prework_over_packed, "__wrapped__", None) is packed_call
+    assert prework_over_packed.__dict__.get("_omlx_packed_mixer") is True
+
+    packed._wrap_mixer(cls, q35._create_qwen3_5_ssm_mask, x_arg="inputs")
+    assert cls.__call__ is prework_over_packed
+
+    # Concurrent multi-thread application across all three patchers + replay patch.
+    from mlx_vlm.models.cache import ArraysCache
+
+    from omlx.patches import qwen35_gdn_verify_fused
+
+    monkeypatch.setattr(ArraysCache, "_recorded_length", ArraysCache._recorded_length)
+    monkeypatch.setattr(
+        ArraysCache, "commit_speculation", ArraysCache.commit_speculation
+    )
+    monkeypatch.setattr(
+        qwen35_gdn_verify_fused, "_PATCHED", qwen35_gdn_verify_fused._PATCHED
+    )
+    monkeypatch.setattr(
+        qwen35_gdn_verify_fused, "_NORM_CLASS", qwen35_gdn_verify_fused._NORM_CLASS
+    )
+
+    _reset()
+    ArraysCache._recorded_length = _unwrap_callable(ArraysCache._recorded_length)
+    ArraysCache.commit_speculation = _unwrap_callable(ArraysCache.commit_speculation)
+    qwen35_gdn_verify_fused._PATCHED = False
+    barrier = threading.Barrier(4)
+
+    def _run(fn):
+        barrier.wait(timeout=5.0)
+        return fn()
+
+    tasks = (
+        qwen35_gdn_prework.apply_qwen35_gdn_prework_patch,
+        qwen35_q4_mlp.apply_qwen35_vlm_gdn_projection_hook,
+        lambda: packed._wrap_mixer(cls, q35._create_qwen3_5_ssm_mask, x_arg="inputs"),
+        qwen35_gdn_prework.apply_qwen35_gdn_prework_patch,
+    )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_run, fn) for fn in tasks]
+        for fut in futs:
+            fut.result(timeout=10.0)
+
+    final_call = cls.__call__
+    assert final_call.__dict__.get("_omlx_gdn_prework_original") is not None
+    assert final_call.__dict__.get("_omlx_gdn_projection_hook") is True
+    assert final_call.__dict__.get("_omlx_packed_mixer") is True
+    depth = 0
+    cur = final_call
+    while cur is not orig_call:
+        depth += 1
+        assert depth <= 3
+        cur = cur.__wrapped__
+    assert depth == 3
+    qwen35_gdn_prework._PATCHED = False
+    assert qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+    qwen35_q4_mlp.apply_qwen35_vlm_gdn_projection_hook()
+    packed._wrap_mixer(cls, q35._create_qwen3_5_ssm_mask, x_arg="inputs")
+    assert cls.__call__ is final_call
+
+
+def test_apply_arrays_cache_replay_patch_is_idempotent(monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen3_5.language import Qwen3_5RMSNormGated
+
+    from omlx.patches import qwen35_gdn_verify_fused
+
+    monkeypatch.setattr(ArraysCache, "_recorded_length", ArraysCache._recorded_length)
+    monkeypatch.setattr(
+        ArraysCache, "commit_speculation", ArraysCache.commit_speculation
+    )
+    monkeypatch.setattr(qwen35_gdn_verify_fused, "_PATCHED", False)
+    monkeypatch.setattr(
+        qwen35_gdn_verify_fused, "_NORM_CLASS", qwen35_gdn_verify_fused._NORM_CLASS
+    )
+
+    orig_recorded = _unwrap_callable(ArraysCache._recorded_length)
+    orig_commit = _unwrap_callable(ArraysCache.commit_speculation)
+    ArraysCache._recorded_length = orig_recorded
+    ArraysCache.commit_speculation = orig_commit
+    qwen35_gdn_verify_fused._NORM_CLASS = None
+
+    assert qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+    wrapped_recorded = ArraysCache._recorded_length
+    wrapped_commit = ArraysCache.commit_speculation
+    assert wrapped_recorded is not orig_recorded
+    assert wrapped_commit is not orig_commit
+    assert getattr(wrapped_recorded, "_omlx_arrays_cache_replay", False) is True
+    assert getattr(wrapped_commit, "_omlx_arrays_cache_replay", False) is True
+    assert getattr(wrapped_recorded, "__wrapped__", None) is orig_recorded
+    assert getattr(wrapped_commit, "__wrapped__", None) is orig_commit
+    assert qwen35_gdn_verify_fused._PATCHED is True
+    assert qwen35_gdn_verify_fused._NORM_CLASS is Qwen3_5RMSNormGated
+
+    log_calls = []
+    with monkeypatch.context() as spy:
+        spy.setattr(
+            qwen35_gdn_verify_fused.logger,
+            "info",
+            lambda *a, **kw: log_calls.append(a),
+        )
+        qwen35_gdn_verify_fused._PATCHED = False
+        qwen35_gdn_verify_fused._NORM_CLASS = None
+        assert qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+        assert log_calls == []
+    assert ArraysCache._recorded_length is wrapped_recorded
+    assert ArraysCache.commit_speculation is wrapped_commit
+    assert qwen35_gdn_verify_fused._PATCHED is True
+    assert qwen35_gdn_verify_fused._NORM_CLASS is Qwen3_5RMSNormGated
+
+    ArraysCache._recorded_length = orig_recorded
+    qwen35_gdn_verify_fused._PATCHED = False
+    assert qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+    repaired_recorded = ArraysCache._recorded_length
+    assert repaired_recorded is not orig_recorded
+    assert getattr(repaired_recorded, "__wrapped__", None) is orig_recorded
+    assert ArraysCache.commit_speculation is wrapped_commit
+    assert qwen35_gdn_verify_fused._PATCHED is True
+
+    ArraysCache.commit_speculation = orig_commit
+    qwen35_gdn_verify_fused._PATCHED = False
+    assert qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+    assert ArraysCache._recorded_length is repaired_recorded
+    assert ArraysCache.commit_speculation is not orig_commit
+    assert getattr(ArraysCache.commit_speculation, "__wrapped__", None) is orig_commit
+    assert qwen35_gdn_verify_fused._PATCHED is True
+
+
+def test_apply_gdn_prework_patch_holds_verify_patch_lock(monkeypatch):
+    from mlx_vlm.models.qwen3_5 import language as q35
+    from mlx_vlm.models.qwen3_5.speculative_verifier import (
+        Qwen3_5BatchInvariantForward,
+    )
+
+    from omlx.patches import qwen35_gdn_prework, qwen35_gdn_verify_fused
+
+    cls = q35.Qwen3_5GatedDeltaNet
+    verifier = Qwen3_5BatchInvariantForward
+    _restore_gdn_prework_hooks(monkeypatch, cls, verifier, qwen35_gdn_prework)
+    qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+
+    def sentinel_call(self, inputs, mask=None, cache=None):
+        return inputs
+
+    def sentinel_verify(v, layer, inputs, mask, cache):
+        return inputs
+
+    cls.__call__ = _unwrap_callable(cls.__call__)
+    verifier._gated_delta = _unwrap_callable(verifier._gated_delta)
+    cls._omlx_gdn_prework_patched = False
+    qwen35_gdn_prework._PATCHED = False
+
+    errors = []
+
+    def _worker():
+        try:
+            qwen35_gdn_prework.apply_qwen35_gdn_prework_patch()
+        except BaseException as exc:
+            errors.append(exc)
+
+    with transforms._VERIFY_PATCH_LOCK:
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join(0.25)
+        assert t.is_alive()
+        cls.__call__ = sentinel_call
+        verifier._gated_delta = sentinel_verify
+    t.join(5.0)
+    assert not t.is_alive()
+    assert not errors
+    assert getattr(cls.__call__, "_omlx_gdn_prework_original", None) is sentinel_call
+    assert (
+        getattr(verifier._gated_delta, "_omlx_gdn_prework_original", None)
+        is sentinel_verify
     )

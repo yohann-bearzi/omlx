@@ -20,6 +20,7 @@ some kernels by row count, so:
 from __future__ import annotations
 
 import contextvars
+import functools
 import importlib
 import inspect
 from collections.abc import Callable, Sequence
@@ -27,6 +28,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
+
+from ..formats import transforms
 
 PACKED_MASK = object()
 
@@ -126,62 +129,65 @@ def _wrap_mixer(
     x_arg: str,
     token_args: tuple[str, ...] = (),
 ) -> None:
-    current = cls.__call__
-    if getattr(current, "_omlx_packed_mixer", False):
-        return
-    signature = inspect.signature(current)
-    var_kwargs = [
-        p.name
-        for p in signature.parameters.values()
-        if p.kind is inspect.Parameter.VAR_KEYWORD
-    ]
-    has_mask = "mask" in signature.parameters
-    inherited = "__call__" not in cls.__dict__
+    with transforms._VERIFY_PATCH_LOCK:
+        current = cls.__call__
+        if getattr(current, "_omlx_packed_mixer", False):
+            return
+        signature = inspect.signature(current)
+        var_kwargs = [
+            p.name
+            for p in signature.parameters.values()
+            if p.kind is inspect.Parameter.VAR_KEYWORD
+        ]
+        has_mask = "mask" in signature.parameters
+        inherited = "__call__" not in cls.__dict__
 
-    def original(self, *args, **kwargs):
-        # An inherited __call__ is looked up on each call, so a later patch of
-        # the base class (the GDN prework decode) still reaches this class.
-        if inherited:
-            return super(cls, self).__call__(*args, **kwargs)
-        return current(self, *args, **kwargs)
+        def original(self, *args, **kwargs):
+            # An inherited __call__ is looked up on each call, so a later patch of
+            # the base class (the GDN prework decode) still reaches this class.
+            if inherited:
+                return super(cls, self).__call__(*args, **kwargs)
+            return current(self, *args, **kwargs)
 
-    def packed_call(self, *args, **kwargs):
-        # Decode and unpacked prefill skip the argument binding.
-        if not isinstance(kwargs.get("cache"), PackedRows) and not any(
-            isinstance(arg, PackedRows) for arg in args
-        ):
-            return original(self, *args, **kwargs)
-        bound = signature.bind(self, *args, **kwargs)
-        rows = bound.arguments.get("cache")
-        if not isinstance(rows, PackedRows):
-            return original(self, *args, **kwargs)
-        arguments = dict(bound.arguments)
-        del arguments["self"]
-        extra = {}
-        for name in var_kwargs:
-            extra.update(arguments.pop(name, {}) or {})
-        x = arguments[x_arg]
-        total = x.shape[1]
-        outputs = []
-        for cache, (start, end) in zip(rows.caches, rows.batch.spans):
-            row_args = dict(arguments)
-            row_x = x[:, start:end]
-            row_args[x_arg] = row_x
-            row_args["cache"] = cache
-            if has_mask:
-                row_args["mask"] = mask_fn(row_x, cache)
-            for name in token_args:
-                if row_args.get(name) is not None:
-                    row_args[name] = row_args[name][:, start:end]
-            for name in ("position_ids", "position_embeddings"):
-                if row_args.get(name) is not None:
-                    row_args[name] = _slice_tokens(row_args[name], start, end, total)
-            outputs.append(original(self, **row_args, **extra))
-        return mx.concatenate(outputs, axis=1)
+        @functools.wraps(current)
+        def packed_call(self, *args, **kwargs):
+            # Decode and unpacked prefill skip the argument binding.
+            if not isinstance(kwargs.get("cache"), PackedRows) and not any(
+                isinstance(arg, PackedRows) for arg in args
+            ):
+                return original(self, *args, **kwargs)
+            bound = signature.bind(self, *args, **kwargs)
+            rows = bound.arguments.get("cache")
+            if not isinstance(rows, PackedRows):
+                return original(self, *args, **kwargs)
+            arguments = dict(bound.arguments)
+            del arguments["self"]
+            extra = {}
+            for name in var_kwargs:
+                extra.update(arguments.pop(name, {}) or {})
+            x = arguments[x_arg]
+            total = x.shape[1]
+            outputs = []
+            for cache, (start, end) in zip(rows.caches, rows.batch.spans):
+                row_args = dict(arguments)
+                row_x = x[:, start:end]
+                row_args[x_arg] = row_x
+                row_args["cache"] = cache
+                if has_mask:
+                    row_args["mask"] = mask_fn(row_x, cache)
+                for name in token_args:
+                    if row_args.get(name) is not None:
+                        row_args[name] = row_args[name][:, start:end]
+                for name in ("position_ids", "position_embeddings"):
+                    if row_args.get(name) is not None:
+                        row_args[name] = _slice_tokens(
+                            row_args[name], start, end, total
+                        )
+                outputs.append(original(self, **row_args, **extra))
+            return mx.concatenate(outputs, axis=1)
 
-    packed_call._omlx_packed_mixer = True
-    packed_call.__wrapped__ = current
-    cls.__call__ = packed_call
+        packed_call._omlx_packed_mixer = True
+        cls.__call__ = packed_call
 
 
 def _wrap_row_op(cls: type) -> None:

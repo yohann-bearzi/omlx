@@ -28,10 +28,11 @@ so the decay of such rows can differ by one ulp.
 from __future__ import annotations
 
 import logging
-from functools import cache
+from functools import cache, wraps
 
 import mlx.core as mx
 
+from ..formats import transforms
 from . import qwen35_verify_qmm
 
 logger = logging.getLogger(__name__)
@@ -553,45 +554,65 @@ def apply_arrays_cache_replay_patch() -> bool:
     from mlx_vlm.models.cache import ArraysCache
     from mlx_vlm.models.qwen3_5.language import Qwen3_5RMSNormGated
 
-    orig_recorded = ArraysCache._recorded_length
-    orig_commit = ArraysCache.commit_speculation
+    with transforms._VERIFY_PATCH_LOCK:
+        if _PATCHED:
+            return True
+        recorded_patched = getattr(
+            ArraysCache._recorded_length, "_omlx_arrays_cache_replay", False
+        )
+        commit_patched = getattr(
+            ArraysCache.commit_speculation, "_omlx_arrays_cache_replay", False
+        )
+        if recorded_patched and commit_patched:
+            _NORM_CLASS = Qwen3_5RMSNormGated
+            _PATCHED = True
+            return True
 
-    def _recorded_length(self, index):
-        record = self._speculation["records"].get(index)
-        if record is not None and record[0] in ("replay", "deferred"):
-            return record[3]
-        if record is not None and record[0] == "window_pair":
-            return record[2].shape[1]
-        return orig_recorded(self, index)
+        orig_recorded = ArraysCache._recorded_length
+        orig_commit = ArraysCache.commit_speculation
 
-    def commit_speculation(self, lengths, generation=None):
-        transaction = self._speculation
-        custom = {}
-        if transaction is not None:
-            custom = {
-                index: record
-                for index, record in transaction["records"].items()
-                if record[0] in ("replay", "window_pair", "deferred")
-            }
-        if not custom:
-            return orig_commit(self, lengths, generation)
-        _, resolved = self.validate_speculation(lengths, generation)
-        # The stock commit then sees these slots as untouched.
-        for index in custom:
-            del transaction["records"][index]
-            self.cache[index] = transaction["initial_state"][index]
-        orig_commit(self, lengths, generation)
-        for index, record in custom.items():
-            if record[0] == "replay":
-                _commit_replay(self, index, record, resolved)
-            elif record[0] == "deferred":
-                _commit_deferred(self, index, record, resolved)
-            else:
-                _commit_window(self, index, record, resolved)
+        @wraps(orig_recorded)
+        def _recorded_length(self, index):
+            record = self._speculation["records"].get(index)
+            if record is not None and record[0] in ("replay", "deferred"):
+                return record[3]
+            if record is not None and record[0] == "window_pair":
+                return record[2].shape[1]
+            return orig_recorded(self, index)
 
-    ArraysCache._recorded_length = _recorded_length
-    ArraysCache.commit_speculation = commit_speculation
-    _NORM_CLASS = Qwen3_5RMSNormGated
-    _PATCHED = True
+        @wraps(orig_commit)
+        def commit_speculation(self, lengths, generation=None):
+            transaction = self._speculation
+            custom = {}
+            if transaction is not None:
+                custom = {
+                    index: record
+                    for index, record in transaction["records"].items()
+                    if record[0] in ("replay", "window_pair", "deferred")
+                }
+            if not custom:
+                return orig_commit(self, lengths, generation)
+            _, resolved = self.validate_speculation(lengths, generation)
+            # The stock commit then sees these slots as untouched.
+            for index in custom:
+                del transaction["records"][index]
+                self.cache[index] = transaction["initial_state"][index]
+            orig_commit(self, lengths, generation)
+            for index, record in custom.items():
+                if record[0] == "replay":
+                    _commit_replay(self, index, record, resolved)
+                elif record[0] == "deferred":
+                    _commit_deferred(self, index, record, resolved)
+                else:
+                    _commit_window(self, index, record, resolved)
+
+        if not recorded_patched:
+            _recorded_length._omlx_arrays_cache_replay = True
+            ArraysCache._recorded_length = _recorded_length
+        if not commit_patched:
+            commit_speculation._omlx_arrays_cache_replay = True
+            ArraysCache.commit_speculation = commit_speculation
+        _NORM_CLASS = Qwen3_5RMSNormGated
+        _PATCHED = True
     logger.info("GDN verify replay commit patch applied")
     return True
