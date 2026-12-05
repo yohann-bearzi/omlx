@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for oQ (oMLX Universal Dynamic Quantization)."""
 
+import gc
 import importlib.util
 import json
 import os
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import weakref
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -20,6 +22,7 @@ try:
     import mlx_lm.utils as mlx_lm_utils
     from mlx.utils import tree_flatten
 
+    from omlx.patches import module_cache
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
 
     HAS_MLX = True
@@ -7246,6 +7249,127 @@ class TestMeasureSensitivityQuantizedGroupSize:
         assert result[0] == 0.0
         assert (proj.group_size, proj.bits, proj.mode) == (16, 4, "nvfp4")
         assert mx.array_equal(proj.weight, weight_before)
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+def test_sensitivity_restore_clears_per_module_cache(monkeypatch):
+    from omlx import oq as oq_mod
+
+    def _build_cached_model(proj, *, raise_on_perturbed=False):
+        orig_weight = proj.weight
+        temp_refs = []
+
+        class _CachedBlock(nn.Module):
+            def __init__(self, layer_proj):
+                super().__init__()
+                self.proj = layer_proj
+
+            def __call__(self, x, mask=None, cache=None, position_ids=None):
+                module_cache.cached_per_module(
+                    self, "_test_sens", lambda m: m.proj.weight, depth=1
+                )
+                if self.proj.weight is not orig_weight:
+                    temp_refs.append(weakref.ref(self.proj.weight))
+                    if raise_on_perturbed:
+                        raise KeyError("boom")
+                return x + self.proj(x)
+
+        class _Inner(nn.Module):
+            def __init__(self, layers):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(64, 64)
+                self.layers = layers
+
+            def __call__(self, x):
+                h = self.embed_tokens(x)
+                for layer in self.layers:
+                    h = layer(h)
+                return h
+
+        class _Toy(nn.Module):
+            def __init__(self, layers):
+                super().__init__()
+                self.model = _Inner(layers)
+
+        block = _CachedBlock(proj)
+        return _Toy([block]), block, temp_refs
+
+    base_clear = module_cache.clear_cached
+
+    def _install_clear_observer(target_block):
+        def clear_then_read(module):
+            base_clear(module)
+            if module is target_block:
+                module_cache.cached_per_module(
+                    target_block, "_test_sens", lambda m: m.proj.weight, depth=1
+                )
+
+        monkeypatch.setattr(module_cache, "clear_cached", clear_then_read)
+
+    def _make_dense_proj(seed):
+        proj = nn.Linear(64, 64, bias=False)
+        proj.weight = mx.random.normal((64, 64), key=mx.random.key(seed)).astype(
+            mx.bfloat16
+        )
+        mx.eval(proj.weight)
+        return proj
+
+    def _make_quant_proj(seed):
+        proj = nn.QuantizedLinear(
+            64, 64, bias=False, group_size=64, bits=8, mode="affine"
+        )
+        w = mx.random.normal((64, 64), key=mx.random.key(seed)).astype(mx.bfloat16)
+        proj.weight, proj.scales, proj.biases = mx.quantize(
+            w, group_size=64, bits=8, mode="affine"
+        )
+        mx.eval(proj.weight, proj.scales, proj.biases)
+        return proj
+
+    monkeypatch.setattr(
+        oq_mod,
+        "_load_calibration_data",
+        lambda *args, **kwargs: mx.array([[1, 2, 3, 4, 5, 6, 7, 8]]),
+    )
+    quant_helper = TestMeasureSensitivityQuantizedGroupSize()
+
+    for raise_on_perturbed in (False, True):
+        dense_proj = _make_dense_proj(17)
+        dense_orig = dense_proj.weight
+        dense_model, dense_block, dense_refs = _build_cached_model(
+            dense_proj, raise_on_perturbed=raise_on_perturbed
+        )
+        _install_clear_observer(dense_block)
+        if raise_on_perturbed:
+            with pytest.raises(KeyError, match="boom"):
+                _measure_sensitivity_from_model(
+                    dense_model, None, {"model_type": "llama"}, 4
+                )
+        else:
+            scores = _measure_sensitivity_from_model(
+                dense_model, None, {"model_type": "llama"}, 4
+            )
+            assert set(scores) == {0}
+        assert dense_proj.weight is dense_orig
+        assert dense_refs
+        gc.collect()
+        assert all(ref() is None for ref in dense_refs)
+
+        q_proj = _make_quant_proj(19)
+        q_orig = q_proj.weight
+        q_model, q_block, q_refs = _build_cached_model(
+            q_proj, raise_on_perturbed=raise_on_perturbed
+        )
+        _install_clear_observer(q_block)
+        if raise_on_perturbed:
+            with pytest.raises(KeyError, match="boom"):
+                quant_helper._measure(monkeypatch, q_model)
+        else:
+            q_scores = quant_helper._measure(monkeypatch, q_model)
+            assert set(q_scores) == {0}
+        assert q_proj.weight is q_orig
+        assert q_refs
+        gc.collect()
+        assert all(ref() is None for ref in q_refs)
 
 
 # =============================================================================

@@ -45,6 +45,7 @@ try:
     from omlx.oqh import targets as oqh_targets
     from omlx.oqh.writer import OqhWriter
     from omlx.patches import minimax_m3_dspark as minimax_dspark
+    from omlx.patches import module_cache
     from omlx.patches.format_load import check_loaded
     from omlx.patches.inkling2 import apply_inkling2_patch
     from omlx.patches.inkling2 import oq_layout as inkling2_layout
@@ -10935,6 +10936,8 @@ def _restore_saved_weights(block, saved):
     for path, weight in saved.items():
         if path in modules_by_path:
             modules_by_path[path].weight = weight
+    for module in block.modules():
+        module_cache.clear_cached(module)
 
 
 def _noncausal_attention(config: dict) -> bool:
@@ -11208,6 +11211,8 @@ class OQImatrixCollector:
         for module, attribute, value in self._saved_attributes:
             setattr(module, attribute, value)
         self._saved_attributes.clear()
+        for _, module in model.named_modules():
+            module_cache.clear_cached(module)
 
     def _ensure_entry(self, name: str, sums_shape, counts_shape) -> OQImatrixEntry:
         entry = self.entries.get(name)
@@ -14789,27 +14794,31 @@ def _measure_sensitivity_from_model(
         saved = _temporary_quantize_block(
             block, config, oq_level, _OQ_DEFAULT_GROUP_SIZE, layer_idx=layer
         )
-        if isinstance(position_ids, dict) and position_ids.get("kind") == "glm_moe_dsa":
-            position_ids["prev_topk_indices"] = prev_aux
-        out_quant, _ = _forward_layer_result(
-            block,
-            inputs,
-            layer_mask,
-            position_ids,
-            layer_idx=layer_idx,
-        )
-        if out_quant is not None:
-            raw_mse = ((out_float - out_quant) ** 2).mean()
-            out_magnitude = (out_float**2).mean()
-            mse_val = raw_mse / mx.maximum(out_magnitude, 1e-10)
-            mx.eval(mse_val)
-            value = mse_val.item()
-            # A layer that runs more than once keeps its worst run.
-            if layer in sensitivity:
-                value = max(sensitivity[layer], value)
-            sensitivity[layer] = value
-
-        _restore_saved_weights(block, saved)
+        try:
+            if (
+                isinstance(position_ids, dict)
+                and position_ids.get("kind") == "glm_moe_dsa"
+            ):
+                position_ids["prev_topk_indices"] = prev_aux
+            out_quant, _ = _forward_layer_result(
+                block,
+                inputs,
+                layer_mask,
+                position_ids,
+                layer_idx=layer_idx,
+            )
+            if out_quant is not None:
+                raw_mse = ((out_float - out_quant) ** 2).mean()
+                out_magnitude = (out_float**2).mean()
+                mse_val = raw_mse / mx.maximum(out_magnitude, 1e-10)
+                mx.eval(mse_val)
+                value = mse_val.item()
+                # A layer that runs more than once keeps its worst run.
+                if layer in sensitivity:
+                    value = max(sensitivity[layer], value)
+                sensitivity[layer] = value
+        finally:
+            _restore_saved_weights(block, saved)
 
         if isinstance(position_ids, dict) and position_ids.get("kind") == "glm_moe_dsa":
             position_ids["prev_topk_indices"] = baseline_aux
@@ -15496,81 +15505,94 @@ def _measure_sensitivity_from_quantized_model(
         mx.eval(out_baseline)
 
         saved = {}
-        for p, m in tree_flatten(block.leaf_modules(), is_leaf=nn.Module.is_module):
-            if not hasattr(m, "scales") or not hasattr(m, "weight"):
-                continue
-            bits = getattr(m, "bits", 4)
-            gs = getattr(m, "group_size", 64)
-            mode = getattr(m, "mode", "affine")
-            # Perturb at the closest valid bit-width below the module's own
-            # bits (8→6, 4→3, ...). bits-1 alone silently skipped every
-            # 8-bit module (7 is not a valid width), which made the whole
-            # measurement a no-op on 8-bit-dominated checkpoints.
-            perturb_bits = _perturb_bits_for(bits)
-            if perturb_bits is None:
-                continue
-            w_float = mx.dequantize(
-                m.weight,
-                m.scales,
-                getattr(m, "biases", None),
-                group_size=gs,
-                bits=bits,
-                mode=mode,
-            )
-            # Affine kernels only ship group sizes 32/64/128, so the module's
-            # own size cannot always be reused for the perturbation re-quant.
-            perturb_gs = _affine_perturb_group_size(gs, w_float.shape[-1])
-            if perturb_gs is None:
-                logger.debug(
-                    f"Sensitivity perturbation skipped for {p}: no affine group "
-                    f"size divides an input dim of {w_float.shape[-1]}"
+        try:
+            for p, m in tree_flatten(block.leaf_modules(), is_leaf=nn.Module.is_module):
+                if not hasattr(m, "scales") or not hasattr(m, "weight"):
+                    continue
+                bits = getattr(m, "bits", 4)
+                gs = getattr(m, "group_size", 64)
+                mode = getattr(m, "mode", "affine")
+                # Perturb at the closest valid bit-width below the module's own
+                # bits (8→6, 4→3, ...). bits-1 alone silently skipped every
+                # 8-bit module (7 is not a valid width), which made the whole
+                # measurement a no-op on 8-bit-dominated checkpoints.
+                perturb_bits = _perturb_bits_for(bits)
+                if perturb_bits is None:
+                    continue
+                w_float = mx.dequantize(
+                    m.weight,
+                    m.scales,
+                    getattr(m, "biases", None),
+                    group_size=gs,
+                    bits=bits,
+                    mode=mode,
                 )
-                continue
-            saved[p] = (m.weight, m.scales, getattr(m, "biases", None), bits, mode, gs)
-            qw, sc, *rest = mx.quantize(
-                w_float, group_size=perturb_gs, bits=perturb_bits, mode="affine"
+                # Affine kernels only ship group sizes 32/64/128, so the module's
+                # own size cannot always be reused for the perturbation re-quant.
+                perturb_gs = _affine_perturb_group_size(gs, w_float.shape[-1])
+                if perturb_gs is None:
+                    logger.debug(
+                        f"Sensitivity perturbation skipped for {p}: no affine group "
+                        f"size divides an input dim of {w_float.shape[-1]}"
+                    )
+                    continue
+                saved[p] = (
+                    m.weight,
+                    m.scales,
+                    getattr(m, "biases", None),
+                    bits,
+                    mode,
+                    gs,
+                )
+                qw, sc, *rest = mx.quantize(
+                    w_float, group_size=perturb_gs, bits=perturb_bits, mode="affine"
+                )
+                m.weight = qw
+                m.scales = sc
+                m.biases = rest[0] if rest else None
+                m.bits = perturb_bits
+                m.mode = "affine"
+                # The perturbed forward reads group_size off the module, so it has
+                # to track the re-quantized layout; the restore below puts the
+                # source module's own size back.
+                m.group_size = perturb_gs
+                # Force re-quant materialization so the next forward sees the
+                # perturbed weights instead of the lazy reference to the originals.
+                if m.biases is not None:
+                    mx.eval(m.weight, m.scales, m.biases)
+                else:
+                    mx.eval(m.weight, m.scales)
+
+            if (
+                isinstance(position_ids, dict)
+                and position_ids.get("kind") == "glm_moe_dsa"
+            ):
+                position_ids["prev_topk_indices"] = prev_aux
+            out_perturbed, _ = _forward_layer_result(
+                block,
+                inputs,
+                layer_mask,
+                position_ids,
+                layer_idx=layer_idx,
             )
-            m.weight = qw
-            m.scales = sc
-            m.biases = rest[0] if rest else None
-            m.bits = perturb_bits
-            m.mode = "affine"
-            # The perturbed forward reads group_size off the module, so it has
-            # to track the re-quantized layout; the restore below puts the
-            # source module's own size back.
-            m.group_size = perturb_gs
-            # Force re-quant materialization so the next forward sees the
-            # perturbed weights instead of the lazy reference to the originals.
-            if m.biases is not None:
-                mx.eval(m.weight, m.scales, m.biases)
-            else:
-                mx.eval(m.weight, m.scales)
-
-        if isinstance(position_ids, dict) and position_ids.get("kind") == "glm_moe_dsa":
-            position_ids["prev_topk_indices"] = prev_aux
-        out_perturbed, _ = _forward_layer_result(
-            block,
-            inputs,
-            layer_mask,
-            position_ids,
-            layer_idx=layer_idx,
-        )
-
-        modules_by_path = dict(
-            tree_flatten(block.leaf_modules(), is_leaf=nn.Module.is_module)
-        )
-        for p, (w, s, b, orig_bits, orig_mode, orig_gs) in saved.items():
-            if p in modules_by_path:
-                mod = modules_by_path[p]
-                mod.weight = w
-                mod.scales = s
-                if b is not None:
-                    mod.biases = b
-                elif hasattr(mod, "biases"):
-                    del mod.biases
-                mod.bits = orig_bits
-                mod.mode = orig_mode
-                mod.group_size = orig_gs
+        finally:
+            modules_by_path = dict(
+                tree_flatten(block.leaf_modules(), is_leaf=nn.Module.is_module)
+            )
+            for p, (w, s, b, orig_bits, orig_mode, orig_gs) in saved.items():
+                if p in modules_by_path:
+                    mod = modules_by_path[p]
+                    mod.weight = w
+                    mod.scales = s
+                    if b is not None:
+                        mod.biases = b
+                    elif hasattr(mod, "biases"):
+                        del mod.biases
+                    mod.bits = orig_bits
+                    mod.mode = orig_mode
+                    mod.group_size = orig_gs
+            for module in block.modules():
+                module_cache.clear_cached(module)
 
         if out_perturbed is not None:
             # Cast to float32 first: float16 squared differences overflow

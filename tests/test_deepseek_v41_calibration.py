@@ -1,14 +1,19 @@
 """V4.1 mixed-format projections expose their real calibration inputs."""
 
+import gc
+import weakref
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
 
 from omlx.oq import OQImatrixCollector
+from omlx.patches import module_cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Expert
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection
+from tests.test_deepseek_v41 import write_affine_checkpoint
 
 
 @pytest.mark.parametrize("length", [2, 32])
@@ -486,3 +491,40 @@ def test_sensitivity_replaces_stock_mxfp_format_layers(mode, bits):
         assert changed == 1
         assert type(block.proj) is QuantizedProjection
         assert block.proj.quantize_input is True
+
+
+def test_gram_collector_restore_releases_collector(tmp_path, monkeypatch):
+    from omlx import oq
+    from omlx.patches.deepseek_v41 import loading
+
+    source = write_affine_checkpoint(tmp_path, vision=False, bits=4)[0]
+    model, _ = loading.load(source, engram_ssd_offload=True)
+    try:
+        experts = model.language_model.layers[0].ffn.experts
+        orig_w1 = experts.w1
+        orig_clear = module_cache.clear_cached
+
+        def clear_then_read(module):
+            orig_clear(module)
+            if module is experts:
+                experts._transform_plan()
+
+        monkeypatch.setattr(module_cache, "clear_cached", clear_then_read)
+        gram = oq._OQGramCollector()
+        ref = weakref.ref(gram)
+        gram.install(experts)
+        try:
+            gram.begin_forward()
+            logits = model.language_model(
+                mx.array([[3, 4, 5, 6]]), cache=model.language_model.make_cache()
+            )
+            mx.eval(logits)
+        finally:
+            gram.restore(experts)
+        assert gram.switch_rows
+        assert experts.w1 is orig_w1
+        del gram
+        gc.collect()
+        assert ref() is None
+    finally:
+        model.close()

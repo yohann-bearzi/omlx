@@ -11,8 +11,9 @@ import pytest
 from omlx.patches.deepseek_v41 import sensitivity as v41_sensitivity
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.loading import load
-from omlx.patches.deepseek_v41.sensitivity import measure_sensitivity
-from tests.test_deepseek_v41 import write_checkpoint
+from omlx.patches.deepseek_v41.quantization import V41FormatSwitchLinear
+from omlx.patches.deepseek_v41.sensitivity import _quantized_block, measure_sensitivity
+from tests.test_deepseek_v41 import write_affine_checkpoint
 
 
 class Block(nn.Module):
@@ -109,8 +110,6 @@ def test_measure_sensitivity_replays_each_layers_ced_tail(monkeypatch):
 
 
 def test_cancellation_during_second_projection_restores_first():
-    from omlx.patches.deepseek_v41.sensitivity import _quantized_block
-
     with mx.stream(mx.cpu):
         block = nn.Module()
         block.first = nn.Linear(64, 64, bias=False)
@@ -137,7 +136,7 @@ def test_cancellation_during_second_projection_restores_first():
 def test_measure_sensitivity_releases_temporary_quantized_projections(
     tmp_path, monkeypatch
 ):
-    source = write_checkpoint(tmp_path, vision=False, dim=256, moe_inter_dim=256)[0]
+    source = write_affine_checkpoint(tmp_path, vision=False, bits=4)[0]
     model, processor = load(source, engram_ssd_offload=True)
     refs = []
     orig_qp = v41_sensitivity.QuantizedProjection
@@ -149,6 +148,12 @@ def test_measure_sensitivity_releases_temporary_quantized_projections(
 
     monkeypatch.setattr(v41_sensitivity, "QuantizedProjection", TrackedProjection)
     try:
+        layer0 = model.language_model.layers[0]
+        assert isinstance(layer0.ffn.experts.w1, V41FormatSwitchLinear)
+        probe = mx.array([[3, 4, 5, 6]])
+        before = model.language_model(probe, cache=model.language_model.make_cache())
+        mx.eval(before)
+
         scores = measure_sensitivity(
             model, processor.tokenizer, bits=3, num_samples=2, seq_length=64
         )
@@ -157,5 +162,49 @@ def test_measure_sensitivity_releases_temporary_quantized_projections(
         gc.collect()
         alive = sum(ref() is not None for ref in refs)
         assert alive == 0
+
+        after = model.language_model(probe, cache=model.language_model.make_cache())
+        mx.eval(after)
+        assert mx.array_equal(after, before).item()
+    finally:
+        model.close()
+
+
+def test_quantized_block_releases_temporaries_on_exception(tmp_path, monkeypatch):
+    source = write_affine_checkpoint(tmp_path, vision=False, bits=4)[0]
+    model, _ = load(source, engram_ssd_offload=True)
+    refs = []
+    orig_qp = v41_sensitivity.QuantizedProjection
+
+    class TrackedProjection(orig_qp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            refs.append(weakref.ref(self))
+
+    monkeypatch.setattr(v41_sensitivity, "QuantizedProjection", TrackedProjection)
+    try:
+        block = model.language_model.layers[0]
+        experts = block.ffn.experts
+        orig_w1 = experts.w1
+        assert isinstance(orig_w1, V41FormatSwitchLinear)
+        orig_clear = v41_sensitivity.clear_cached
+
+        def clear_then_read(module):
+            orig_clear(module)
+            if module is experts:
+                experts._transform_plan()
+
+        monkeypatch.setattr(v41_sensitivity, "clear_cached", clear_then_read)
+        with (
+            pytest.raises(RuntimeError, match="boom"),
+            _quantized_block(block, 3),
+        ):
+            assert type(experts.w1) is TrackedProjection
+            experts._transform_plan()
+            raise RuntimeError("boom")
+        assert refs
+        assert experts.w1 is orig_w1
+        gc.collect()
+        assert all(ref() is None for ref in refs)
     finally:
         model.close()
