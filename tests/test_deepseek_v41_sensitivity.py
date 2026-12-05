@@ -1,13 +1,18 @@
 """V4.1 layer sensitivity preserves the full-forward cache and weights."""
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
+from omlx.patches.deepseek_v41 import sensitivity as v41_sensitivity
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+from omlx.patches.deepseek_v41.loading import load
 from omlx.patches.deepseek_v41.sensitivity import measure_sensitivity
+from tests.test_deepseek_v41 import write_checkpoint
 
 
 class Block(nn.Module):
@@ -127,3 +132,30 @@ def test_cancellation_during_second_projection_restores_first():
         assert block.first is original[0]
         assert block.second is original[1]
         assert len(calls) == 2
+
+
+def test_measure_sensitivity_releases_temporary_quantized_projections(
+    tmp_path, monkeypatch
+):
+    source = write_checkpoint(tmp_path, vision=False, dim=256, moe_inter_dim=256)[0]
+    model, processor = load(source, engram_ssd_offload=True)
+    refs = []
+    orig_qp = v41_sensitivity.QuantizedProjection
+
+    class TrackedProjection(orig_qp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            refs.append(weakref.ref(self))
+
+    monkeypatch.setattr(v41_sensitivity, "QuantizedProjection", TrackedProjection)
+    try:
+        scores = measure_sensitivity(
+            model, processor.tokenizer, bits=3, num_samples=2, seq_length=64
+        )
+        assert len(scores) == len(model.language_model.layers)
+        assert refs
+        gc.collect()
+        alive = sum(ref() is not None for ref in refs)
+        assert alive == 0
+    finally:
+        model.close()

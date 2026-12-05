@@ -9,6 +9,7 @@ from mlx.utils import tree_flatten
 
 from ... import formats
 from ...formats.linear import _FormatLayer
+from ..module_cache import clear_cached
 from .loading import set_module
 from .oq import requantize_projection
 from .quantization import QuantizedProjection, V41FormatLinear, V41FormatSwitchLinear
@@ -103,6 +104,8 @@ def _quantized_block(block, bits, eligible=None, progress=None):
     finally:
         for path, module in saved.items():
             set_module(block, path, module)
+        for module in block.modules():
+            clear_cached(module)
 
 
 def measure_sensitivity(
@@ -170,6 +173,7 @@ def measure_sensitivity(
         # Release this layer's retained inputs as soon as its measurement ends.
         rows.clear()
         del baseline
+        mx.clear_cache()
         if progress:
             progress("measure", index + 1, len(layers))
     return scores
