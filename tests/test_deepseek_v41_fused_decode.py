@@ -24,14 +24,15 @@ import pytest
 from mlx.utils import tree_flatten
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
-from omlx.formats import mxfp, testing
+from omlx.formats import affine, mxfp, testing
+from omlx.formats.kernels import Matrices
 from omlx.formats.linear import FormatSwitchLinear
 from omlx.oqh import format as oqh_format
 from omlx.oqh import loading as oqh_loading
 from omlx.oqh import quantize as oqh_quantize
 from omlx.oqh.modules import OqhSwitchLinear
 from omlx.patches import module_cache
-from omlx.patches.deepseek_v41 import decode_fused, decode_moe, gemv
+from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_moe, gemv
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Block, Indexer, LanguageModel
@@ -1518,15 +1519,15 @@ def test_warm_model_warms_decode_moe_and_binds_rotations(monkeypatch):
     assert decode_moe._kernel.cache_info().currsize == 8
 
     # Clearing kernel caches on an already-planned model and calling warm_model
-    # must re-warm both decode_layer and decode_moe with zero lazy compiles.
+    # must re-warm both decode_layer and decode_moe with zero lazy mx.fast.metal_kernel builds.
     decode_fused.DL.kernel.cache_clear()
     decode_moe._kernel.cache_clear()
     decode_fused.warm_model(model)
     assert decode_moe._kernel.cache_info().currsize == 10
 
     # Rebuilding layer 0's MoE plan plus running B=1 decode, B=2 decode, and
-    # B=2 R=3 verify must trigger zero lazy face kernel builds and zero per-call
-    # formats.input_transform lookups.
+    # B=2 R=3 verify must trigger zero lazy mx.fast.metal_kernel builds and zero
+    # per-call formats.input_transform lookups.
     module_cache.clear_cached(model.layers[0].ffn)
     lazy = []
     real_mk = mx.fast.metal_kernel
@@ -1647,7 +1648,7 @@ def test_warm_model_heterogeneous_moe_key_asymmetric_rot_and_plan_invalidation(
     assert all(decode_fused.supported(layer, c) is not None for layer in model.layers)
     decode_moe._kernel.cache_clear()
     decode_fused.warm_model(model)
-    assert decode_moe._kernel.cache_info().currsize == 20
+    assert decode_moe._kernel.cache_info().currsize == 14
 
     module_cache.clear_cached(model.layers[0].ffn)
     module_cache.clear_cached(model.layers[1].ffn)
@@ -1694,13 +1695,22 @@ def test_warm_model_heterogeneous_moe_key_asymmetric_rot_and_plan_invalidation(
 
 
 @pytest.mark.parametrize("nb", [4, 10])
-def test_v41_tile_staged_group_scale_extremes_and_multi_tile(nb):
-    k, dim = 64, 16
-    # Row 0: s=0 (2^-127), codes=0x01 (2^-9) -> needs unscaled MMA before scaling to avoid FTZ.
-    # Rows 1..3: s=254, 246 (big=false edge), 247 (big=true edge), codes=0x38 (1.0).
-    # Row 4: s=255 (NaN). Row 5: s=127 (1.0), codes=0x38 (1.0).
-    w_bytes = np.full((dim, k), 0x38, dtype=np.uint8)
-    w_bytes[0, :] = 0x01
+@pytest.mark.parametrize("bits", [8, 4])
+def test_v41_tile_staged_group_scale_extremes_and_multi_tile(nb, bits):
+    k, dim = 128, 16
+    # Row 0: s=0 (2^-127), tiny code -> needs unscaled MMA before scaling to avoid FTZ.
+    # Rows 1..3: s=254, 246 (8b big=false edge), 247 (8b big=true edge), unit code.
+    # Row 4: s=255 (NaN). Row 5: s=127 (1.0).
+    # Rows 6..7: s=240 (4b big=false edge), 241 (4b big=true edge), unit code.
+    # Row 8: mixed s=[127, 247, 127, 247] within each KS=2 simdgroup (non-zero acc + big=true).
+    if bits == 8:
+        w_bytes = np.full((dim, k), 0x38, dtype=np.uint8)
+        w_bytes[0, :] = 0x01
+        row0_expected = float(2.0**-99)
+    else:
+        w_bytes = np.full((dim, k // 2), 0x22, dtype=np.uint8)
+        w_bytes[0, :] = 0x11
+        row0_expected = float(2.0**-91)
     w_u32 = mx.array(w_bytes.view(np.uint32))
     sc_np = np.full((dim, k // 32), 127, dtype=np.uint8)
     sc_np[0, :] = 0
@@ -1708,11 +1718,18 @@ def test_v41_tile_staged_group_scale_extremes_and_multi_tile(nb):
     sc_np[2, :] = 246
     sc_np[3, :] = 247
     sc_np[4, :] = 255
+    sc_np[6, :] = 240
+    sc_np[7, :] = 241
+    sc_np[8, :] = [127, 247, 127, 247]
     scales = mx.array(sc_np)
 
     hqs_np = np.ones((nb, k), dtype=np.float32)
     hqs_np[0, :] = float(2.0**30)
     hqs_np[1, :] = float(2.0**-100)
+    hqs_np[3, 0:32] = float(2.0**20)
+    hqs_np[3, 32:64] = float(2.0**-100)
+    hqs_np[3, 64:96] = float(2.0**20)
+    hqs_np[3, 96:128] = float(2.0**-100)
     if nb > 8:
         hqs_np[8, :] = float(2.0**30)
         hqs_np[9, :] = float(2.0**-100)
@@ -1720,7 +1737,7 @@ def test_v41_tile_staged_group_scale_extremes_and_multi_tile(nb):
 
     decode_moe._kernel.cache_clear()
     kern = decode_moe._kernel(
-        "down_s_nb_mma", (("S2", mxfp._tile(8)),), False, False, False
+        "down_s_nb_mma", (("S2", mxfp._tile(bits)),), False, False, False
     )
     out = kern(
         inputs=[hqs, w_u32, scales],
@@ -1736,11 +1753,103 @@ def test_v41_tile_staged_group_scale_extremes_and_multi_tile(nb):
     check_hi = (0, 8) if nb > 8 else (0,)
     check_lo = (1, 9) if nb > 8 else (1,)
     for b in check_hi:
-        assert got[b, 0] == float(2.0**-100), (nb, b, got[b, 0])
-        assert np.isnan(got[b, 4]), (nb, b, got[b, 4])
+        assert got[b, 0] == row0_expected, (bits, nb, b, got[b, 0])
+        assert np.isnan(got[b, 4]), (bits, nb, b, got[b, 4])
     for b in check_lo:
-        assert got[b, 1] == float(2.0**33), (nb, b, got[b, 1])
-        assert got[b, 2] == float(2.0**25), (nb, b, got[b, 2])
-        assert got[b, 3] == float(2.0**26), (nb, b, got[b, 3])
-    assert got[2, 5] == 64.0
+        assert got[b, 1] == float(2.0**34), (bits, nb, b, got[b, 1])
+        assert got[b, 2] == float(2.0**26), (bits, nb, b, got[b, 2])
+        assert got[b, 3] == float(2.0**27), (bits, nb, b, got[b, 3])
+        assert got[b, 6] == float(2.0**20), (bits, nb, b, got[b, 6])
+        assert got[b, 7] == float(2.0**21), (bits, nb, b, got[b, 7])
+    assert got[2, 5] == 128.0
     assert np.isnan(got[2, 4])
+    assert got[3, 8] == float(2.0**27), (bits, nb, got[3, 8])
+
+
+def test_tile_header_omits_group_scale_for_non_mxfp(monkeypatch):
+    assert "v41_scale_fma" not in decode_moe.tile_header()
+    assert "omlx_v41_group_scale" not in decode_moe.tile_header()
+    assert "v41_scale_fma" in decode_moe.tile_header(group_scale=True)
+
+    headers = {}
+    real_mk = mx.fast.metal_kernel
+
+    def spy_mk(*args, **kwargs):
+        name = kwargs.get("name") if "name" in kwargs else args[0]
+        headers[name] = kwargs.get("header", "")
+        return real_mk(*args, **kwargs)
+
+    decode_moe._kernel.cache_clear()
+    decode_layer.kernel.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(mx.fast, "metal_kernel", spy_mk)
+        aff_face = affine.tile_face(4, 64, mx.bfloat16)
+        decode_moe._kernel("down_s_nb_mma", (("S2", aff_face),), False, False)
+        decode_layer._build_kernel("woa_mma", (("W", mxfp._tile(8)),), False, False, 1)
+        decode_moe._kernel("down_s_nb_mma", (("S2", mxfp._tile(8)),), False, False)
+
+    aff_headers = [h for n, h in headers.items() if "affine_tile" in n]
+    dl_headers = [h for n, h in headers.items() if n.startswith("v41_decode_woa_mma")]
+    mxfp_headers = [h for n, h in headers.items() if "down_s_nb_mma_mxfp8_tile" in n]
+    assert len(aff_headers) == 1 and "v41_scale_fma" not in aff_headers[0]
+    assert "omlx_v41_group_scale" not in aff_headers[0]
+    assert len(dl_headers) == 1 and "v41_scale_fma" not in dl_headers[0]
+    assert len(mxfp_headers) == 1 and "v41_scale_fma" in mxfp_headers[0]
+
+    # A Staged face with HAS_GROUP_SCALE=false and no Scale typedef must SFINAE cleanly.
+    matrices = Matrices()
+    matrices.add("S2", mxfp._tile(8))
+    sfinae_decl = """
+        struct DummyNoScale {
+            static constant constexpr int GROUP = 32;
+            struct Staged {
+                static constant constexpr bool HAS_GROUP_SCALE = false;
+            };
+        };
+        static_assert(!omlx_v41_group_scale<DummyNoScale>::value, "");
+    """
+    probe = mx.fast.metal_kernel(
+        name="v41_tile_sfinae_no_scale_probe",
+        input_names=["x"],
+        output_names=["y"],
+        header=matrices.header + decode_moe.tile_header(group_scale=True) + sfinae_decl,
+        source="y[0] = x[0];",
+    )
+    out = probe(
+        inputs=[mx.array([1.0], mx.float32)],
+        grid=(1, 1, 1),
+        threadgroup=(1, 1, 1),
+        output_shapes=[(1,)],
+        output_dtypes=[mx.float32],
+    )[0]
+    mx.eval(out)
+    assert out.item() == 1.0
+
+
+def test_decode_moe_kernel_ignores_unused_rotation_flags():
+    decode_moe._kernel.cache_clear()
+    dot_s = mxfp._dot(8, 8, 16)
+    dot_r = mxfp._dot(4, 8, 16)
+    b_s = (("S1", dot_s), ("S3", dot_s))
+    bd_s = (("S2", mxfp._tile(8)),)
+    bd = (("R2", dot_r), ("S2", dot_s))
+    bd_r = (("R2", dot_r),)
+    bu = (("R1", dot_r), ("R3", dot_r), ("S1", dot_s), ("S3", dot_s))
+    assert decode_moe._kernel("up_s_nb", b_s, True, True, False) is decode_moe._kernel(
+        "up_s_nb", b_s, False, False, False
+    )
+    assert decode_moe._kernel(
+        "down_s_nb_mma", bd_s, True, True, False
+    ) is decode_moe._kernel("down_s_nb_mma", bd_s, False, False, False)
+    assert decode_moe._kernel("down", bd, True, False, False) is decode_moe._kernel(
+        "down", bd, False, False, False
+    )
+    assert decode_moe._kernel(
+        "down_r_nb", bd_r, True, False, False
+    ) is decode_moe._kernel("down_r_nb", bd_r, False, False, False)
+    assert decode_moe._kernel("down", bd, False, True, False) is not decode_moe._kernel(
+        "down", bd, False, False, False
+    )
+    assert decode_moe._kernel("up", bu, True, False, False) is not decode_moe._kernel(
+        "up", bu, False, False, False
+    )

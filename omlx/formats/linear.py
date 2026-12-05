@@ -3032,16 +3032,17 @@ class FormatSwitchLinear(_FormatLayer):
                 for a, b in zip(operands, second[2], strict=True)
             ):
                 return None
-            if prepared:
-                if (kept.tx is None) != (peer.tx is None):
-                    return None
-            else:
-                key = kept.tx[2] if kept.tx is not None else None
-                peer_key = peer.tx[2] if peer.tx is not None else None
-                if key != peer_key:
-                    return None
-                if kept.tx is not None:
-                    x = transforms.prepare_bound(kept.tx, x)
+            key = kept.tx[2] if kept.tx is not None else None
+            peer_key = peer.tx[2] if peer.tx is not None else None
+            if key != peer_key and not (
+                prepared
+                and kept.tx is not None
+                and peer.tx is not None
+                and transforms.same_transform(self, other)
+            ):
+                return None
+            if not prepared and kept.tx is not None:
+                x = transforms.prepare_bound(kept.tx, x)
             matrices.append(second[2])
         paired = other is not None
         slot_idx = int(paired)

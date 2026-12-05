@@ -10,7 +10,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from omlx.formats import QuantFormat, kernels, testing
+from omlx.formats import QuantFormat, kernels, oqh, testing, tuning
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear, warm_layer
 from tests.test_formats_kernels import _matrix, _toy
 
@@ -1665,3 +1665,46 @@ def test_oqh_sorted_gather_passes_table_group_128_in_warm_and_route(monkeypatch)
         route = layer._block_route(layer._keep(), mx.bfloat16, 16)
     assert route_groups and set(route_groups) == {128}
     assert route is not None and route[1] == policy
+
+
+def test_sorted_blocks_prepared_rejects_mismatched_transforms(monkeypatch):
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    fmt = oqh.OQH
+    k, n, experts = 256, 64, 4
+    layout = fmt.layout(k, n, 3, 0)
+    signs = mx.ones(layout["oqh_signs"][0], mx.bfloat16)
+    base_tensors = {
+        "weight": mx.zeros((experts, *layout["weight"][0]), mx.uint32),
+        "rscale": mx.ones((experts, *layout["rscale"][0]), mx.bfloat16),
+    }
+    policy = tuning.DenseTilePolicy("steel", 8, 32, 64, 1, 2, sched="seg")
+    monkeypatch.setattr(
+        tuning,
+        "row_bounds",
+        lambda route, **kw: (1024,) if route == "sorted_gather" else (),
+    )
+    monkeypatch.setattr(
+        tuning,
+        "lookup",
+        lambda route, face, **kw: policy if route == "sorted_gather" else None,
+    )
+    with testing.fresh_proofs(), testing.verified("deepseek_v41"):
+        w1 = FormatSwitchLinear(fmt, 3, 0, k, {**base_tensors, "oqh_signs": signs})
+        w3_bad = FormatSwitchLinear(fmt, 3, 0, k, {**base_tensors, "oqh_signs": -signs})
+        w3_eq = FormatSwitchLinear(
+            fmt,
+            3,
+            0,
+            k,
+            {**base_tensors, "oqh_signs": mx.ones(layout["oqh_signs"][0], mx.bfloat16)},
+        )
+        x = mx.zeros((16, 1, k), mx.bfloat16)
+        idx = mx.zeros((16,), mx.uint32)
+        assert w1["oqh_signs"] is not w3_eq["oqh_signs"]
+        assert w1._sorted_blocks(x, idx, w1._keep(), w3_bad, prepared=True) is None
+        assert w1._sorted_blocks(x, idx, w1._keep(), w3_eq, prepared=False) is None
+        out = w1._sorted_blocks(x, idx, w1._keep(), w3_eq, prepared=True)
+        assert out is not None
+        mx.eval(out)
+        assert out.shape == (16, 1, 2 * n)

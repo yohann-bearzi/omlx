@@ -37,6 +37,8 @@ from omlx.patches.deepseek_v41 import (
 )
 from omlx.patches.deepseek_v41 import quantization as v41_quant
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+from omlx.patches.deepseek_v41.config import ModelConfig
+from omlx.patches.deepseek_v41.language import Expert
 from omlx.patches.deepseek_v41.loading import load
 from omlx.patches.deepseek_v41.oq import quantize
 from omlx.patches.deepseek_v41.quantization import (
@@ -1530,7 +1532,7 @@ def test_v41_oq3h_fused_decode_and_batched_verify_supported(tmp_path, monkeypatc
                 # For fp16 rscale with bf16 activations, unfused FormatSwitchLinear
                 # intentionally uses _through_decode (exact_for(bf16) is False);
                 # run unfused references and prefill first, then verify zero decode()
-                # and zero lazy compiles on all fused decode/verify routes.
+                # and zero lazy mx.fast.metal_kernel builds on fused decode/verify.
                 if expect_rscale_dtype != mx.bfloat16:
                     u1 = ffn(x1, None)
                     u2 = ffn(x2[:, None, :], None).reshape(2, c.dim)
@@ -1619,7 +1621,7 @@ def test_v41_oq3h_fused_decode_and_batched_verify_supported(tmp_path, monkeypatc
                     mx.eval(r1, r2, r4)
                     assert it_calls == 0
 
-                # Single-token full fused decode (B=1) succeeds with 0 lazy compiles.
+                # Single-token full fused decode (B=1) succeeds with 0 lazy mx.fast.metal_kernel builds.
                 if expect_rscale_dtype == mx.bfloat16:
                     c_fused = lm.make_cache()
                     mx.eval(lm(mx.array([[3, 4, 5, 6]]), cache=c_fused))
@@ -1628,7 +1630,7 @@ def test_v41_oq3h_fused_decode_and_batched_verify_supported(tmp_path, monkeypatc
                 assert logits_fused.shape == (1, 1, c.vocab_size)
                 assert mx.all(mx.isfinite(logits_fused)).item()
 
-                # Batched B=2 mtp_verify_states succeeds with 0 lazy compiles/proofs.
+                # Batched B=2 mtp_verify_states succeeds with 0 lazy mx.fast.metal_kernel builds/proofs.
                 if expect_rscale_dtype == mx.bfloat16:
                     c0 = lm.make_cache()
                     c1 = lm.make_cache()
@@ -1914,6 +1916,74 @@ def test_v41_oq3h_sorted_prefill_rotates_once_and_matches_reference(
             assert kernels.proof_count() == proofs_after_load
             assert lazy_compiles == []
 
+            # Direct Expert(..., sorted_indices=True, input_prepared=False) prepares input once;
+            # non-finite limit skips apply_split_swiglu; pair=None with input_prepared=True avoids
+            # double-rotating.
+            idx_e, w_e = ffn.gate(x, None)
+            flat_e = idx_e.reshape(-1)
+            order_e = mx.argsort(flat_e)
+            sel_plain = x.reshape(-1, 256)[order_e // idx_e.shape[-1]][:, None, :]
+            s_idx_e = flat_e[order_e]
+            s_w_e = w_e.reshape(-1)[order_e]
+            g_ref = ffn.experts.w1(sel_plain, s_idx_e, sorted_indices=True).astype(
+                mx.float32
+            )
+            u_ref = ffn.experts.w3(sel_plain, s_idx_e, sorted_indices=True).astype(
+                mx.float32
+            )
+            y_ref = (
+                nn.silu(mx.minimum(g_ref, 7.0))
+                * mx.clip(u_ref, -7.0, 7.0)
+                * s_w_e[..., None, None]
+            ).astype(mx.bfloat16)
+            ex_ref = ffn.experts.w2(y_ref, s_idx_e, sorted_indices=True)
+            orig_s3_alias = ffn.experts.w3["oqh_signs"]
+            ffn.experts.w3["oqh_signs"] = mx.array(orig_s3_alias)
+            try:
+                split_calls.clear()
+                ex_unprep = ffn.experts(
+                    sel_plain,
+                    s_idx_e,
+                    s_w_e,
+                    sorted_indices=True,
+                    input_prepared=False,
+                )
+                mx.eval(ex_ref, ex_unprep)
+                assert len(split_calls) == 1
+            finally:
+                ffn.experts.w3["oqh_signs"] = orig_s3_alias
+            rel_unprep = float(
+                mx.linalg.norm((ex_unprep - ex_ref).astype(mx.float32))
+                / mx.maximum(mx.linalg.norm(ex_ref.astype(mx.float32)), 1e-6)
+            )
+            assert rel_unprep < 2e-2
+
+            ffn.experts._limit = float("inf")
+            split_calls.clear()
+            ex_inf = ffn.experts(
+                sel_plain, s_idx_e, s_w_e, sorted_indices=True, input_prepared=False
+            )
+            mx.eval(ex_inf)
+            assert split_calls == []
+            ffn.experts._limit = 7.0
+
+            gu_plan = ffn.experts._transform_plan()[0]
+            assert gu_plan is not None
+            sel_rot = transforms.prepare_bound(gu_plan, sel_plain)
+            with monkeypatch.context() as no_pair_mp:
+                no_pair_mp.setattr(
+                    ffn.experts.w1, "_sorted_blocks", lambda *a, **kw: None
+                )
+                ex_fallback = ffn.experts(
+                    sel_rot, s_idx_e, s_w_e, sorted_indices=True, input_prepared=True
+                )
+                mx.eval(ex_fallback)
+            rel_fb = float(
+                mx.linalg.norm((ex_fallback - ex_ref).astype(mx.float32))
+                / mx.maximum(mx.linalg.norm(ex_ref.astype(mx.float32)), 1e-6)
+            )
+            assert rel_fb < 2e-2
+
             # Mutating w3 oqh_signs invalidates the cached plan and falls back safely.
             mp.setattr(formats, "input_transform", real_it)
             ffn.experts.w3["oqh_signs"] = -ffn.experts.w3["oqh_signs"]
@@ -1942,3 +2012,33 @@ def test_v41_oq3h_sorted_prefill_rotates_once_and_matches_reference(
                 )
         finally:
             model.close()
+
+
+def test_expert_transform_plan_refuses_placeholder_w2():
+    fmt = OqhFormat()
+    cfg = ModelConfig(
+        dim=256,
+        moe_inter_dim=128,
+        n_routed_experts=4,
+        n_activated_experts=2,
+        n_layers=1,
+    )
+    expert = Expert(cfg, switched=True)
+    l_up = fmt.layout(256, 128, 3, 0)
+    t_up = {
+        "weight": mx.zeros((4, *l_up["weight"][0]), mx.uint32),
+        "rscale": mx.ones((4, *l_up["rscale"][0]), mx.bfloat16),
+        "oqh_signs": mx.ones(l_up["oqh_signs"][0], mx.bfloat16),
+    }
+    l_dn = fmt.layout(128, 256, 3, 0)
+    t_dn = {
+        "weight": mx.zeros((4, *l_dn["weight"][0]), mx.uint32),
+        "rscale": mx.ones((4, *l_dn["rscale"][0]), mx.bfloat16),
+        "oqh_signs": mx.ones(l_dn["oqh_signs"][0], mx.bfloat16),
+    }
+    with testing.verified("deepseek_v41"):
+        expert.w1 = FormatSwitchLinear(fmt, 3, 0, 256, dict(t_up), placeholders=False)
+        expert.w3 = FormatSwitchLinear(fmt, 3, 0, 256, dict(t_up), placeholders=False)
+        expert.w2 = FormatSwitchLinear(fmt, 3, 0, 128, dict(t_dn), placeholders=True)
+        with pytest.raises(ValueError, match="placeholder"):
+            expert._transform_plan()

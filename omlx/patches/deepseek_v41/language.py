@@ -509,7 +509,7 @@ def _bind_switch_transform(layer):
         layer, _QUANTIZED_PROJECTIONS
     ):
         return None
-    bound = formats.input_transform(layer, refuse=False)
+    bound = formats.input_transform(layer)
     if bound is None:
         return None
     return (*bound, transforms.key(*bound))

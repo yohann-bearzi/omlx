@@ -382,17 +382,18 @@ METAL_FUNC void v41_up(A a, B b, size_t row, const device X* x, uint lane,
 }
 """
 
-_TILE_HEADER = r"""
-#include <metal_simdgroup_matrix>
-template <typename R, typename = void>
+_TILE_GROUP_SCALE_HELPERS = r"""template <typename R, typename = void>
 struct omlx_v41_group_scale { static constant constexpr bool value = false; };
 template <typename R>
-struct omlx_v41_group_scale<R, omlx_void<decltype(R::Staged::HAS_GROUP_SCALE)>> {
+struct omlx_v41_group_scale<
+    R,
+    omlx_void<decltype(R::Staged::HAS_GROUP_SCALE), typename R::Staged::Scale>> {
     static constant constexpr bool value =
         R::Staged::HAS_GROUP_SCALE && (R::GROUP == 32)
         && metal::is_same_v<typename R::Staged::Scale, uchar>;
 };
 
+// Post-MMA E8M0 scaling requires 2^-126 <= |w_raw*x| and 32*|w_raw*x| < 2^128.
 template <typename R>
 METAL_FUNC float v41_scale_fma(float acc, float v, uchar s) {
     const float scale_unit = R::Staged::decode_scale(127u).factor;
@@ -402,7 +403,9 @@ METAL_FUNC float v41_scale_fma(float acc, float v, uchar s) {
     const float f2 = big ? scale_unit : 1.0f;
     return metal::fma(v * as_type<float>(e1), f2, acc);
 }
+"""
 
+_TILE_HEAD = r"""
 template <int K, int NB, int KS = 2, int STRIDE = K, bool GROUPED = false, typename F, typename X>
 METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint ks,
                          threadgroup float* red, threadgroup float* t0, threadgroup float* t1) {
@@ -416,7 +419,9 @@ METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint 
         simdgroup_matrix<float, 8, 8> acc[CT], a, b;
         for (int c = 0; c < CT; ++c)
             for (int e = 0; e < 2; ++e) acc[c].thread_elements()[e] = 0;
-        if constexpr (omlx_v41_group_scale<R>::value) {
+"""
+
+_TILE_GROUP_SCALE_BODY = r"""        if constexpr (omlx_v41_group_scale<R>::value) {
             bool valid[CT][2];
             const device X* xp[CT][2];
             for (int c = 0; c < CT; ++c)
@@ -455,7 +460,9 @@ METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint 
                             acc[c].thread_elements()[e], part[c].thread_elements()[e], se);
             }
         } else {
-        V41_K_LOOP
+"""
+
+_TILE_PLAIN_BODY = r"""        V41_K_LOOP
         for (uint block = ks * (K / 32) / KS; block < (ks + 1) * (K / 32) / KS; ++block) {
             const uint k = 32 * block, run = k / 8 + fn / 2;
             auto p = r.params((8 * run) / R::GROUP);
@@ -491,8 +498,9 @@ METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint 
                     acc[c].thread_elements()[e] = GROUPED ? acc[c].thread_elements()[e] + v : v;
                 }
         }
-        }
-        for (int c = 0; c < CT; ++c)
+"""
+
+_TILE_TAIL = r"""        for (int c = 0; c < CT; ++c)
             for (int e = 0; e < 2; ++e) {
                 uint i = fm * 8 + fn + e;
                 if constexpr (KS == 1)
@@ -517,10 +525,24 @@ METAL_FUNC void v41_tile(F matrix, uint row, const device X* x, uint lane, uint 
 
 
 @cache
-def tile_header():
+def tile_header(group_scale: bool = False):
     """Build the SIMD-group matrix loop for the active GPU."""
     unroll = "#pragma clang loop unroll_count(4)\n" if gpu_generation() == 15 else ""
-    return _TILE_HEADER.replace("        V41_K_LOOP\n", unroll)
+    plain = _TILE_PLAIN_BODY.replace("        V41_K_LOOP\n", unroll)
+    if not group_scale:
+        return "\n#include <metal_simdgroup_matrix>\n" + _TILE_HEAD + plain + _TILE_TAIL
+    return (
+        "\n#include <metal_simdgroup_matrix>\n"
+        + _TILE_GROUP_SCALE_HELPERS
+        + _TILE_HEAD
+        + _TILE_GROUP_SCALE_BODY
+        + plain
+        + "        }\n"
+        + _TILE_TAIL
+    )
+
+
+_MXFP_TILE_KEYS = ("mxfp4_tile", "mxfp8_tile")
 
 
 _ROLES = ("R1", "R3", "R2", "S1", "S3", "S2")
@@ -561,7 +583,7 @@ class _Plan:
 
 
 @cache
-def _kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
+def _build_kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
     matrices = Matrices(unrolled=unrolled)
     routed_up = kind in ("up", "up_r_nb")
     shared_up = kind.startswith("up_s_nb")
@@ -589,8 +611,11 @@ def _kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
     for role, face in bindings:
         shared = batched and role.startswith("S") and not tile
         pair = kind == "up_s_nb" and unrolled and role.startswith("S")
+        use_staged = tile and face.key in _MXFP_TILE_KEYS
         inputs.extend(
-            matrices.add(role, face.staged if tile else face, shared=shared, pair=pair)
+            matrices.add(
+                role, face.staged if use_staged else face, shared=shared, pair=pair
+            )
         )
         if shared:
             source = source.replace(role + "_VPT", str(face.vpt))
@@ -614,7 +639,9 @@ def _kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
     if routed_up or kind in ("down", "down_r_nb"):
         header += _ROWS_HEADER
     if tile:
-        header += tile_header()
+        header += tile_header(
+            group_scale=any(face.key in _MXFP_TILE_KEYS for _, face in bindings)
+        )
     return mx.fast.metal_kernel(
         name=f"v41_faces_moe_{kind}{'_u' if unrolled else ''}_"
         + "_".join(face.key for _, face in bindings),
@@ -623,6 +650,21 @@ def _kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
         source="using T = bfloat16_t;\n" + matrices.declarations + source,
         header=header,
     )
+
+
+def _kernel(kind, bindings, rotate_x, rotate_h, unrolled=False):
+    return _build_kernel(
+        kind,
+        bindings,
+        rotate_x if kind in ("up", "up_r_nb") else False,
+        rotate_h if kind in ("up", "down", "up_r_nb", "down_r_nb") else False,
+        unrolled,
+    )
+
+
+_kernel.cache_clear = _build_kernel.cache_clear
+_kernel.cache_info = _build_kernel.cache_info
+_kernel.__wrapped__ = _build_kernel.__wrapped__
 
 
 def projection_faces(proj, k, n, *, with_tile=True, dtype=mx.bfloat16):
@@ -779,7 +821,7 @@ def _make_plan(moe, dim, inter):
 
 
 def warm_plan(plan: _Plan | None) -> None:
-    """Pre-build every face-bound MoE kernel for a fused decode plan."""
+    """Pre-build face-bound MoE kernel factories for a plan (MSL JIT runs on first mx.eval)."""
     if plan is None:
         return
     dot_by_role = dict(plan.dot_faces)
